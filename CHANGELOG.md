@@ -1,6 +1,8 @@
 # Changelog
 
-## [4.1.1.dev1]
+## [4.1.1]
+
+Builds on the 4.1.0 unified recall pipeline, optional local ONNX reranking (`hs-rerank-1`), capture lock staging, and 4.0.7 host and store fixes (detailed under `[4.1.0]` and `[4.0.7]` below).
 
 - **Recall relevance and evidence.** Automatic recall applies stricter relevance checks before delivery. Multi-step recall
   scores intermediate evidence against the question, and retrieval benchmarks compare the results across recall modes.
