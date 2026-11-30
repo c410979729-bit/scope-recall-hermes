@@ -12,7 +12,7 @@ from scope_recall.core.capture_inbox import enqueue, replay_inbox
 from scope_recall.core.worker_adoption import prepare_adoptions, publish_adoption
 from v11_support import source_event
 
-from tests.contract.test_adoption import PLAN, capture, model
+from tests.contract.test_adoption import PLAN, capture, mark_important, model
 from tests.contract.test_claims import app
 from tests.contract.test_shared_store import shared, shared_context
 
@@ -218,6 +218,7 @@ def test_unqueued_second_reply_preserves_published_relationship(app):
     owner = confirm(core, ctx)
     drain(core, ctx)
     previous = active_adoptions(core, ctx)[0]
+    mark_important(core, ctx, previous)
     store_reply(core, ctx, content="方案甲：热更新。\n\n方案乙：先验证再发布。")
     with core.storage.read(ctx) as tx:
         head = tx.claims.version(previous.ref, previous.revision)

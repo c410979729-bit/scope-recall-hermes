@@ -9,7 +9,7 @@ together, because ``begin_model_attempt`` will only accept the three in step.
 from __future__ import annotations
 
 from ..contracts import ContractError
-from .candidate_lifecycle import CandidateEvaluationSnapshot
+from .candidate_lifecycle import CandidateEvaluationSnapshot, candidate_model_subject, candidate_name_matches
 from .candidate_tables import (
     HEAD_COLUMNS,
     HEAD_JOINS,
@@ -37,6 +37,37 @@ _FENCED_BY = {
     "claim": "SELECT candidate_ref,candidate_revision FROM candidate_lifecycle WHERE candidate_ref=?",
     "event": "SELECT candidate_ref,candidate_revision FROM candidate_evidence WHERE source_ref=?",
 }
+
+
+def restore_candidate_identity(candidate, sources, proposal: dict, *, legacy_envelope: bool) -> None:
+    """Bind a verdict to its request and validate any optional identity echoes."""
+    subject = candidate_model_subject(candidate, sources)
+    expected = dict(kind=candidate.payload["kind"], subject=subject, predicate=candidate.payload["predicate"])
+    if not legacy_envelope:
+        for field, canonical in expected.items():
+            if field in proposal and not _candidate_echo_matches(candidate, field, canonical, proposal[field]):
+                raise ContractError("DERIVATION_INVALID", f"candidate_{field}")
+    proposal.update(expected)
+
+
+def _candidate_echo_matches(candidate, field: str, expected: str | None, echo: object) -> bool:
+    """Apply the existing name comparison without widening request-local speaker labels."""
+    if not isinstance(echo, str) or expected is None:
+        return False
+    echo = echo.strip()
+    if echo == expected:
+        return True
+    if field == "kind":
+        return False
+    if field == "subject" and expected != candidate.payload["subject"]:
+        # A speaker label identifies only one principal in this request.
+        return echo.casefold() == expected.casefold()
+    return candidate_name_matches(
+        expected,
+        echo,
+        subject=candidate.payload["subject"] if field == "predicate" else None,
+        predicate=field == "predicate",
+    )
 
 
 class CandidateEvaluations(CandidateTables):
@@ -216,33 +247,67 @@ class CandidateEvaluations(CandidateTables):
         )
         return mutation
 
-    def inherit_answer(self, evaluation: CandidateEvaluationSnapshot, revision: int, *, now: str) -> None:
+    def inherit_answer(
+        self,
+        evaluation: CandidateEvaluationSnapshot,
+        revision: int,
+        *,
+        now: str,
+        target_ref: str | None = None,
+    ) -> None:
         """Carry an answered question and collected evidence into the version its verdict produced.
 
         Evidence arriving during the call is retained too. Its different question
         fingerprint can schedule a later evaluation; the answered one cannot.
+        When normalization lands on an existing sibling candidate slot (``target_ref``),
+        preserve that slot's prior evidence alongside the evaluated candidate's and record
+        the answered fingerprint so identical evidence does not re-queue a duplicate call.
         """
-        ref, old_revision = evaluation.candidate.ref, evaluation.candidate.revision
+        source_ref, old_revision = evaluation.candidate.ref, evaluation.candidate.revision
+        ref = source_ref if target_ref is None else target_ref
         candidate = self._tx.claims.version(ref, revision)
         if candidate is None or candidate.current_revision != revision:
             raise ContractError("VERSION_CONFLICT", "candidate_revision")
         self._tx.claims.require_target(candidate)
         conn = self._write()
+        if ref != source_ref:
+            if revision > 1:
+                conn.execute(
+                    """INSERT INTO candidate_evidence(
+                        candidate_ref,candidate_revision,source_ref,source_revision,observed_at)
+                    SELECT candidate_ref,?,source_ref,source_revision,observed_at FROM candidate_evidence
+                    WHERE candidate_ref=? AND candidate_revision=(
+                        SELECT max(candidate_revision) FROM candidate_lifecycle
+                        WHERE candidate_ref=? AND candidate_revision<?
+                    ) ON CONFLICT DO NOTHING""",
+                    (revision, ref, ref, revision),
+                )
+            self._retire_evaluations(ref, revision, "superseded_by_inherited_verdict", now)
         conn.execute(
             """INSERT INTO candidate_evidence(candidate_ref,candidate_revision,source_ref,source_revision,observed_at)
-            SELECT candidate_ref,?,source_ref,source_revision,observed_at FROM candidate_evidence
+            SELECT ?,?,source_ref,source_revision,observed_at FROM candidate_evidence
             WHERE candidate_ref=? AND candidate_revision=? ON CONFLICT DO NOTHING""",
-            (revision, ref, old_revision),
+            (ref, revision, source_ref, old_revision),
         )
         conn.execute(
             """INSERT INTO candidate_evaluations(candidate_ref,candidate_revision,evidence_fingerprint,
                 evidence_refs_json,rule_version,memory_epoch,state,reason,created_at,completed_at,
                 model_attempted_at,result_digest)
-            SELECT candidate_ref,?,evidence_fingerprint,evidence_refs_json,rule_version,memory_epoch,
+            SELECT ?,?,evidence_fingerprint,evidence_refs_json,rule_version,memory_epoch,
                 state,'inherited_evaluation',?,completed_at,model_attempted_at,result_digest
             FROM candidate_evaluations WHERE evaluation_id=? AND state IN ('resolved','waiting_evidence','archived')
-            ON CONFLICT(candidate_ref,candidate_revision,evidence_fingerprint,rule_version) DO NOTHING""",
-            (revision, now, evaluation.evaluation_id),
+            ON CONFLICT(candidate_ref,candidate_revision,evidence_fingerprint,rule_version) DO UPDATE SET
+                evidence_refs_json=excluded.evidence_refs_json,
+                memory_epoch=excluded.memory_epoch,
+                state=excluded.state,
+                reason='inherited_evaluation',
+                work_id=NULL,
+                completed_at=excluded.completed_at,
+                model_attempted_at=excluded.model_attempted_at,
+                result_digest=excluded.result_digest,
+                failure_code=NULL
+            WHERE candidate_evaluations.model_attempted_at IS NULL""",
+            (ref, revision, now, evaluation.evaluation_id),
         )
         conn.execute(
             """UPDATE candidate_lifecycle SET evidence_fingerprint=?,last_evaluated_at=?,

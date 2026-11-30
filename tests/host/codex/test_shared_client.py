@@ -311,8 +311,12 @@ def _codex_client(root, tmp_path):
     return home
 
 
-def _seed_shared_brief(store):
-    """Prepare a synthetic decision through the shared store's real worker."""
+def _seed_shared_brief(store, *, pinned=True):
+    """Prepare a synthetic decision for scope-wide briefing unless the test asks for a local decision."""
+    from dataclasses import replace
+
+    from scope_recall.core.management import MemoryManagement
+    from scope_recall.core.restore import InstallationMaintenance
     from scope_recall.core.worker import WorkerConfig, drain_worker
 
     root, _homes, client, capture_scope = store
@@ -348,6 +352,9 @@ def _seed_shared_brief(store):
         )
         claim = accepted.items[0]
         assert claim.state == "active"
+        if pinned:
+            owner = InstallationMaintenance(replace(context, allowed_scope_ids=context.binding.scope_ids))
+            MemoryManagement(writer.core, owner).importance(claim.ref, expected_revision=claim.revision, pinned=True)
         drain_worker(
             writer.core.storage,
             writer.core.clock,
@@ -358,6 +365,45 @@ def _seed_shared_brief(store):
     finally:
         writer.close()
     return claim
+
+
+def test_resumed_unbound_shared_session_keeps_decisions_from_its_own_conversation(store):
+    """Ordinary lookup still finds another chat's decision without attaching it to every resumed chat."""
+    from dataclasses import replace
+
+    from scope_recall.core.management import MemoryManagement
+    from scope_recall.core.restore import InstallationMaintenance
+
+    claim = _seed_shared_brief(store, pinned=False)
+    _root, _homes, client, _scope = store
+    hook = _hook(client)
+    try:
+        received = _prompt("The packing list is complete.", session="TEST-packaging", cwd="C:/TEST-warehouse")
+        hook.handle_payload(received)
+        reader = hook.context(hook.audience_of(received), received["session_id"], "human_direct")
+        assert reader.project_id is None
+        assert claim.ref not in hook.core.session_brief(reader)["text"]
+        fresh = _prompt("unused", session="TEST-new-warehouse", cwd=received["cwd"])
+        newcomer = hook.context(hook.audience_of(fresh), fresh["session_id"], "human_direct")
+        assert claim.ref not in hook.core.session_brief(newcomer)["text"]
+
+        original = _prompt("unused")
+        writer = hook.context(hook.audience_of(original), original["session_id"], "human_direct")
+        assert claim.ref in hook.core.session_brief(writer)["text"]
+        lookup = hook.handle_payload(
+            {**received, "prompt_id": "TEST-specific-lookup", "prompt": "TEST-project 配色是什么？"}
+        )
+        assert claim.ref in lookup["hookSpecificOutput"]["additionalContext"]
+
+        # Apply the current owner pin even before the worker refreshes its manifest.
+        owner = InstallationMaintenance(replace(writer, allowed_scope_ids=writer.binding.scope_ids))
+        management = MemoryManagement(hook.core, owner)
+        management.importance(claim.ref, expected_revision=claim.revision, pinned=True)
+        assert claim.ref in hook.core.session_brief(newcomer)["text"]
+        management.importance(claim.ref, expected_revision=claim.revision, pinned=False)
+        assert claim.ref not in hook.core.session_brief(newcomer)["text"]
+    finally:
+        hook.close()
 
 
 def test_question_injection_records_what_the_host_received(store):
@@ -2571,13 +2617,14 @@ def test_a_server_answer_without_its_vector_search_gives_way_to_the_hook_s_own(
     _root, client, endpoint = resident
     own_fault = "vector_error:AuxiliaryModelError:credential_missing"
     monkeypatch.setattr(handler_module.CodexHookHandler, "has_vectors", property(lambda self: True))
-    for index, (gap, own_vectors, expected, said) in enumerate(
+    for index, (gap, own_vectors, has_match, expected, said) in enumerate(
         (
-            (own_fault, True, "TEST-own-marker", f"without_vectors:{own_fault}"),
-            (own_fault, False, "TEST-server-marker", "answered"),
-            ("vector_error:AuxiliaryModelError:http_status:429", True, "TEST-server-marker", "answered"),
+            (own_fault, True, True, "TEST-own-marker", f"without_vectors:{own_fault}"),
+            (own_fault, True, False, "TEST-server-marker", "answered"),
+            (own_fault, False, True, "TEST-server-marker", "answered"),
+            ("vector_error:AuxiliaryModelError:http_status:429", True, True, "TEST-server-marker", "answered"),
             # A hook with no vector search of its own takes the server's as it is.
-            ("vector_error:AuxiliaryModelError:credential_missing", None, "TEST-server-marker", "answered"),
+            (own_fault, None, True, "TEST-server-marker", "answered"),
         )
     ):
         monkeypatch.setattr(
@@ -2593,10 +2640,10 @@ def test_a_server_answer_without_its_vector_search_gives_way_to_the_hook_s_own(
         )
         own_calls = []
 
-        def recall(self, *args, own_vectors=own_vectors, own_calls=own_calls, **kwargs):
+        def recall(self, *args, own_vectors=own_vectors, own_calls=own_calls, has_match=has_match, **kwargs):
             own_calls.append(1)
             self._hook.diagnostics.recall_vectors = own_vectors
-            return _marker("TEST-own-marker")
+            return _marker("TEST-own-marker") if has_match else {}
 
         monkeypatch.setattr("scope_recall.adapters.clients.prompt_recall.PromptRecall.own", recall)
         monkeypatch.setattr(
@@ -2612,8 +2659,7 @@ def test_a_server_answer_without_its_vector_search_gives_way_to_the_hook_s_own(
 
 
 def test_a_hook_whose_own_recall_went_without_vectors_waits_for_its_server(resident, ample_budget, monkeypatch, capsys):
-    """A hook fallback without vectors waits for the server until the hook deadline;
-    a fallback with vectors can return immediately."""
+    """A useful vector fallback can return immediately; otherwise the hook can wait for a better answer."""
     import time
 
     from scope_recall.adapters.clients import handler as handler_module
@@ -2629,23 +2675,256 @@ def test_a_hook_whose_own_recall_went_without_vectors_waits_for_its_server(resid
         return {"result": _marker("TEST-server-marker"), "diagnostics": {"recall_vectors": True}}, (lambda: None)
 
     monkeypatch.setattr(endpoint, "recall", slow)
-    for own_vectors, expected, said in ((False, "TEST-server-marker", "answered"), (True, "TEST-own-marker", "slow")):
+    for index, (own_vectors, has_match, expected, said) in enumerate(
+        (
+            (False, True, "TEST-server-marker", "answered"),
+            (True, True, "TEST-own-marker", "slow"),
+            (True, False, "TEST-server-marker", "answered"),
+        )
+    ):
 
-        def recall(self, *args, own_vectors=own_vectors, **kwargs):
+        def recall(self, *args, own_vectors=own_vectors, has_match=has_match, **kwargs):
             self._hook.diagnostics.recall_vectors = own_vectors
+            self._hook.diagnostics.gatekeeper_backend = "local_onnx" if own_vectors else None
             if not own_vectors:
                 self._hook.note("deadline_exceeded")  # what the hook's own said, which is not what answered
-            return _marker("TEST-own-marker")
+            return _marker("TEST-own-marker") if has_match else {}
 
         monkeypatch.setattr("scope_recall.adapters.clients.prompt_recall.PromptRecall.own", recall)
-        raw = json.dumps(
-            _prompt(f"TEST 等一等服务器 {own_vectors}。", prompt_id=f"TEST-prompt-w-{own_vectors}")
-        ).encode()
+        raw = json.dumps(_prompt(f"TEST wait for resident {index}?", prompt_id=f"TEST-prompt-w-{index}")).encode()
         assert _hook_entry(monkeypatch, raw, client) == 0
         captured = capsys.readouterr()
         assert expected in captured.out and f"CODEX_RECALL_RESIDENT:{said}\n" in captured.err
         assert "CODEX_HOOK:deadline_exceeded" not in captured.err
         time.sleep(1.0)  # the server's recall ends
+
+
+@pytest.fixture
+def codex_resident(store, tmp_path):
+    """Run the real Codex hook and loopback resident against the same synthetic library."""
+    from scope_recall.adapters.clients import local_endpoint
+
+    root, _homes, _client, _capture_scope = store
+    claim = _seed_shared_brief(store)
+    home = _codex_client(root, tmp_path)
+    (home / "scope-recall" / "runtime-config.json").write_text(
+        json.dumps({"auto_recall_seconds": 5.0, "hook_processing_seconds": 6.0}), encoding="utf-8"
+    )
+    endpoint = local_endpoint.serve(home, "codex", warm=False)
+    assert endpoint is not None
+    hook = CodexHookHandler.from_home(str(home), "codex")
+    hook.resident_recall = local_endpoint.Recaller(home, "codex")
+    try:
+        yield root, claim, hook, endpoint
+    finally:
+        hook.close()
+        endpoint.stop()
+
+
+@pytest.mark.parametrize(
+    ("resident_delay", "release"),
+    [("vector_gap", "current"), ("transport", "current"), ("transport", "revised"), ("transport", "late")],
+)
+def test_codex_resident_fallback_leaves_time_to_confirm_current_evidence(
+    codex_resident, monkeypatch, resident_delay, release
+):
+    """A useful resident result must survive an optional second compile and pass the final live evidence check."""
+    from scope_recall.core.management import MemoryManagement
+    from scope_recall.core.restore import InstallationMaintenance
+
+    root, claim, hook, endpoint = codex_resident
+    server_recall = endpoint.recall
+    local_packet = hook.prompt_recall._packet
+    confirm = hook.core.confirm_session_brief
+    resident_has_claim = []
+    compiled_locally = []
+    confirmation_started = []
+
+    def answer(request, *, received):
+        result, close = server_recall(request, received=received)
+        output = result["result"].get("hookSpecificOutput", {})
+        resident_has_claim.append(claim.ref in output.get("additionalContext", ""))
+        if resident_delay == "transport":
+            # The resident has completed vector retrieval; only its transport is slow.
+            result["diagnostics"].update(recall_vectors=True, recall_vector_gap=None)
+            headroom = 0.06
+        else:
+            assert result["diagnostics"]["recall_vector_gap"] == "vector_unavailable"
+            headroom = 1.3
+        time.sleep(max(0.0, received + request["remaining"] - headroom - time.monotonic()))
+        return result, close
+
+    def cold_compile(context, request, options, deadline):
+        # An optional cold scan nearly exhausts the deadline it was given, then runs the real compiler.
+        time.sleep(max(0.0, hook.remaining(deadline) - 0.16))
+        options["deadline_seconds"] = hook.remaining(deadline)
+        result = local_packet(context, request, options, deadline)
+        compiled_locally.append(True)
+        return result
+
+    def check_current(context, prepared, *, remaining_seconds):
+        confirmation_started.append(True)
+        started = time.monotonic()
+        if release == "revised":
+            authority = hook.context(hook.audience_of(payload), payload["session_id"], "human_direct")
+            MemoryManagement(hook.core, InstallationMaintenance(authority)).revise(
+                claim.ref, expected_revision=claim.revision, value="green"
+            )
+        wait = 0.9 if release == "late" else 0.5
+        time.sleep(max(0.0, min(wait, remaining_seconds) - (time.monotonic() - started)))
+        leftover = remaining_seconds - max(wait, time.monotonic() - started)
+        return confirm(context, prepared, remaining_seconds=max(0.0, leftover))
+
+    monkeypatch.setattr(endpoint, "recall", answer)
+    monkeypatch.setattr(hook.prompt_recall, "_packet", cold_compile)
+    monkeypatch.setattr(hook.core, "confirm_session_brief", check_current)
+    if resident_delay == "vector_gap":
+        monkeypatch.setattr(CodexHookHandler, "has_vectors", property(lambda _self: True))
+    payload = {
+        **_prompt("TEST-project 配色是什么？", session="TEST-codex-session"),
+        "turn_id": "TEST-turn-1",
+    }
+    output = hook.handle_payload(payload)
+    assert resident_has_claim == [True]
+    assert compiled_locally == confirmation_started == [True]
+    assert hook.diagnostics.capture_durability == "persisted"
+    text = output.get("hookSpecificOutput", {}).get("additionalContext", "")
+    rows = _rows(
+        root,
+        "SELECT object_ref,source FROM session_brief_injections WHERE session_id LIKE '%TEST-codex-session'",
+    )
+    if release == "current":
+        assert claim.ref in text
+        assert hook.diagnostics.delivery_reason == "brief_delivered"
+        assert (claim.ref, "question") in rows
+    else:
+        assert not text
+        reason = hook.diagnostics.delivery_reason or hook.diagnostics.last_reason
+        assert reason == ("brief_invalidated" if release == "revised" else "brief_safety_unconfirmed")
+        assert hook.diagnostics.injection_tokens == 0
+        assert not rows
+
+
+@pytest.mark.real_store_time
+def test_codex_cold_fallback_keeps_time_for_keyword_read_and_confirmation(codex_resident, monkeypatch):
+    """A live but late resident does not spend the cold keyword route's promised time."""
+    from threading import Event
+
+    _root, _claim, hook, endpoint = codex_resident
+    reader = hook.core.recall_pipeline.storage_reader
+    lexical = reader.lexical
+    release_resident = Event()
+    started_reads = []
+
+    def late_resident(_request, **_kwargs):
+        release_resident.wait(8)
+        text = {"hookSpecificOutput": {"additionalContext": "TEST resident reply sent after the hook finished"}}
+        return {"result": text, "diagnostics": {"recall_vectors": True}}, lambda: None
+
+    def slow_keywords(tx, search, *, limit):
+        started_reads.append(time.monotonic())
+        time.sleep(0.27)
+        return lexical(tx, search, limit=limit)
+
+    monkeypatch.setattr(endpoint, "recall", late_resident)
+    monkeypatch.setattr(reader, "lexical", slow_keywords)
+    payload = {
+        **_prompt("TEST-project 配色是什么？", session="TEST-codex-cold-fallback"),
+        "turn_id": "TEST-cold-fallback-turn",
+    }
+    started = time.monotonic()
+    try:
+        result = hook.handle_payload(payload)
+    finally:
+        release_resident.set()
+    elapsed = time.monotonic() - started
+    text = result.get("hookSpecificOutput", {}).get("additionalContext", "")
+    assert started_reads
+    assert "蓝色" in text and "TEST resident reply" not in text
+    assert hook.diagnostics.delivery_reason == "brief_delivered"
+    assert hook.diagnostics.capture_durability == "persisted"
+    assert elapsed <= 6.05
+
+
+@pytest.mark.parametrize("resident_case", ["lexical_miss", "vector_miss", "no_audience", "paused", "private"])
+def test_codex_keeps_local_recall_when_late_resident_has_no_match(codex_resident, monkeypatch, resident_case):
+    """Prefer usable local evidence to a late empty result, while enforcing a current pause or full privacy."""
+    from threading import Event
+
+    from scope_recall.contracts import TrustedContext
+    from scope_recall.core.management import MemoryManagement
+    from scope_recall.core.private import notice_for_mode
+    from scope_recall.core.restore import InstallationMaintenance
+
+    root, claim, hook, endpoint = codex_resident
+    own = hook.prompt_recall.own
+    server_recall = endpoint.recall
+    local_ready = Event()
+    resident_outputs = []
+    payload = {
+        **_prompt("TEST-project what is the color 配色？", session="TEST-codex-session"),
+        "turn_id": "TEST-turn-1",
+    }
+
+    def compile_locally(*args, **kwargs):
+        result = own(*args, **kwargs)
+        assert claim.ref in result["hookSpecificOutput"]["additionalContext"]
+        local_ready.set()
+        return result
+
+    def answer(request, *, received):
+        assert local_ready.wait(2)
+        if resident_case not in {"paused", "private"}:
+            diagnostics = (
+                {"last_reason": "no_audience"}
+                if resident_case == "no_audience"
+                else {"recall_vectors": resident_case == "vector_miss"}
+            )
+            result = {"result": {}, "diagnostics": diagnostics}
+            resident_outputs.append(result)
+            return result, lambda: None
+        binding = hook.core.storage.binding
+        owner = MemoryManagement(
+            hook.core, InstallationMaintenance(TrustedContext(binding, OWNER, binding.scope_ids, "host_generated"))
+        )
+        if resident_case == "paused":
+            owner.set_entry_state("codex", "paused", actor=OWNER)
+        else:
+            session = hook.context(hook.audience_of(payload), payload["session_id"], "human_direct").session_id
+            owner.private_on(target="session", session=session)
+        result, close = server_recall(request, received=received)
+        resident_outputs.append(result)
+        return result, close
+
+    monkeypatch.setattr("scope_recall.adapters.clients.prompt_recall._LOCAL_RECALL_RESERVE_S", 60.0)
+    monkeypatch.setattr(hook.prompt_recall, "own", compile_locally)
+    monkeypatch.setattr(endpoint, "recall", answer)
+    if resident_case == "no_audience":
+        monkeypatch.setattr(
+            hook.core,
+            "prepare_session_injection",
+            lambda *_args, **_kwargs: pytest.fail("prepared an injection using a refused audience"),
+        )
+    result = hook.handle_payload(payload)
+    assert local_ready.is_set() and len(resident_outputs) == 1
+    assert hook.diagnostics.capture_durability == "persisted"
+    text = result.get("hookSpecificOutput", {}).get("additionalContext", "")
+    rows = _rows(
+        root,
+        "SELECT object_ref,source FROM session_brief_injections WHERE session_id LIKE '%TEST-codex-session'",
+    )
+    if resident_case.endswith("_miss"):
+        assert claim.ref in text
+        assert (claim.ref, "question") in rows
+    else:
+        assert claim.ref not in text and not rows
+        if resident_case == "private":
+            assert notice_for_mode("full") in text
+        else:
+            reason = "entry_state:paused" if resident_case == "paused" else "no_audience"
+            assert resident_outputs[0]["diagnostics"]["last_reason"] == reason
+            assert hook.diagnostics.last_reason == reason
+            assert not text
 
 
 def test_a_server_whose_recall_raises_says_so_and_keeps_its_name(resident, monkeypatch, capsys):
@@ -4551,11 +4830,11 @@ def busy_store(monkeypatch, metered_store):
 def test_a_workbuddy_prompt_hook_answers_within_its_budget(
     workbuddy, small_reserve, busy_store, monkeypatch, capsys, configured
 ):
-    """A WorkBuddy prompt hook that runs past its wait blocks the prompt, and what counts is the time the host waits.
-    The prompt's capture waits out a busy store as long as it may (2 s of the 6 s an entry's runtime config may give,
-    1 s of the 2 s default), and the entry's server and the hook's own recall need more than is left: the hook still
-    answers within its budget.  The runtime is not attached here: attaching it takes what it takes, not a share of
-    the hook's time."""
+    """A busy writer and exhausted local recall still leave the prompt within the host's wait.
+
+    Exercise the default two-second hook without a resident and the configured six-second hook with a resident
+    that receives the request but answers too late.
+    """
     import threading
 
     from scope_recall.adapters.clients import handler as handler_module
@@ -4567,9 +4846,8 @@ def test_a_workbuddy_prompt_hook_answers_within_its_budget(
         (home / "scope-recall" / "runtime-config.json").write_text(
             json.dumps({"hook_processing_seconds": configured, "resident_recall_minutes": 0}), encoding="utf-8"
         )
+
     budget = configured or handler_module._TOTAL_BUDGET_S
-    endpoint = local_endpoint.serve(home, "workbuddy", warm=False)
-    assert endpoint is not None
     release, asked = threading.Event(), []
 
     def held(request, **kwargs):
@@ -4577,7 +4855,11 @@ def test_a_workbuddy_prompt_hook_answers_within_its_budget(
         release.wait(60.0)
         return {"result": {}, "diagnostics": {}}, (lambda: None)
 
-    monkeypatch.setattr(endpoint, "recall", held)
+    endpoint = None
+    if configured is not None:
+        endpoint = local_endpoint.serve(home, "workbuddy", warm=False)
+        assert endpoint is not None
+        monkeypatch.setattr(endpoint, "recall", held)
     _wb_hook_reads(monkeypatch, "<user_query>TEST 服务答得太慢。</user_query>")
     clock = busy_store
     try:
@@ -4585,11 +4867,15 @@ def test_a_workbuddy_prompt_hook_answers_within_its_budget(
         assert hook_entry.main(["--home", str(home), "--host", "workbuddy"]) == 0
         elapsed = clock() - started
     finally:
-        release.set()
-        endpoint.stop()
+        if endpoint is not None:
+            release.set()
+            endpoint.stop()
     err = capsys.readouterr().err
-    assert '"error_type":"TruthWriterBusyError"' in err and "CODEX_RECALL_RESIDENT:late" in err and len(asked) == 1
     assert_hook_budget(elapsed, budget)
+    assert '"error_type":"TruthWriterBusyError"' in err
+    outcome = "none" if configured is None else "late"
+    assert f"CODEX_RECALL_RESIDENT:{outcome}" in err
+    assert len(asked) == (0 if configured is None else 1)
 
 
 def test_a_workbuddy_hook_with_nothing_to_add_writes_nothing(workbuddy, tmp_path, monkeypatch, capsys):
@@ -5034,7 +5320,9 @@ def test_the_plugin_recalls_before_the_first_step_and_stores_the_turn_at_its_end
             "prompt": "TEST 我的猫叫什么名字？",
             "queued": "TEST 先说一句：我在家。",
         },
-        env={"SR_DSH_SLOW_CAPTURE": "TEST 它叫 Mochi。", "SR_DSH_SLOW_CAPTURE_DELAY": "0.6"} if pace == "slow" else {},
+        env={"SR_DSH_SLOW_CAPTURE": "TEST 它叫 Mochi。", "SR_DSH_SLOW_CAPTURE_DELAY": "after-half-budget"}
+        if pace == "slow"
+        else {},
     )
     assert result["warnings"] == []
     assert result["decisionKept"], "the step's own messages and flags are passed on"
@@ -5114,7 +5402,7 @@ def test_a_message_that_comes_while_a_turn_is_stored_is_kept_and_stored_with_the
         json.dumps({"hook_processing_seconds": 6, "resident_recall_minutes": 0}), "utf-8"
     )
     reply = "TEST 第二轮的回答。"
-    env = {"SR_DSH_SLOW_CAPTURE": reply, "SR_DSH_SLOW_CAPTURE_DELAY": "0.6"} if pace == "slow" else {}
+    env = {"SR_DSH_SLOW_CAPTURE": reply, "SR_DSH_SLOW_CAPTURE_DELAY": "after-half-budget"} if pace == "slow" else {}
     result = _run_plugin(
         {"python": sys.executable, "home": str(home), "spool": str(tmp_path / "TEST-spool"), "overlap": True},
         env=env,

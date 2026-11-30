@@ -334,6 +334,14 @@ def _capture_queue_checks(report: DoctorReport, binding, conn) -> None:
         record_check(
             report, "capture_replay", "waiting", f"{kept} disk captures; Hermes retries hourly or on next start"
         )
+    staged = sum(1 for _ in (binding.data_directory / "capture-staging").glob("*.json"))
+    if staged:
+        record_check(
+            report,
+            "capture_staging",
+            "waiting",
+            f"{staged} staged disk captures awaiting next inbox writer pass",
+        )
 
 
 def _capture_stop_action(code: str) -> str:

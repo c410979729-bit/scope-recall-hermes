@@ -223,7 +223,7 @@ def test_overflow_rows_are_individually_recorded(app):
 
     core, ctx = app
     sources(app)
-    packet = core.recall_packet(ctx, recall_request(query="Orchard deployment record database port"))
+    packet = core.recall_packet(ctx, recall_request(query="Orchard deployment record database port", mode="current"))
     core.recall_diagnostics.flush()
     raw = core.recall_diagnostics.store.list(limit=1)[0]
     listed = [item for item in packet["items"] if item.get("qualification_reason") == "Other-session matches"]

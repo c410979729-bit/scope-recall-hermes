@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from ..core.capture_staging import pending_paths
 from ..core.failure_policy import AUTO_RECOVERABLE_ERRORS, CAPABILITY_RECHECK, SETTLE_RETRY, SUPERVISOR_RETRY
 from ..core.file_lock import advisory_file_lock
 from ..core.inbox_rules import REPLAY_CANDIDATES, RETRIED, deferred_until, replayable
@@ -302,7 +303,7 @@ def next_wake(config, *, now: datetime | None = None, unavailable_until=None) ->
                     due = max(due, unswept + timedelta(seconds=SETTLE_RETRY_SECONDS))
                 cooldown = unavailable_until.get("evaluate_candidate", unavailable_until.get("consolidate"))
                 candidates.append(cooled(*budgeted(due, "candidate_settle_window"), cooldown))
-        inbox = 0
+        inbox = len(pending_paths(config.binding.data_directory, scopes, config.project_id, config.branch_id))
         # The partition a pass replays (``replay_inbox``): a row of another woke a pass that never took it.  A key
         # collision is the pass's too (``resolve_conflicted_ingress``).
         for (code,) in conn.execute(

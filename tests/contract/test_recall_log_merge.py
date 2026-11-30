@@ -113,7 +113,9 @@ def test_overflow_log_rows_keep_original_identity_and_channel(app):
 
     core, ctx = app
     captured = sources(app)
-    packet = core.recall_packet(ctx, recall_request(query="Orchard deployment port"), deadline_seconds=10)
+    packet = core.recall_packet(
+        ctx, recall_request(query="Orchard deployment port", mode="current"), deadline_seconds=10
+    )
     rows = [i for i in packet["items"] if i.get("qualification_reason") == "Other-session matches"]
     assert rows
     record = latest(core)

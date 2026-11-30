@@ -18,6 +18,9 @@ def record_memory_write(adapter, action: str, target: str, content: str, metadat
         adapter._merge_gaps(("capture_gap:memory_write_shape",))
         return
     identity = adapter._require_identity()
+    if not identity.writable_scope_ids:
+        adapter._diagnostics.capability_gaps = identity.runtime_audience.capability_gaps
+        return
     info = dict(metadata or {})
     writer = info.get("write_origin")
     origin = "assistant_visible" if writer in _ASSISTANT_WRITERS else "origin_unknown"

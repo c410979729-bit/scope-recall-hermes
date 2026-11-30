@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass, replace
 from datetime import tzinfo
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -29,6 +30,8 @@ from scope_recall.contracts import (
     validate_model_request,
 )
 from scope_recall.core import CoreConfig, MemoryCore
+from scope_recall.core.auto_recall import compact_pasted_query
+from scope_recall.core.capture_filters import without_private
 from scope_recall.core.entry_control import account_pin, local_account_matches
 from scope_recall.core.private import normalize_project_path, outbound_blocked
 from scope_recall.core.vector_failure import using_vector_trace
@@ -58,10 +61,14 @@ from ..tool_common import FENCED_RECALL, fence_epoch
 from .bounded_call import BoundedCall
 from .config import REMOTE_SERVER_CONFIG_FILENAME, CodexConfigError, shared_clients
 from .hook_answer import HookDiagnostics, error_detail, recall_incomplete, recall_without_vectors
+from .prompt_recall import populate_recall_context_options, sync_gatekeeper_diagnostics
 
 _UNATTESTED_HUMAN_PLATFORMS = frozenset({"a2a", "webhook", "msgraph_webhook"})
 _ALLOWED_CONTEXTS = frozenset({"primary", "subagent", "cron", "flush"})
 _RUNTIME_ATTACH_MIN_S = 0.2
+_HERMES_PROMPT_CHARS = 8192
+_HOST_MEMORY_ITEMS = 256
+_HOST_MEMORY_ITEM_CHARS = 256  # Together with the count cap, fits Core's 65536-character snapshot.
 _SCOPE_FIELDS = (
     "platform",
     "user_id",
@@ -73,6 +80,28 @@ _SCOPE_FIELDS = (
     "agent_context",
     "gateway_session_key",
 )
+
+
+def bounded_hermes_prompt(text: str) -> str:
+    """Keep authored framing and trailing questions in Core's input window."""
+    if len(text) <= _HERMES_PROMPT_CHARS:
+        return text
+    # Filter before slicing so an omission cannot separate a private tag from its contents.
+    visible = without_private(text)[0]
+    if len(visible) <= _HERMES_PROMPT_CHARS:
+        return visible
+    head = visible[:2048]
+    tail = visible[-(_HERMES_PROMPT_CHARS - len(head) - 2) :]
+    window = f"{head}\n\n{tail}"
+    return compact_pasted_query(window)
+
+
+def bounded_hermes_host_memory(entries) -> frozenset[str]:
+    """Limit a host snapshot to complete statements within Core's comparison budget."""
+    # A truncated statement can omit a qualification and wrongly suppress a fact with different meaning.
+    return frozenset(
+        entry for entry in islice(entries, _HOST_MEMORY_ITEMS) if 0 < len(entry) <= _HOST_MEMORY_ITEM_CHARS
+    )
 
 
 @dataclass(frozen=True)
@@ -293,11 +322,7 @@ def _build_context(
     if local_principal is not None and (type(local_principal) is not str or len(local_principal) > 240):
         raise ValueError("local_account_principal")
     raw_recent = payload.get("recent_messages") or []
-    if (
-        type(raw_recent) is not list
-        or len(raw_recent) > 8
-        or any(type(m) is not str or len(m) > 16384 for m in raw_recent)
-    ):
+    if type(raw_recent) is not list or len(raw_recent) > 8 or any(type(m) is not str for m in raw_recent):
         raise ValueError("recent_messages")
     origin: Origin = "origin_unknown" if scope.platform in _UNATTESTED_HUMAN_PLATFORMS else "human_direct"
     try:
@@ -320,7 +345,7 @@ def _build_context(
             scope.agent_workspace,
             stored_session,
         ),
-        recent_messages=tuple(raw_recent),
+        recent_messages=tuple(bounded_hermes_prompt(message) for message in raw_recent),
         source_principal=_source_principal(
             manifest, scope, origin, user_name=user_name, local_account_principal=local_principal
         ),
@@ -472,10 +497,12 @@ class HermesResidentHandler:
         background = payload.get("background_without_evidence") is not False
         zone = _parse_zone(payload.get("zone"))
         raw_entries = payload.get("host_memory_entries") or []
-        if type(raw_entries) is not list or len(raw_entries) > 256 or any(type(e) is not str for e in raw_entries):
+        if type(raw_entries) is not list or any(type(e) is not str for e in raw_entries[:_HOST_MEMORY_ITEMS]):
             raise ValueError("host_memory_entries")
         self.ensure_runtime(deadline=deadline)
         context = _build_context(manifest, scope, audience.allowed_scope_ids, payload)
+        if request_raw.get("mode") == "auto" and type(query := request_raw.get("query")) is str:
+            request_raw = {**request_raw, "query": bounded_hermes_prompt(query)}
         validate_model_request("recall_request", request_raw, context)
         left = self._remaining(deadline)
         if left <= 0:
@@ -488,7 +515,16 @@ class HermesResidentHandler:
             "background_without_evidence": background,
         }
         if raw_entries:
-            options["host_memory_entries"] = frozenset(raw_entries)
+            options["host_memory_entries"] = bounded_hermes_host_memory(raw_entries)
+        populate_recall_context_options(
+            self.core,
+            context,
+            options,
+            current_refs=current_refs,
+            current_prompt=str(request_raw.get("query") or ""),
+            budget_seconds=left,
+            actor_context=scope.agent_context,
+        )
         trace: dict[str, Any] = {}
         self.diagnostics.recall_trace = trace
         try:
@@ -501,7 +537,11 @@ class HermesResidentHandler:
             )
             self.diagnostics.last_reason = "recall_exception"
             return {}
+        if self._remaining(deadline) <= 0:
+            self.diagnostics.last_reason = "deadline_exceeded"
+            return {}
         packet = result["packet"]
+        sync_gatekeeper_diagnostics(self.diagnostics, packet, trace)
         without = recall_without_vectors(packet.get("gaps") or ())
         self.diagnostics.recall_vectors = without is None
         if without is not None:

@@ -1,9 +1,10 @@
-"""Runtime search coverage bounds the exclusion of embedded assistant lexical hits."""
+"""Runtime search coverage and model-free lexical evidence remain distinguishable."""
 
 from dataclasses import replace
 
 import pytest
 from scope_recall.contracts import InstanceBinding
+from scope_recall.core.recall_gatekeeper import is_clue_applicability
 from scope_recall.runtime.auxiliary import AuxiliaryRuntimeConfig
 from scope_recall.runtime.instance import build_runtime_instance
 from scope_recall.runtime.instance_config import RuntimeInstanceConfig, VectorRuntimeConfig
@@ -98,13 +99,22 @@ def embedded_reply(instance, scope, *, key, project=False):
     return ref.ref
 
 
+def _assert_directory_clues(packet, refs):
+    assert {item["ref"] for item in packet["items"]} == refs
+    assert packet["status"] == "partial" and packet["answerability"] == "unknown"
+    for item in packet["items"]:
+        assert is_clue_applicability(item["applicability"])
+        assert item["basis"] == "derived_summary" and item["expandable"] is True
+        assert f'inspect("{item["ref"]}@{item["revision"]}")' in item["content"]
+
+
 def test_disabled_query_embedding_keeps_embedded_assistant_lexical_evidence(tmp_path):
     """A configured index with no query route has not checked any source by vector."""
     instance, store = runtime(tmp_path, embedding=False)
     try:
         ref = embedded_reply(instance, "TEST-z", key="disabled")
         packet = instance.core.recall_packet(instance.config.context(), recall_request(query=QUERY), deadline_seconds=2)
-        assert ref in {item["ref"] for item in packet["items"]}, packet["gaps"]
+        _assert_directory_clues(packet, {ref})
         assert "vector_unavailable" in packet["gaps"]
         assert not any(gap.startswith("vector_error:") for gap in packet["gaps"])
         assert store.searched == []
@@ -114,7 +124,7 @@ def test_disabled_query_embedding_keeps_embedded_assistant_lexical_evidence(tmp_
 
 @pytest.mark.parametrize("project", [False, True], ids=["other-scope", "partial-project-scope"])
 def test_partial_runtime_search_keeps_lexical_evidence_in_unchecked_partitions(tmp_path, monkeypatch, project):
-    """An unchecked scope stays available; an incomplete project scan conservatively retains its logical scope."""
+    """A partial vector scan records its coverage while lexical matches stay inspectable."""
     scopes = ("TEST-a",) if project else ("TEST-a", "TEST-z")
     instance, store = runtime(tmp_path, embedding=True, scopes=scopes, project=project)
     try:
@@ -125,23 +135,20 @@ def test_partial_runtime_search_keeps_lexical_evidence_in_unchecked_partitions(t
         store.after_search = lambda: clock.__setitem__(0, clock[0] + 1.1)
         packet = instance.core.recall_packet(instance.config.context(), recall_request(query=QUERY), deadline_seconds=2)
         assert len(store.searched) == 1
-        refs = {item["ref"] for item in packet["items"]}
-        assert unchecked in refs, packet["gaps"]
-        if not project:
-            assert checked not in refs
+        _assert_directory_clues(packet, {unchecked, checked})
         assert "vector_search_incomplete" in packet["gaps"]
     finally:
         instance.close()
 
 
-def test_complete_empty_runtime_search_can_exclude_embedded_assistant_lexical_hits(tmp_path):
-    """An empty result can constrain lexical hits when every allowed partition was actually searched."""
+def test_complete_empty_runtime_search_keeps_a_lexical_directory_clue(tmp_path):
+    """A completed vector search records full coverage. The model-free fallback retains the lexical clue."""
     instance, store = runtime(tmp_path, embedding=True)
     try:
         ref = embedded_reply(instance, "TEST-z", key="complete")
         packet = instance.core.recall_packet(instance.config.context(), recall_request(query=QUERY), deadline_seconds=2)
         assert len(store.searched) == 2
-        assert ref not in {item["ref"] for item in packet["items"]}
+        _assert_directory_clues(packet, {ref})
         assert "vector_unavailable" not in packet["gaps"]
         assert "vector_search_incomplete" not in packet["gaps"]
     finally:

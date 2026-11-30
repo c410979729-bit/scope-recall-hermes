@@ -1,6 +1,6 @@
 # Scope Recall
 
-Scope Recall `4.0.7` lets your assistants find earlier conversations and show where an answer came from.
+Scope Recall `4.1.0` lets your assistants find earlier conversations and show where an answer came from.
 You can keep memory on one computer or share a store across your own agents. Capture and text search work without a model budget.
 
 ## Quick start
@@ -22,6 +22,18 @@ To install from source, run `python -m pip install -U ".[codex]"` from the repos
 | DeepSeek Harness | [Setup and plugin check](docs/install/dsh.md) |
 
 Cherry Studio can search an existing store through MCP. Use another connected host to capture the test phrase.
+
+## How recall works
+
+Recall brings together text matches, structured claims and vector matches when a vector route is configured. Relevant
+evidence can be injected with source references, and weaker matches can appear as clues that the assistant can expand
+with `inspect`. Automatic recall tracks what has already been delivered in the session and can filter restatements of
+instructions the host has already loaded.
+
+Local reranking is optional. Install the `rerank-onnx` extra and download the `hs-rerank-1` assets for your store. The
+default `auto` gatekeeper mode uses the local scorer when it is ready. A worker-managed resident recall service can keep
+recall ready between prompts for supported shared stores and standalone Hermes installations.
+[Local reranking and resident recall](docs/configuration.md#recall-and-reranking)
 
 ## Using your store
 

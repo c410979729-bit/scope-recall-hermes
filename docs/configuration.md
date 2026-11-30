@@ -69,6 +69,7 @@ Credentials are environment variable references. Never put their values in a rou
 | <a id="recall_log_bytes"></a>`recall_log_bytes` | `int` | `33554432` |
 | <a id="recall_log_queue"></a>`recall_log_queue` | `int` | `128` |
 | <a id="resident_recall_minutes"></a>`resident_recall_minutes` | `int &#124; None` | `null` |
+| <a id="gatekeeper"></a>`gatekeeper` | `GatekeeperConfig` | `{"mode": "auto", "reranker": null, "local_min_score": 0.75, "local_empty_threshold": 0.75}` |
 
 ## InstanceBinding
 
@@ -203,8 +204,34 @@ Credentials are environment variable references. Never put their values in a rou
 | <a id="reserve_output"></a>`reserve_output` | `int` | `8192` |
 | `max_request_bytes` | `int` | `24576` |
 
+## GatekeeperConfig
+
+| Field | JSON input type | Default when omitted |
+|---|---|---|
+| <a id="mode"></a>`mode` | `str` | `"auto"` |
+| <a id="reranker"></a>`reranker` | `RerankRouteConfig &#124; None` | `null` |
+| <a id="local_min_score"></a>`local_min_score` | `float` | `0.75` |
+| <a id="local_empty_threshold"></a>`local_empty_threshold` | `float` | `0.75` |
+
+## RerankRouteConfig
+
+| Field | JSON input type | Default when omitted |
+|---|---|---|
+| `model` | `str` | `required` |
+| `endpoint` | `str` | `required` |
+| `credential_env` | `str &#124; None` | `null` |
+| <a id="min_score"></a>`min_score` | `float &#124; None` | `null` |
+| <a id="empty_verdict_threshold"></a>`empty_verdict_threshold` | `float &#124; None` | `null` |
+
 Nested objects use the definitions above: binding → InstanceBinding; auxiliary → AuxiliaryRuntimeConfig;
-budget → BudgetPolicy; pricing values → ModelPricing; subscription_budget → SubscriptionBudgetPolicy.
+budget → BudgetPolicy; pricing values → ModelPricing; subscription_budget → SubscriptionBudgetPolicy;
+gatekeeper → GatekeeperConfig; reranker → RerankRouteConfig.
 In model_token_caps each model maps to an object with input and output integers or null; both keys are stated.
 Embedding descriptor fields may be omitted together to select the built-in space.
 On EmbeddingRouteConfig, credential_env may be omitted or null only when endpoint addresses a loopback host; query_prefix and document_prefix move together into the space digest and require an explicit vector_threshold.
+
+## Recall and reranking
+
+Recall collects lexical and structured matches and uses vector matches when a vector route is available.
+For automatic recall, `gatekeeper.mode` selects candidate scoring (`auto`, `reranker`, `llm`, `clue_only`, or `off`). With `auto` (default), a ready local ONNX scorer (`hs-rerank-1`, extra `rerank-onnx`, warmed via `scope-recall warmup-reranker --config <path>`) is preferred ahead of an explicit HTTPS `gatekeeper.reranker` route or an approved consolidation route.
+`resident_recall_minutes` (`0..1440`) configures the worker-managed loopback resident recall service so short-lived hooks can reuse a warm local scorer and snapshot.

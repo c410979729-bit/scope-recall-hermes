@@ -93,9 +93,7 @@
    "reportGeneralTypeIssues": 2
   },
   "core/recall_channels.py": {
-   "reportArgumentType": 2,
-   "reportAttributeAccessIssue": 2,
-   "reportOptionalMemberAccess": 2
+   "reportArgumentType": 2
   },
   "core/recall_needs.py": {
    "reportGeneralTypeIssues": 1,
@@ -108,8 +106,7 @@
    "reportArgumentType": 1
   },
   "core/retrieval_storage.py": {
-   "reportArgumentType": 1,
-   "reportOperatorIssue": 1
+   "reportArgumentType": 1
   },
   "core/source_storage.py": {
    "reportArgumentType": 4,
@@ -186,9 +183,6 @@
    "reportArgumentType": 6,
    "reportOptionalSubscript": 1
   },
-  "runtime/instance_config.py": {
-   "reportArgumentType": 4
-  },
   "runtime/models.py": {
    "reportArgumentType": 1,
    "reportAssignmentType": 1,
@@ -251,14 +245,8 @@
     "tool_use_source_event": 9
    }
   },
-  "adapters/clients/handler.py": {
-   "BLE001": 2
-  },
   "adapters/clients/hook_entry.py": {
    "BLE001": 2
-  },
-  "adapters/clients/hook_events.py": {
-   "E501": 1
   },
   "adapters/clients/local_endpoint.py": {
    "PLR0911": {
@@ -279,10 +267,6 @@
    "B905": 1,
    "E501": 1
   },
-  "adapters/clients/remote_server.py": {
-   "UP017": 3,
-   "UP035": 1
-  },
   "adapters/clients/session_marks.py": {
    "UP037": 2
   },
@@ -302,11 +286,6 @@
    },
    "UP017": 1
   },
-  "adapters/hermes/capture.py": {
-   "PLR0913": {
-    "CaptureWriter.write": 9
-   }
-  },
   "adapters/hermes/gating.py": {
    "UP045": 1
   },
@@ -317,16 +296,6 @@
    "UP006": 8,
    "UP035": 2,
    "UP045": 1
-  },
-  "adapters/hermes/provider.py": {
-   "UP006": 6,
-   "UP017": 1,
-   "UP035": 2,
-   "UP045": 1
-  },
-  "adapters/hermes/session_binding.py": {
-   "BLE001": 2,
-   "UP031": 1
   },
   "adapters/hermes/tool_surface.py": {
    "UP006": 3,
@@ -358,9 +327,6 @@
    "E501": 1,
    "UP035": 1
   },
-  "core/admission.py": {
-   "E501": 3
-  },
   "core/artifact_storage.py": {
    "E501": 2,
    "PLR0913": {
@@ -379,18 +345,8 @@
   "core/candidate_tables.py": {
    "UP017": 2
   },
-  "core/capture_inbox.py": {
-   "E501": 1,
-   "PLR0913": {
-    "_commit": 9
-   },
-   "UP017": 2
-  },
   "core/claim_storage.py": {
    "E501": 10
-  },
-  "core/consolidate.py": {
-   "B905": 2
   },
   "core/deadline.py": {
    "UP035": 1
@@ -416,13 +372,7 @@
   "core/episodes.py": {
    "E501": 3
   },
-  "core/evidence_question.py": {
-   "UP035": 1
-  },
   "core/fact_actions.py": {
-   "UP037": 1
-  },
-  "core/fact_identity.py": {
    "UP037": 1
   },
   "core/fact_temporal_semantics.py": {
@@ -441,9 +391,6 @@
   "core/gating.py": {
    "E501": 1
   },
-  "core/inbox_rules.py": {
-   "E501": 1
-  },
   "core/index_rebuild.py": {
    "E501": 2,
    "UP017": 2
@@ -457,30 +404,8 @@
     "link": 10
    }
   },
-  "core/mutate.py": {
-   "E501": 3
-  },
   "core/read_views.py": {
    "UP035": 1
-  },
-  "core/recall.py": {
-   "BLE001": 2,
-   "C901": {
-    "RetrievalPipeline._expand": 17
-   }
-  },
-  "core/recall_channels.py": {
-   "BLE001": 3
-  },
-  "core/recall_packet.py": {
-   "B905": 1,
-   "BLE001": 2,
-   "PLR0911": {
-    "RecallPacketCompiler._fence": 9
-   }
-  },
-  "core/recall_policy.py": {
-   "UP017": 1
   },
   "core/recall_scope.py": {
    "B905": 1,
@@ -494,9 +419,6 @@
    },
    "E501": 3
   },
-  "core/requalify.py": {
-   "E501": 3
-  },
   "core/restore.py": {
    "E501": 9
   },
@@ -506,20 +428,6 @@
   "core/retrieval_hydration.py": {
    "E501": 1,
    "UP017": 1
-  },
-  "core/retrieval_storage.py": {
-   "B905": 1,
-   "C901": {
-    "RetrievalStorage.collection": 16
-   },
-   "E501": 5,
-   "PLR0912": {
-    "RetrievalStorage.collection": 17
-   },
-   "UP035": 1
-  },
-  "core/schema.py": {
-   "E501": 18
   },
   "core/source_qualification.py": {
    "E501": 2
@@ -570,18 +478,6 @@
     "drain_worker": 71
    }
   },
-  "core/worker_candidates.py": {
-   "BLE001": 1,
-   "PLR0911": {
-    "process_candidate_evaluation": 11
-   },
-   "PLR0913": {
-    "_candidate_failure": 11
-   }
-  },
-  "core/worker_consolidation.py": {
-   "BLE001": 1
-  },
   "core/worker_outcomes.py": {
    "E501": 3,
    "PLR0913": {
@@ -612,9 +508,6 @@
    "BLE001": 3,
    "UP035": 1
   },
-  "maintenance/cli.py": {
-   "E501": 1
-  },
   "maintenance/doctor_store.py": {
    "E501": 1,
    "PLR0915": {
@@ -637,9 +530,6 @@
   },
   "maintenance/install_receipt.py": {
    "UP035": 1
-  },
-  "maintenance/install_remote.py": {
-   "UP017": 1
   },
   "maintenance/legacy_catalog.py": {
    "E501": 14
@@ -726,26 +616,10 @@
    "UP012": 1,
    "UP041": 1
   },
-  "runtime/auxiliary.py": {
-   "UP035": 1
-  },
   "runtime/codex_cli.py": {
    "B905": 1
   },
-  "runtime/consolidation_models.py": {
-   "UP037": 1
-  },
   "runtime/embedding_retry.py": {
-   "UP035": 1
-  },
-  "runtime/instance.py": {
-   "BLE001": 4,
-   "C901": {
-    "_LazyVectorPort.search": 17
-   }
-  },
-  "runtime/model_budget.py": {
-   "BLE001": 2,
    "UP035": 1
   },
   "runtime/models.py": {
@@ -953,7 +827,7 @@
   },
   "tests/contract/test_worker_incremental_batch.py": {
    "E501": 7,
-   "F841": 3
+   "F841": 2
   },
   "tests/host/codex/test_mcp.py": {
    "PLR0915": {

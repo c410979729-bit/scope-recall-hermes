@@ -504,12 +504,13 @@ def test_retelling_that_drops_original_control_clause_is_kept(restatement_store,
 
 
 @pytest.mark.parametrize("host", ["hermes", "codex", "claude-code", "workbuddy", "dsh"])
-def test_rendered_retelling_names_original_without_changing_evidence(restatement_store, host):
+@pytest.mark.parametrize("mode", ["auto", "current"])
+def test_rendered_retelling_names_original_without_changing_evidence(restatement_store, host, mode):
 
     core, contexts = restatement_store
     first = _record(restatement_store, "TEST-project 配色使用蓝色图标，背景使用白色。")
     repeat = _record(restatement_store, "你之前说过：" + first.event["content"] + "需要附上色样。", entry=1)
-    packet = core.recall_packet(contexts[2], recall_request(query="TEST-project 配色"), deadline_seconds=10)
+    packet = core.recall_packet(contexts[2], recall_request(query="TEST-project 配色", mode=mode), deadline_seconds=10)
     item = next(row for row in packet["items"] if row["ref"] == repeat.ref)
     rendered = render_recall_packet_context(packet, installation_id="TEST-render", session_id="TEST-render")
     injected = render_host_recall_context(rendered.canonical_text, context=rendered.context, entry=(host, host))
@@ -519,7 +520,13 @@ def test_rendered_retelling_names_original_without_changing_evidence(restatement
     assert "entry-b retelling" in visible["qualification_reason"].lower()
     assert visible["entries"] == [{"id": "entry-b", "name": "entry-b"}]
     assert len(visible["qualification_reason"]) <= 120
-    assert visible["content"] == item["content"] == repeat.event["content"]
+    assert visible["content"] == item["content"]
+    if mode == "current":
+        assert visible["content"] == repeat.event["content"]
+    else:
+        assert visible["expandable"] is True and visible["basis"] == "derived_summary"
+        assert f'inspect("{repeat.ref}@1")' in visible["content"]
+        assert repeat.event["content"] not in visible["content"]
     assert visible["evidence_refs"] == item["evidence_refs"] == [f"{repeat.ref}@1"]
     assert "restatement_of" not in item
 
@@ -677,7 +684,9 @@ def test_real_client_capture_pairs_assistant_under_same_installation_owner(
             assert len(reads) == 1, reads
         assert [obj.ref for _, obj in result] == [first.ref, repeat.ref]
         assert result[1][1].basis == "derived_summary"
-        packet = b.core.recall_packet(reader, recall_request(query="TEST-project 配色"), deadline_seconds=10)
+        packet = b.core.recall_packet(
+            reader, recall_request(query="TEST-project 配色", mode="current"), deadline_seconds=10
+        )
         rendered = render_recall_packet_context(packet, installation_id="TEST-render", session_id="TEST-third")
         injected = render_host_recall_context(rendered.canonical_text, context=rendered.context)
         visible = next(item for item in json.loads(injected.split("\n", 1)[1])["items"] if item["ref"] == repeat.ref)

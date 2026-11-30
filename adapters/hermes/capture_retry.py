@@ -417,8 +417,11 @@ class CaptureRetry:
         when the store could not say in that time."""
         if not isinstance(self._adapter._core, MemoryCore) or self._adapter._identity is None:
             return None
+        identity = self._adapter._identity
+        if identity.read_only or not identity.runtime_audience.allowed_scope_ids:
+            return 0
         try:
-            context = self._adapter._identity.trusted_context()
+            context = identity.trusted_context()
             scopes = sorted(context.allowed_scope_ids)
             with self._adapter._core.storage.read(context, remaining_seconds=remaining_seconds) as tx:
                 return (

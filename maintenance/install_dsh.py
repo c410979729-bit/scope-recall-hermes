@@ -49,7 +49,7 @@ from .install_client import (  # noqa: F401 -- install.py calls these on every h
     validate_local_platforms,
     validate_owner_logins,
 )
-from .install_common import SKILLS, InstallError, InstallPlan, like_original, read_host_file
+from .install_common import SKILLS, InstallError, InstallPlan, like_original, read_host_file, remote_client_argv
 
 HOST = "dsh"
 PATCH_FILENAME = "cordis.patch.yml"
@@ -147,29 +147,26 @@ def _rows(plan: InstallPlan, remote: dict[str, Any] | None = None) -> list[str]:
         f"        serverName: {MCP_SERVER_NAME}",
     ]
     if remote is not None:
-        token = remote["token_file"].read_text(encoding="utf-8").strip()
-        lines += [
-            "        transport: streamable-http",
-            f"        url: {_scalar(remote['url'] + '/mcp')}",
-            "        headers:",
-            f"          Authorization: {_scalar('Bearer ' + token)}",
-        ]
-    else:
-        lines += [
-            "        transport: stdio",
-            f"        command: {_scalar(python)}",
-            "        args: [" + ", ".join(_scalar(arg) for arg in args) + "]",
-        ]
+        python, *args = remote_client_argv(plan.python_executable, remote["config"], mcp=True)
+    lines += [
+        "        transport: stdio",
+        f"        command: {_scalar(python)}",
+        "        args: [" + ", ".join(_scalar(arg) for arg in args) + "]",
+    ]
     lines.append(END)
     return lines
 
 
-def remote_files(config: dict[str, Any], home: Path, python: Path) -> dict[Path, bytes]:
+def remote_files(config: dict[str, Any], home: Path, python: Path, *, remove: bool = False) -> dict[Path, bytes]:
     """Render a remote dsh install without attaching a local store, using the same patch ownership/privacy rules.
 
     The client.json path identifies the block, not a local entry home.  The state directory holds only the
     plugin's status and unacknowledged record; credentials for the store's models stay on the server.
     """
+    patch = home / PATCH_FILENAME
+    if remove:
+        unmerged = unmerged_file(config["config"], patch)
+        return {patch: unmerged} if unmerged is not None else {}
     plan = InstallPlan(
         host=HOST,
         target_plugin_dir=home,
@@ -183,11 +180,23 @@ def remote_files(config: dict[str, Any], home: Path, python: Path) -> dict[Path,
     source = plugin_source()
     if read_host_file(path) != source:
         changed[path] = source
-    path = home / PATCH_FILENAME
-    merged = merged_file(plan, path, rows=_rows(plan, remote=config))
+    merged = merged_file(plan, patch, rows=_rows(plan, remote=config))
     if merged is not None:
-        changed[path] = merged
+        changed[patch] = merged
     return changed
+
+
+def backup_patch(path: Path) -> bytes | None:
+    """Read a single snapshot for backup, skipping native HTTP headers that may include credentials."""
+    text, raw = read_patch(path)
+    if raw is None:
+        return None
+    operations = _parse(text, path)
+    for row in [*_inserted(operations), *operations]:
+        config = row.get("config") if isinstance(row, dict) else None
+        if isinstance(config, dict) and any(name in config for name in ("headers", "http_headers")):
+            return None
+    return raw
 
 
 def _privacy_rows() -> list[str]:

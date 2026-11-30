@@ -694,6 +694,9 @@ def replay_deletion_ledger(
         # removes affected rows through apply_blocks; unrelated rows survive.
         if not preserve_capture_inbox:
             conn.execute("DELETE FROM capture_inbox")
+            from . import capture_staging
+
+            capture_staging.clear_all(storage.binding.data_directory)
         conn.execute("DELETE FROM consolidation_fragments")
         conn.execute(
             "UPDATE work_items SET consolidation_offset=0 WHERE state IN ('pending','leased') AND work_type='consolidate'"

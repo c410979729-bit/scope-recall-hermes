@@ -596,3 +596,170 @@ def test_no_model_answers_neither_start_nor_extend_the_daily_interval(app, monke
         until = tx.candidates._slowed_until(saved.ref, saved.revision)
     expected = last + timedelta(seconds=SLOW_INTERVAL_SECONDS) if questions >= SLOW_AFTER_QUESTIONS else None
     assert until == expected
+
+
+def test_indexed_settling_scan_matches_exact_questions_without_per_candidate_reads(app, monkeypatch):
+    """Index-preloaded first-hand evidence matches full _question results while skipping N+1 scans."""
+    from scope_recall.core import candidate_sweeps
+    from scope_recall.core.candidate_tables import CandidateTables
+
+    core, ctx = app
+    for index in range(6):
+        _register(core, ctx, index)
+    for extra in range(20):
+        capture(
+            core,
+            ctx,
+            f"entity0 property0 sharedtoken 值0。{'x' * 900} TEST-over16-{extra}",
+            key=f"TEST-over16/{extra}",
+        )
+    _retire_live_evaluations(core)
+    _settle(core)
+
+    with core.storage.read(ctx) as tx:
+        expected_summary = tx.candidates.settling_summary(now=core.clock.utc_now())
+        expected_due = tx.candidates.settled_to_schedule(now=core.clock.utc_now(), limit=64)
+    assert expected_due, "fixture has settled candidates with new first-hand evidence"
+
+    question_calls = []
+    real_question = CandidateTables._question
+
+    def tracked_question(self, ref, revision):
+        question_calls.append((ref, revision))
+        return real_question(self, ref, revision)
+
+    monkeypatch.setattr(candidate_sweeps, "_INDEX_SCAN_MIN_ROWS", 1)
+    monkeypatch.setattr(CandidateTables, "_question", tracked_question)
+    with core.storage.read(ctx) as tx:
+        indexed_summary = tx.candidates.settling_summary(now=core.clock.utc_now())
+        indexed_due = tx.candidates.settled_to_schedule(now=core.clock.utc_now(), limit=64)
+    assert indexed_summary == expected_summary
+    assert indexed_due == expected_due
+    assert question_calls == []
+
+
+@pytest.mark.parametrize("mode", ["duplicate_head", "advanced_revision"])
+def test_cross_slot_normalization_inherits_answered_fingerprint_and_stays_settled(app, mode):
+    """Cross-slot normalization onto an existing sibling retires queued duplicates and inherits the fingerprint."""
+    from test_claims import accept
+
+    core, ctx = app
+    src = capture(core, ctx, "entity-slot 的序列号可能是 AlphaValue。", key="TEST-slot/1")
+    base_draft = draft(
+        src,
+        "AlphaValue",
+        kind="fact",
+        subject="entity-slot",
+        predicate="序列号",
+        statement_kind="assertion",
+    )
+    cond_draft = {**base_draft, "conditions": ["默认"]}
+    if mode == "duplicate_head":
+        slot_a = accept(core, ctx, cond_draft).items[0]
+        slot_b = accept(core, ctx, base_draft).items[0]
+        expected_rev = 1
+    else:
+        with core.storage.write(ctx) as tx:
+            slot_a = tx.claims.append(
+                "TEST-scope",
+                cond_draft,
+                Qualification("proposed", "inferred_suggestion", "TEST_candidate"),
+                recorded_at=core.clock.utc_now(),
+            )
+            slot_b = tx.claims.append(
+                "TEST-scope",
+                base_draft,
+                Qualification("proposed", "inferred_suggestion", "TEST_candidate"),
+                recorded_at=core.clock.utc_now(),
+            )
+            tx.candidates.register(slot_a.ref, slot_a.revision, observed_at=core.clock.utc_now())
+            tx.candidates.register(slot_b.ref, slot_b.revision, observed_at=core.clock.utc_now())
+        expected_rev = 2
+    assert slot_a.ref != slot_b.ref
+    _finish_source_work(core)
+    normalized = {
+        **base_draft,
+        "conditions": [],
+        "evidence_spans": [
+            {"source_ref": src.ref, "source_revision": src.revision, "quote": src.event["content"]},
+        ],
+    }
+    evaluator = Evaluator(normalized)
+    core.drain_worker(ctx, max_items=4, remaining_seconds=20, consolidation=evaluator)
+    assert evaluator.calls == 1
+    assert core.claim_history(ctx, slot_b.ref)[-1].revision == expected_rev
+    _settle(core)
+    with core.storage.read(ctx) as tx:
+        assert tx.candidates.settled_to_schedule(now=core.clock.utc_now(), limit=64) == ()
+        row_b = tx.candidates._lifecycle_row(slot_b.ref, expected_rev)
+        assert row_b["reason"] != "authority_revoked"
+    assert _sweep(core, ctx, limit=64) == 0
+    capture(core, ctx, "再次提到 entity-slot 序列号 AlphaValue。", key="TEST-slot/2")
+    _settle(core)
+    assert _sweep(core, ctx, limit=64) >= 1
+
+
+def test_cosmetic_revision_drift_counts_prior_verdicts_and_stops_unrestated_loop(app):
+    """Model attempts across revisions of one candidate count toward AUTOMATIC_VERDICTS and stop cosmetic churn."""
+    core, ctx = app
+    src1 = capture(core, ctx, "entity-drift：不是 DriftVal。", key="TEST-drift/1")
+    proposal = draft(
+        src1, "不是 DriftVal", kind="fact", subject="entity-drift", predicate="序列号", statement_kind="assertion"
+    )
+    with core.storage.write(ctx) as tx:
+        saved = tx.claims.append(
+            "TEST-scope",
+            proposal,
+            Qualification("proposed", "inferred_suggestion", "TEST_candidate"),
+            recorded_at=core.clock.utc_now(),
+        )
+        tx.candidates.register(saved.ref, saved.revision, observed_at=core.clock.utc_now())
+    _finish_source_work(core)
+
+    class DriftingEvaluator:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def evaluate_candidate(self, _candidate, sources, *, remaining_seconds):
+            del remaining_seconds
+            self.calls += 1
+            drifted = {
+                **proposal,
+                "valid_from": None if self.calls % 2 == 1 else src1.event["occurred_at"],
+                "evidence_spans": [
+                    {"source_ref": src1.ref, "source_revision": src1.revision, "quote": src1.event["content"]}
+                ],
+            }
+            return __import__("json").dumps(
+                {
+                    "protocol_version": "1.1",
+                    "source_refs": [f"{s.ref}@{s.revision}" for s in sources],
+                    "claim_proposals": [drifted],
+                    "resume_proposals": [],
+                    "reference_proposals": [],
+                },
+                ensure_ascii=False,
+            )
+
+    evaluator = DriftingEvaluator()
+    # Verdict 1 moves rev 1 -> rev 2 while staying proposed (waiting_evidence).
+    core.drain_worker(ctx, max_items=4, remaining_seconds=20, consolidation=evaluator)
+    assert evaluator.calls == 1
+    assert core.claim_history(ctx, saved.ref)[-1].revision == 2
+    assert core.claim_history(ctx, saved.ref)[-1].state == "proposed"
+    # A second un-restated mention triggers verdict 2, moving rev 2 -> rev 3.
+    capture(core, ctx, "今天查看了 entity-drift 序列号 的日志。", key="TEST-drift/2")
+    _settle(core)
+    assert _sweep(core, ctx) == 1
+    _finish_source_work(core)
+    core.drain_worker(ctx, max_items=4, remaining_seconds=20, consolidation=evaluator)
+    assert evaluator.calls == 2
+    assert core.claim_history(ctx, saved.ref)[-1].revision == 3
+
+    # A third un-restated mention on rev 3 sees 2 prior model verdicts across rev 1..2 and does NOT re-invoke the LLM.
+    capture(core, ctx, "顺便记录 entity-drift 序列号 的状态正常。", key="TEST-drift/3")
+    _settle(core)
+    assert _sweep(core, ctx) == 0
+    _finish_source_work(core)
+    core.drain_worker(ctx, max_items=4, remaining_seconds=20, consolidation=evaluator)
+    assert evaluator.calls == 2

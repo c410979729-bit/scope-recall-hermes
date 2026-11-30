@@ -9,13 +9,15 @@ from typing import Protocol, cast
 
 from ..contracts import ContractError, SourceEvent, TrustedContext, decode_payload, import_source_fingerprint
 from . import private
-from .admission import AdmissionPolicy, decision_marker
-from .candidate_lifecycle import CandidateSourceTrigger
+from .admission import AdmissionPolicy, classify, decision_marker
+from .candidate_lifecycle import SOURCE_MATCH_LIMIT, CandidateSourceTrigger
+from .candidate_tables import ECHO_ORIGINS
 from .entry_control import capture_refusal
 from .events import prepare_capture
 from .injection_guard import screen_sources
 from .source_admission import admit_source, observe_admitted
 from .source_records import SourceWrite
+from .source_storage import source_reference
 from .storage import SQLiteStorage
 from .truth_connection import TruthDatabaseConnectionError
 from .writer_lease import TruthWriterBusyError
@@ -165,6 +167,78 @@ def _capture_left(clock, started, budget):
     return left
 
 
+def _candidate_watermark(conn) -> tuple:
+    """Fast O(log N) B-tree watermark over claim heads, evaluations and active candidate lifecycles."""
+    return (
+        conn.execute("SELECT max(rowid) FROM claim_versions").fetchone()[0],
+        conn.execute("SELECT max(evaluation_id) FROM candidate_evaluations").fetchone()[0],
+        conn.execute(
+            "SELECT max(updated_at) FROM candidate_lifecycle WHERE processing_state='pending_evaluation'"
+        ).fetchone()[0],
+        conn.execute(
+            "SELECT max(updated_at) FROM candidate_lifecycle WHERE processing_state='waiting_evidence'"
+        ).fetchone()[0],
+    )
+
+
+def _prematch_candidates(
+    storage: SQLiteStorage,
+    clock: CaptureClock,
+    context: TrustedContext,
+    prepared,
+    *,
+    scope_id: str,
+    started: float,
+    remaining_seconds: float,
+    admission_policy: AdmissionPolicy | None,
+) -> tuple[dict[tuple[str, int], list[tuple[str, int]]], tuple | None]:
+    """Find candidate heads for sources that can contribute evidence before taking the writer lease."""
+    eligible = [
+        event
+        for event in prepared.events
+        # Lifecycle records still use ordinary admission in the commit. They
+        # do not warrant opening an extra transaction for candidate prefetch.
+        if event.get("origin") not in ECHO_ORIGINS
+        and event.get("origin") != "host_generated"
+        and classify(event, admission_policy).disposition != "source_only"
+    ]
+    if not eligible:
+        return {}, None
+    left = remaining_seconds - (clock.monotonic() - started)
+    if left <= 0.05:
+        return {}, None
+    verified_import = context.import_provenance is not None
+    matched: dict[tuple[str, int], list[tuple[str, int]]] = {}
+    watermark: tuple | None = None
+    try:
+        with storage.read(context, remaining_seconds=min(1.5, left * 0.5, max(0.25, left - 0.2))) as tx:
+            watermark = _candidate_watermark(tx._check())
+            for event in eligible:
+                if remaining_seconds - (clock.monotonic() - started) <= 0.05:
+                    return {}, None
+                raw_origin = str(event.get("origin") or "origin_unknown")
+                effective_origin = (
+                    str(event.get("source_original_origin") or "origin_unknown")
+                    if raw_origin == "imported" and verified_import
+                    else ("origin_unknown" if raw_origin == "imported" else raw_origin)
+                )
+                ref = source_reference(context.binding.installation_id, str(event["source_event_key"]))
+                revision = int(event.get("source_revision") or 1)
+                rows = tx.candidates.matching_candidates_for_event(
+                    content=event["content"],
+                    effective_origin=effective_origin,
+                    scope_id=scope_id,
+                    project_id=context.project_id,
+                    branch_id=context.branch_id,
+                    limit=SOURCE_MATCH_LIMIT + 1,
+                    exclude_source=(ref, revision),
+                )
+                matched[(ref, revision)] = [(row["candidate_ref"], row["candidate_revision"]) for row in rows]
+    except (ContractError, sqlite3.Error, TruthDatabaseConnectionError):
+        return {}, None
+    return matched, watermark
+
+
 def record_event(
     storage: SQLiteStorage,
     clock: CaptureClock,
@@ -190,6 +264,16 @@ def record_event(
         )
     if _prepared is None:
         context = _import_context(value, context, prepared)
+    prematched, prematched_watermark = _prematch_candidates(
+        storage,
+        clock,
+        context,
+        prepared,
+        scope_id=scope_id,
+        started=started,
+        remaining_seconds=remaining_seconds,
+        admission_policy=admission_policy,
+    )
     try:
         with storage.write(context, remaining_seconds=remaining_seconds - (clock.monotonic() - started)) as tx:
             tx.claims.require_request_message(
@@ -241,7 +325,14 @@ def record_event(
                 lambda: _capture_left(clock, started, remaining_seconds),
             )
             mutations = _capture_mutations(tx, clock, receipts)
-            candidate_triggers = observe_admitted(tx, clock, candidate_sources)
+            reusable = (
+                prematched_watermark is not None
+                and not mutations
+                and _candidate_watermark(tx._check()) == prematched_watermark
+            )
+            candidate_triggers = observe_admitted(
+                tx, clock, candidate_sources, matched_by_version=prematched if reusable else None
+            )
             if _inbox_token is not None:
                 tx._check(write=True).execute("DELETE FROM capture_inbox WHERE token=?", (_inbox_token,))
     except ContractError as exc:

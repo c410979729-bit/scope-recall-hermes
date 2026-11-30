@@ -26,13 +26,13 @@ from .install_client import (  # noqa: F401 -- the common installer calls this i
     validate_local_platforms,
     validate_owner_logins,
 )
-from .install_common import InstallError, InstallPlan
+from .install_common import REMOTE_CLIENT_MODULE as REMOTE_MODULE
+from .install_common import InstallError, InstallPlan, remote_client_argv
 from .install_workbuddy import encode_config, option, read_config, same_path, with_server, without_server, words
 
 HOST = "antigravity"
 HOOK_MODULE = "scope_recall.adapters.clients.hook_entry"
 MCP_MODULE = "scope_recall.adapters.clients.mcp_entry"
-REMOTE_MODULE = "scope_recall.adapters.codex.remote_client"
 HOOK_TIMEOUTS = {"SessionStart": 10, "PreInvocation": 15, "PostInvocation": 10, "Stop": 10}
 RESTART_NOTE = "reload Antigravity customizations after installation; a disabled hook or MCP server stays disabled"
 _ENTRY = install_client.AttachedEntry(HOST, "Antigravity")
@@ -175,19 +175,15 @@ def files(
     remove: bool = False,
 ) -> dict[Path, bytes]:
     """Compute only changed settings for local installation or the remote transport shim."""
-    where = ["--config", identity.as_posix()] if remote else ["--home", identity.as_posix(), "--host", HOST]
-    extra = ["--env-file", env_file.as_posix()] if env_file is not None and not remote else []
-    hook = [python.as_posix(), "-I", "-B", "-m", REMOTE_MODULE if remote else HOOK_MODULE, *where, *extra]
-    server_args = [
-        "-I",
-        "-B",
-        "-m",
-        REMOTE_MODULE if remote else MCP_MODULE,
-        *(["mcp"] if remote else []),
-        *where,
-        *extra,
-    ]
-    server = {"command": python.as_posix(), "args": server_args}
+    if remote:
+        hook = remote_client_argv(python, identity)
+        mcp = remote_client_argv(python, identity, mcp=True)
+    else:
+        where = ["--home", identity.as_posix(), "--host", HOST]
+        extra = ["--env-file", env_file.as_posix()] if env_file is not None else []
+        hook = [python.as_posix(), "-I", "-B", "-m", HOOK_MODULE, *where, *extra]
+        mcp = [python.as_posix(), "-I", "-B", "-m", MCP_MODULE, *where, *extra]
+    server = {"command": mcp[0], "args": mcp[1:]}
     changed = {}
     for path in host_config_files(home):
         value, raw = read_config(path)

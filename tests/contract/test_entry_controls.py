@@ -268,7 +268,7 @@ def test_entry_state_fences_session_brief_and_delivery(app):
     from tests.contract.test_claims import initial
 
     core, context = app
-    item, _ = initial(core, context, when=core.clock.now)
+    item, _ = initial(core, context, when=core.clock.now, importance=4)
     with core.storage.write(context) as tx:
         rebuild_scope(tx, "TEST-scope", core.clock.now)
     owner = MemoryManagement(core, InstallationMaintenance(context))
@@ -300,7 +300,7 @@ def test_brief_confirmation_rechecks_entry_in_write_transaction(app, monkeypatch
     from tests.contract.test_claims import initial
 
     core, context = app
-    item, _ = initial(core, context, when=core.clock.now)
+    item, _ = initial(core, context, when=core.clock.now, importance=4)
     with core.storage.write(context) as tx:
         rebuild_scope(tx, "TEST-scope", core.clock.now)
     owner = MemoryManagement(core, InstallationMaintenance(context))
@@ -329,7 +329,7 @@ def test_prepared_brief_cannot_replace_its_entry_fence(app):
     from tests.contract.test_claims import initial
 
     core, context = app
-    item, _ = initial(core, context, when=core.clock.now)
+    item, _ = initial(core, context, when=core.clock.now, importance=4)
     with core.storage.write(context) as tx:
         rebuild_scope(tx, "TEST-scope", core.clock.now)
     owner = MemoryManagement(core, InstallationMaintenance(context))
@@ -347,7 +347,7 @@ def test_prepared_brief_cannot_replace_fence_when_becoming_an_injection(app):
     from tests.contract.test_claims import initial
 
     core, context = app
-    item, _ = initial(core, context, when=core.clock.now)
+    item, _ = initial(core, context, when=core.clock.now, importance=4)
     with core.storage.write(context) as tx:
         rebuild_scope(tx, "TEST-scope", core.clock.now)
     owner = MemoryManagement(core, InstallationMaintenance(context))

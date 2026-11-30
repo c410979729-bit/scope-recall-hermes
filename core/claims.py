@@ -6,10 +6,12 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
+from typing import Any
 
 from ..contracts import (
     VALUE_FREE_KINDS,
@@ -19,6 +21,7 @@ from ..contracts import (
     Origin,
     SourcePrincipal,
     nfkc_letters_and_digits,
+    proposal_value_in_evidence,
     utc_timestamp,
     verified_human_principal_ref,
 )
@@ -33,7 +36,14 @@ from .claim_denial import read_denial as read_denial
 from .evidence_support import SupportVerdict, positioned, support_verdict
 from .fact_actions import ClaimDraft, EvidenceReference
 from .fact_evidence import evidence_supports_claim, evidence_supports_relation
-from .fact_identity import fact_frame
+from .fact_identity import (
+    FACT_REPLACEMENT,
+    fact_frame,
+    functional_predicate,
+    functional_predicate_labels,
+    member_predicate,
+    normalize_fact_component,
+)
 from .fact_temporal_semantics import classify_durable_state_clause
 from .source_qualification import (
     AUTHORITY_QUESTION,
@@ -45,6 +55,7 @@ from .source_qualification import (
     attributed_to_another,
     bound_literal,
     condition_supports_value,
+    in_host_pasted_block,
     in_pasted_text,
     is_transient_request,
     preserves_qualifiers,
@@ -55,6 +66,8 @@ from .subject_binding import neighbourhood_binds
 
 @dataclass(frozen=True)
 class RootEvidence:
+    """One source revision, with turn context verified by the transaction when available."""
+
     ref: str
     revision: int
     origin: Origin
@@ -66,6 +79,8 @@ class RootEvidence:
     import_verified: bool = False
     capture_gaps: tuple[str, ...] = ()
     source_principal: SourcePrincipal | None = None
+    turn_context: str | None = None
+    turn_opener: tuple[str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -109,8 +124,9 @@ def canonical_time(value: str | None) -> str | None:
 
 
 def claim_slot(scope_id: str, project_id: str | None, branch_id: str | None, proposal: ClaimProposal) -> str:
-    """Only identical explicit slots merge; aliases/semantic similarity confer no identity."""
+    """Hash a slot within its audience, including the value for additive relations."""
     subject = proposal["subject"]
+    predicate = proposal["predicate"]
     relation = proposal.get("alias")
     if proposal["kind"] == "alias" and proposal["predicate"].startswith("entity_identity:") and relation is not None:
         # A name has one relation in an audience even when its evidence or target changes.
@@ -121,9 +137,14 @@ def claim_slot(scope_id: str, project_id: str | None, branch_id: str | None, pro
         branch_id,
         proposal["kind"],
         subject,
-        proposal["predicate"],
+        predicate,
         sorted(set(proposal["conditions"])),
     ]
+    if proposal["kind"] == "fact":
+        member = member_predicate(predicate)
+        identity[5] = functional_predicate(predicate) or member or predicate
+        if member is not None:
+            identity.append(normalize_fact_component(proposal["value_text"], max_chars=2048, allow_empty=True))
     return hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -145,9 +166,13 @@ def slot_reading(payload) -> tuple[frozenset[str], str, tuple[str, ...]]:
     same-slot judgement (``semantic_proposals.merge_candidates``). Empty frames cannot nominate a candidate.
     A reading decides nothing by itself; health classification uses the strict normalized slot.
     """
+    frame = fact_frame(payload["subject"], payload["predicate"])
+    if payload["kind"] == "fact" and member_predicate(payload["predicate"]) is not None:
+        member = normalize_fact_component(payload["value_text"], max_chars=2048, allow_empty=True)
+        frame += "\x1f" + member
     return (
         slot_kinds(payload["kind"]),
-        fact_frame(payload["subject"], payload["predicate"]),
+        frame,
         tuple(sorted(set(payload["conditions"]))),
     )
 
@@ -175,8 +200,6 @@ def same_assertion(left: ClaimProposal, right: ClaimProposal) -> bool:
 
 def statement_key(payload):
     """Canonical assertion content, excluding evidence, for dependency comparisons."""
-    from .fact_identity import normalize_fact_component
-
     value = {
         key: payload.get(key)
         for key in (
@@ -207,6 +230,17 @@ def statement_key(payload):
 
 _HYPOTHETICAL = re.compile(r"假设|假如|设想|虚构|假定|\b(?:suppose|hypothetic|fictional|what if)\b", re.I)
 _UNDECIDED = re.compile(r"先不要定|还[没未]决定|尚未确定|没有决定|待定|\b(?:not decided|undecided)\b", re.I)
+_ASSISTANT_UNCERTAINTY = re.compile(
+    r"可能|大概|也许|猜测|不确定|待确认|我先查|我去查|正在查|试一下|试试看|"
+    r"\b(?:maybe|perhaps|probably|might\s+be|let\s+me\s+check)\b",
+    re.I,
+)
+_PERSONAL_SUBJECT = re.compile(
+    r"^(?:principal:|unresolved-source:|我(?:的|本人|自己|$)|你(?:的|本人|自己|$)|"
+    r"本人|用户(?:的|本人|$)|当前用户|机主|(?:the )?(?:current[\s_-]+user|user|owner)\b|"
+    r"(?:i|me|my|myself|you|your|yourself)(?:\s|$))",
+    re.I,
+)
 _QUOTED_OTHER = re.compile(r"不是我的|不是我本人|客户原文|\b(?:not my preference|customer said)\b", re.I)
 _LIMIT = re.compile(r"只限|仅限|本次|这次|今天|未授权|除非|\b(?:only this|this time|unless|without permission)\b", re.I)
 _ACCEPTANCE = re.compile(
@@ -289,6 +323,28 @@ def bind_claim_subject(
             if span["source_ref"] == root.ref and span["source_revision"] == root.revision
         ]
 
+    def author_report(root):
+        """Bind either an explicit self-report or a positioned preference in the source's opening."""
+        spans = spans_of(root)
+        if any(
+            in_pasted_text(root.content, span["quote"], start=span.get("start"), end=span.get("end")) for span in spans
+        ):
+            return False
+        kind = proposal["kind"]
+        if self_report_bound(
+            "\n".join(evidence_span_context(root.content, span) for span in spans),
+            spans[0]["quote"] if semantic_support else proposal["value_text"],
+            kind=kind,
+        ):
+            return True
+        return kind == "preference" and any(
+            self_report_bound(
+                root.content, proposal["value_text"], kind=kind, opening_evidence=(span["start"], span["end"])
+            )
+            for span in spans
+            if "start" in span and "end" in span
+        )
+
     not_pasted = all_human_direct and all(
         not in_pasted_text(root.content, span["quote"], start=span.get("start"), end=span.get("end"))
         for root in relevant
@@ -312,21 +368,7 @@ def bind_claim_subject(
     )
     # The context around a quote can leave out what marks pasted text, a speaker's label above it or the fence around
     # it: the whole message is asked.
-    if not relevant or (
-        not verdict_author_bound
-        and not any(
-            self_report_bound(
-                "\n".join(evidence_span_context(root.content, span) for span in spans_of(root)),
-                spans_of(root)[0]["quote"] if semantic_support else proposal["value_text"],
-                kind=proposal["kind"],
-            )
-            and not any(
-                in_pasted_text(root.content, span["quote"], start=span.get("start"), end=span.get("end"))
-                for span in spans_of(root)
-            )
-            for root in relevant
-        )
-    ):
+    if not relevant or (not verdict_author_bound and not any(author_report(root) for root in relevant)):
         bound["subject"] = _unresolved_subject(proposal, roots)
         return bound, False, "subject_not_bound"
     principals = tuple(verified_human_ref(root) for root in relevant)
@@ -476,7 +518,29 @@ UNASSERTED_STATEMENTS = frozenset({"request", "proposal", "hypothetical", "quota
 HUMAN_ONLY_KINDS = frozenset({"preference", "constraint", "decision", "intention", "alias"})
 #: Origins a cited root may lend authority from; ``_authority`` needs one of them.
 AUTHORITY_ORIGINS = ("human_direct", "tool_observation", "external_document")
+VERIFIED_TURN_REASON = "verified_turn_outcome"
+REPLACED_MEMBER_REASON = "explicit_member_replacement"
 _POLARITY_KINDS = frozenset({"fact", "preference", "constraint", "decision"})
+
+
+def requires_human_evidence(proposal) -> bool:
+    """Reserve governance and personal subjects for first-hand human sources."""
+    subject = unicodedata.normalize("NFKC", str(proposal.get("subject") or "")).strip().casefold()
+    return proposal.get("kind") in HUMAN_ONLY_KINDS or bool(
+        subject in SELF_SUBJECTS or _PERSONAL_SUBJECT.match(subject)
+    )
+
+
+def accepts_turn_outcome(proposal) -> bool:
+    """An observed turn can establish an objective fact or a verified method."""
+    return proposal.get("kind") in {"fact", "procedure"} and not requires_human_evidence(proposal)
+
+
+def uncertain_turn_outcome(text: str) -> bool:
+    """Detect a tentative or unfinished report in the cited assertion context."""
+    return any(
+        pattern.search(text) for pattern in (_HYPOTHETICAL, _UNDECIDED, UNASSERTED_UNCERTAINTY, _ASSISTANT_UNCERTAINTY)
+    )
 
 
 @dataclass(frozen=True)
@@ -499,8 +563,10 @@ class _Cited:
     human: tuple[RootEvidence, ...]
     observed: tuple[RootEvidence, ...]
     documents: tuple[RootEvidence, ...]
+    assistant: tuple[RootEvidence, ...]
     subject_bound: bool
     explicit_attribute_correction: bool
+    pasted_block: bool = False
 
     @property
     def kind(self) -> str:
@@ -509,6 +575,15 @@ class _Cited:
     @property
     def subject(self) -> str:
         return self.proposal["subject"]
+
+
+def _span_in_host_paste(content: str, span: Mapping[str, Any]) -> bool:
+    """Whether ``span`` falls inside a host ``<pasted_content>`` / ``<pasted-text>`` wrapper in ``content``."""
+    if "start" in span and "end" in span:
+        return in_host_pasted_block(content, span["start"], span["end"])
+    quote = span.get("quote") or ""
+    at = content.rfind(quote) if quote else -1
+    return at >= 0 and in_host_pasted_block(content, at, at + len(quote))
 
 
 def evidence_span_context(content, span):
@@ -556,6 +631,11 @@ def _cite(
     roots = tuple(r for r in roots if cited(r) and r.capture_state == "complete" and not r.capture_gaps)
     if not roots:
         return None
+    pasted_block = any(
+        effective_origin(r) == "human_direct" and _span_in_host_paste(r.content, span)
+        for r in roots
+        for span in cited(r)
+    )
     narrowed = tuple(
         replace(r, content="\n".join(evidence_span_context(r.content, span) for span in cited(r))) for r in roots
     )
@@ -563,7 +643,7 @@ def _cite(
     return _Cited(
         proposal,
         narrowed,
-        quoted="\n".join(span["quote"] for span in spans),
+        quoted="\n".join(span["quote"] for r in roots for span in cited(r)),
         asserted="\n".join(
             assertion_clause(evidence_span_context(r.content, span), span["quote"]) for r in roots for span in cited(r)
         ),
@@ -574,8 +654,10 @@ def _cite(
         human=by_origin["human_direct"],
         observed=by_origin["tool_observation"],
         documents=by_origin["external_document"],
+        assistant=tuple(r for r in narrowed if effective_origin(r) == "assistant_visible" and r.turn_context),
         subject_bound=subject_bound,
         explicit_attribute_correction=explicit_attribute_correction,
+        pasted_block=pasted_block,
     )
 
 
@@ -584,12 +666,15 @@ def _cite(
 def _not_asserted(c: _Cited) -> str | None:
     if c.proposal["statement_kind"] in UNASSERTED_STATEMENTS:
         return "statement_not_asserted"
+    if c.pasted_block:
+        return "other_speaker"
     if AUTHORITY_QUESTION.search(c.asserted or c.source_text):
         return "question_not_asserted"
     if (
         _HYPOTHETICAL.search(c.source_text)
         or _UNDECIDED.search(c.source_text)
         or UNASSERTED_UNCERTAINTY.search(c.source_text)
+        or (c.assistant and uncertain_turn_outcome(c.source_text))
     ):
         return "hypothetical_or_undecided"
     if is_transient_request(c.source_text):
@@ -619,9 +704,9 @@ def _scope_preserved(c: _Cited) -> str | None:
 
 
 def _authority(c: _Cited, *, semantic_support: bool = False) -> str | None:
-    if not (c.human or c.observed or c.documents):
+    if not (c.human or c.observed or c.documents or c.assistant):
         return "no_independent_authority"
-    if c.kind in HUMAN_ONLY_KINDS and not c.human:
+    if requires_human_evidence(c.proposal) and not c.human:
         return "requires_human_source"
     if not semantic_support and any(
         not grounded_time(c.proposal.get(field), c.roots) for field in ("valid_from", "valid_to", "occurred_at")
@@ -696,9 +781,11 @@ def _procedure_proved(c: _Cited) -> str | None:
     verification = procedure["verification_basis"]
     if verification == "user_accepted" and not any(asserted_marker(_ACCEPTANCE, r.content) for r in c.human):
         return "method_acceptance_unproved"
-    if verification == "observed_once" and not c.observed:
+    if verification == "observed_once" and not (
+        c.observed or any(root.turn_context == "tool_observation" for root in c.assistant)
+    ):
         return "method_observation_unproved"
-    if verification in {"inferred_suggestion", "unknown"}:
+    if verification in {"inferred_suggestion", "unknown"} or (c.assistant and verification != "observed_once"):
         return "method_is_suggestion"
     return None
 
@@ -710,12 +797,6 @@ def _fact_entailed(c: _Cited) -> str | None:
     if c.kind != "fact" or c.explicit_attribute_correction or (c.subject_bound and _negation(c.proposal) is not None):
         return None
     try:
-        draft = ClaimDraft.from_parts(
-            subject=c.subject,
-            predicate=c.proposal["predicate"],
-            value=c.proposal["value_text"],
-            scope_id="qualification-only",
-        )
         evidence = tuple(
             EvidenceReference(
                 "direct_user" if effective_origin(root) == "human_direct" else "external_record",
@@ -723,17 +804,46 @@ def _fact_entailed(c: _Cited) -> str | None:
                 evidence_context(root.content, span["quote"]),
                 c.subject if c.subject_bound and verified_human_ref(root) == c.subject else "",
             )
-            for root in (*c.human, *c.observed, *c.documents)
+            for root in (*c.human, *c.observed, *c.documents, *c.assistant)
             for span in c.proposal["evidence_spans"]
             if span["source_ref"] == root.ref and span["source_revision"] == root.revision
         )
+        predicate = c.proposal["predicate"]
+        labels = dict.fromkeys((predicate, *functional_predicate_labels(predicate)))
+        for label in labels:
+            draft = ClaimDraft.from_parts(
+                subject=c.subject, predicate=label, value=c.proposal["value_text"], scope_id="qualification-only"
+            )
+            if any(_fact_reference_supports(item, draft, label) for item in evidence):
+                return None
     except ValueError:
-        return "fact_entailment_unproved"
-    if any(evidence_supports_claim(item, draft) for item in evidence) or any(
-        evidence_supports_relation(item, draft) for item in evidence
-    ):
-        return None
+        pass
     return "fact_entailment_unproved"
+
+
+def _fact_reference_supports(item: EvidenceReference, draft: ClaimDraft, label: str) -> bool:
+    """Match exact version tokens and literal transitions through the existing relation checks."""
+    value = draft.display_value
+    if functional_predicate(label) == "当前版本" and re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", value):
+        # The relation disambiguates a bare dotted version from a calendar date.
+        # Prefix only complete tokens for matching, preserving the stored quote and value.
+        token = rf"(?<![A-Za-z0-9_.-]){re.escape(value)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
+        quote, count = re.subn(token, "v" + value, item.quote)
+        if count:
+            item = replace(item, quote=quote)
+            draft = ClaimDraft.from_parts(
+                subject=draft.subject, predicate=label, value="v" + value, scope_id=draft.scope_id
+            )
+    if evidence_supports_claim(item, draft) or evidence_supports_relation(item, draft):
+        return True
+    if not FACT_REPLACEMENT.search(item.quote):
+        return False
+    transition = re.compile(rf"({re.escape(label)})\s*(?:已经|已)?\s*(?:{FACT_REPLACEMENT.pattern})\s*", re.I)
+    quote = transition.sub(r"\1 is " if label.isascii() else r"\1 为 ", item.quote)
+    return quote != item.quote and (
+        evidence_supports_claim(replace(item, quote=quote), draft)
+        or evidence_supports_relation(replace(item, quote=quote), draft)
+    )
 
 
 def _value_preserved(c: _Cited) -> str | None:
@@ -807,7 +917,7 @@ def _reconcile_structured_verdict(cited: _Cited, verdict: SupportVerdict) -> str
     """Enforce structural governance against a 7-key semantic support verdict without wordlists."""
     if cited.proposal["statement_kind"] in UNASSERTED_STATEMENTS:
         return "statement_not_asserted"
-    if verdict.attribution != "author":
+    if cited.pasted_block or verdict.attribution != "author":
         return "other_speaker"
     if verdict.scope == "unasserted":
         clause = cited.asserted or cited.source_text
@@ -833,6 +943,8 @@ def _reconcile_structured_verdict(cited: _Cited, verdict: SupportVerdict) -> str
 def _qualification_reason(cited, normalized, support_state, verdict: SupportVerdict | None = None):
     """Select semantic support gates without allowing a model to override source governance."""
     rules = _REFUSALS
+    if not proposal_value_in_evidence(cited.proposal, tuple(r.content for r in cited.roots), require_full_value=False):
+        return "value_not_supported_by_quote"
     # No semantic verdict must not erase a known literal refusal merely because
     # the quote now has positions. Capability failures retain their own state.
     if normalized and support_state != "unavailable":
@@ -866,6 +978,36 @@ def _qualification_reason(cited, normalized, support_state, verdict: SupportVerd
         if reason is not None:
             return reason
     return None
+
+
+def _verified_outcome(proposal, roots, verdict):
+    """Require the assistant's own spans to prove the assertion after capture and turn checks."""
+    assistant = tuple(r for r in roots if effective_origin(r) == "assistant_visible")
+    cited = _cite(proposal, assistant, subject_bound=False, explicit_attribute_correction=False)
+    if cited is None:
+        return Qualification("proposed", "inferred_suggestion", "no_complete_root_span")
+    if uncertain_turn_outcome(cited.source_text) or any(
+        uncertain_turn_outcome(neighbourhood) for _quote, neighbourhood in cited.cited_spans
+    ):
+        return Qualification("proposed", "inferred_suggestion", "hypothetical_or_undecided")
+    if not accepts_turn_outcome(proposal) or not cited.assistant or len(cited.assistant) != len(cited.roots):
+        return Qualification("proposed", "inferred_suggestion", "no_verified_turn_context")
+    sources = {(r.ref, r.revision): r.content for r in assistant}
+    for span in proposal["evidence_spans"]:
+        text = sources.get((span["source_ref"], span["source_revision"]))
+        if text is not None and in_pasted_text(text, span["quote"], start=span.get("start"), end=span.get("end")):
+            return Qualification("proposed", "inferred_suggestion", "other_speaker")
+    if verdict is not None and (
+        verdict.state in {"unsupported", "uncertain"}
+        or verdict.attribution in {"third_party", "quoted_or_example"}
+        or verdict.scope in {"unasserted", "ephemeral_turn"}
+        or (verdict.scope == "conditional" and not proposal["conditions"])
+    ):
+        return Qualification("proposed", "inferred_suggestion", "assistant_evidence_not_supported")
+    reason = _qualification_reason(cited, False, None)
+    if reason is not None:
+        return Qualification("proposed", "inferred_suggestion", reason)
+    return Qualification("active", "observed", VERIFIED_TURN_REASON)
 
 
 def qualify(
@@ -910,17 +1052,58 @@ def qualify(
                 _verdict=verdict,
                 _legacy=_legacy,
             )
-    cited = _cite(
-        proposal, roots, subject_bound=_subject_bound, explicit_attribute_correction=explicit_attribute_correction
+    return _qualify_citations(
+        proposal, roots, normalized, _support_state, verdict, _subject_bound, explicit_attribute_correction
     )
-    if cited is None:
-        return Qualification("proposed", "inferred_suggestion", "no_complete_root_span")
-    reason = _qualification_reason(cited, normalized, _support_state, verdict=verdict)
+
+
+def _qualify_citations(proposal, roots, normalized, support_state, verdict, subject_bound, explicit_correction):
+    """Keep authority attached to the citations that independently establish the value."""
+    spans = {(span["source_ref"], span["source_revision"]) for span in proposal["evidence_spans"]}
+    independent = tuple(root for root in roots if effective_origin(root) != "assistant_visible")
+    human_roots = tuple(root for root in independent if effective_origin(root) == "human_direct")
+    has_assistant = any(
+        effective_origin(root) == "assistant_visible" and (root.ref, root.revision) in spans for root in roots
+    )
+    eval_norm = normalized and not has_assistant
+    if requires_human_evidence(proposal):
+        human_cited = _cite(
+            proposal, human_roots, subject_bound=subject_bound, explicit_attribute_correction=explicit_correction
+        )
+        if human_cited is None:
+            any_complete = any(
+                (r.ref, r.revision) in spans and r.capture_state == "complete" and not r.capture_gaps for r in roots
+            )
+            reason = "requires_human_source" if any_complete else "no_complete_root_span"
+            return Qualification("proposed", "inferred_suggestion", reason)
+        reason = _qualification_reason(
+            human_cited, eval_norm and len(human_roots) == len(roots), support_state, verdict
+        )
+        if reason is not None:
+            return Qualification("proposed", "inferred_suggestion", reason)
+        ok_reason = "normalized_evidence_supported" if normalized else "explicit_scoped_source"
+        return Qualification("active", "direct_report", ok_reason)
+
+    if human_roots:
+        human_cited = _cite(
+            proposal, human_roots, subject_bound=subject_bound, explicit_attribute_correction=explicit_correction
+        )
+        if human_cited is not None:
+            human_only_norm = eval_norm and len(human_roots) == len(roots)
+            if _qualification_reason(human_cited, human_only_norm, support_state, verdict=verdict) is None:
+                ok_reason = "normalized_evidence_supported" if normalized else "explicit_scoped_source"
+                return Qualification("active", "direct_report", ok_reason)
+
+    cited = _cite(proposal, independent, subject_bound=subject_bound, explicit_attribute_correction=explicit_correction)
+    reason = (
+        "no_complete_root_span"
+        if cited is None
+        else _qualification_reason(cited, eval_norm and not human_roots, support_state, verdict=verdict)
+    )
     if reason is not None:
+        if has_assistant and accepts_turn_outcome(proposal):
+            return _verified_outcome(proposal, roots, verdict)
         return Qualification("proposed", "inferred_suggestion", reason)
-    if cited.human:
-        reason = "normalized_evidence_supported" if normalized else "explicit_scoped_source"
-        return Qualification("active", "direct_report", reason)
     return Qualification("active", "observed", "observation_at_source_time")
 
 
@@ -976,6 +1159,12 @@ def select_effective(
     heads = [v for v in versions if v.revision == 1 or v.replaces_revision is not None]
     head = max(heads, key=lambda v: v.revision)
     if not as_of and known_at is None and head.state == "superseded" and head.reason == "health_superseded":
+        return None
+    if (
+        head.state == "superseded"
+        and head.reason == REPLACED_MEMBER_REASON
+        and valid_at(head, instant, historical=as_of)
+    ):
         return None
     # A replacement with an unknown effective date can establish an explicitly
     # current assertion, but supplies no answer about a past date.

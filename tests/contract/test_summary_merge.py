@@ -218,7 +218,7 @@ def test_summary_deduplication_and_overflow_share_the_final_packet(app, monkeypa
     core, ctx = app
     captured = sources(app)
     assert build(core, replace(ctx, session_id=captured[-1].session_id), FirstSentenceModel()).failed == 0
-    query = recall_request(query="Orchard deployment port")
+    query = recall_request(query="Orchard deployment port", mode="current")
     base = ordinary(core, ctx, query, monkeypatch)
     packet = core.recall_packet(ctx, query, deadline_seconds=10)
     assert overflow(packet)

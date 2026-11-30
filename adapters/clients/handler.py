@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import sqlite3
@@ -17,14 +18,22 @@ from scope_recall.contracts import HOOK_CLIENT_HOSTS, ContractError, Origin, Tru
 from scope_recall.core import CoreConfig, MemoryCore
 from scope_recall.core.admission import AdmissionPolicy
 from scope_recall.core.capture_inbox import DELETED_KEY, PendingCapture
+from scope_recall.core.deadline import RequestDeadline, using_request_deadline
 from scope_recall.core.events import prepare_capture
 from scope_recall.core.recall_budget import DEFAULT_INJECTION_TOKEN_CAP
-from scope_recall.core.recall_trace import record_unbound_attempt
-from scope_recall.core.session_brief import observe_session_start
+from scope_recall.core.recall_trace import record_delivery_failure, record_unbound_attempt
+from scope_recall.core.session_brief import (
+    _BRIEF_DELIVERY_KIND,
+    _DELIVERY_KIND,
+    observe_session_start,
+    observed_session_start,
+    session_entry,
+)
 from scope_recall.core.storage import SQLiteStorage
 from scope_recall.core.writer_lease import TruthWriterBusyError
 from scope_recall.runtime.instance_config import RuntimeInstanceConfig
 
+from ..host_memory import read_host_instruction_entries
 from ..host_profiles import HOSTS, agent_run
 from ..runtime_wiring import strict_hook_budget, trusted_runtime_config
 from . import native_binding
@@ -37,6 +46,7 @@ from .config import (
     CodexConfigError,
     CodexInstallationConfig,
     SharedClientConfig,
+    configured_remote_project_roots,
     load_codex_config,
     load_remote_client,
     load_shared_client,
@@ -51,7 +61,13 @@ from .hook_events import (
     WORKER_START_MIN_S,
     HookEvents,
 )
-from .identity import project_root_of, resolve_runtime_audience, stored_session_id, trusted_context
+from .identity import (
+    project_root_of,
+    resolve_remote_project,
+    resolve_runtime_audience,
+    stored_session_id,
+    trusted_context,
+)
 from .prompt_recall import PromptRecall
 from .record_locator import remember
 from .record_reader import RecordLines, RecordReader
@@ -72,6 +88,15 @@ from .session_marks import (
 
 _MAX_STDIN_BYTES = 65536
 _TOTAL_BUDGET_S = 2.0
+_PREPARE_CONFIRM_RESERVE_S = 0.12
+_HOST_OUTPUT_RESERVE_S = 0.02
+_DELIVERY_UNDO_S = 0.08
+_DELIVERY_ERRORS = (ContractError, sqlite3.Error, OSError, ValueError, RuntimeError, TruthWriterBusyError)
+_DELIVERY_USAGE = (
+    "brief_tokens,brief_elapsed_ms,recall_tokens,recall_elapsed_ms,"
+    "started,started_at,started_compacted_at,started_compacted_seq,compacted_seq"
+)
+_DELIVERY_MARK = "delivered_at,delivery_compacted_at,delivery_compacted_seq,source,notice_marker,delivery_level"
 _SUPPORTED_EVENTS = frozenset({"SessionStart", "UserPromptSubmit", "Stop", "PostToolUse", "Interrupt", "SessionEnd"})
 #: Attached prompt hooks may use the entry's bounded processing allowance. The installed command timeout also
 #: leaves room for loading, serialization and shutdown outside the recall operation.
@@ -131,6 +156,110 @@ def _hook_core(
     )
 
 
+@dataclass
+class _DeliveryUndo:
+    """Snapshot of the ledger entries this response is allowed to change."""
+
+    storage: SQLiteStorage
+    context: TrustedContext
+    targets: set[tuple[str, str, int]]
+    usage: tuple
+    marks: dict[tuple[str, str, int], tuple]
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """Identify the entry and session that own these marks."""
+        return session_entry(self.context), self.context.session_id
+
+    @classmethod
+    def read(cls, storage, context, prepared, remaining_seconds):
+        """Read only the session counters and targeted delivery marks before confirmation."""
+        injection = prepared["_injection"]
+        targets: set[tuple[str, str, int]] = {
+            (str(kinds.get(item["kind"], item["kind"])), str(item["ref"]), int(item["revision"]))
+            for items, kinds in (
+                (prepared["items"] if prepared["_deliver"] else (), _BRIEF_DELIVERY_KIND),
+                (injection["items"], _DELIVERY_KIND),
+            )
+            for item in items
+            if item["kind"] != "handoff"
+        }
+        targets.update(
+            (str(target[0]), str(target[1]), int(target[2]))
+            for notice in injection["notices"]
+            for target in notice["targets"]
+        )
+        snapshot = cls(storage, context, targets, (), {})
+        with storage.read(context, remaining_seconds=remaining_seconds) as tx:
+            conn = tx._check()
+            snapshot.usage = snapshot._usage(conn)
+            snapshot.marks = snapshot._marks(conn)
+        return snapshot
+
+    def restore(self, prepared) -> int | None:
+        """Undo this confirmation only while the session still has its expected post-write usage."""
+        injection = prepared["_injection"]
+        cutoff = prepared["_confirmed_seq"]
+        brief_tokens = prepared["tokens"] if prepared["_deliver"] else 0
+        deltas = (
+            brief_tokens,
+            prepared["elapsed_ms"] if prepared["_deliver"] else 0,
+            max(0, injection["tokens"] - brief_tokens),
+            injection.get("elapsed_ms", 0),
+        )
+        prior = self.usage[:8]
+        legacy_reset = prepared["_compact"] and self.context.compaction_seq is None
+        if legacy_reset or cutoff > self.usage[8]:
+            # Keep a real host compaction and refund usage only in its new context window.
+            prior = (0, 0, 0, 0, 0, prior[5], prior[6], prior[7])
+        expected = tuple(value + delta for value, delta in zip(prior[:4], deltas, strict=True))
+        with self.storage.write(self.context, remaining_seconds=_DELIVERY_UNDO_S) as tx:
+            conn = tx._check(write=True)
+            current = self._usage(conn)
+            if current[:4] != expected or current[8] != cutoff:
+                return None
+            marks = self._marks(conn)
+            for target, mark in marks.items():
+                previous = None if legacy_reset else self.marks.get(target)
+                if previous is not None and previous[2] >= cutoff:
+                    if previous != mark:
+                        conn.execute(
+                            "UPDATE session_brief_injections SET delivered_at=?,delivery_compacted_at=?,"
+                            "delivery_compacted_seq=?,source=?,notice_marker=?,delivery_level=? "
+                            "WHERE entry_id=? AND session_id=? AND object_kind=? AND object_ref=? AND revision=?",
+                            (*previous, *self.key, *target),
+                        )
+                elif mark[2] == cutoff:
+                    conn.execute(
+                        "DELETE FROM session_brief_injections WHERE entry_id=? AND session_id=? "
+                        "AND object_kind=? AND object_ref=? AND revision=?",
+                        (*self.key, *target),
+                    )
+            conn.execute(
+                "UPDATE session_brief_sessions SET brief_tokens=?,brief_elapsed_ms=?,"
+                "recall_tokens=?,recall_elapsed_ms=?,started=?,started_at=?,"
+                "started_compacted_at=?,started_compacted_seq=? WHERE entry_id=? AND session_id=?",
+                (*prior[:4], *(prior[4:] if prepared["_deliver"] else current[4:8]), *self.key),
+            )
+        return prior[0] + prior[2]
+
+    def _usage(self, conn) -> tuple:
+        row = conn.execute(
+            f"SELECT {_DELIVERY_USAGE} FROM session_brief_sessions WHERE entry_id=? AND session_id=?", self.key
+        ).fetchone()
+        return tuple(row) if row is not None else (0, 0, 0, 0, 0, None, None, 0, 0)
+
+    def _marks(self, conn) -> dict:
+        rows = conn.execute(
+            f"SELECT object_kind,object_ref,revision,{_DELIVERY_MARK} FROM session_brief_injections "
+            "WHERE entry_id=? AND session_id=? AND (object_kind,object_ref,revision) IN "
+            "(SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),"
+            "json_extract(value,'$[2]') FROM json_each(?))",
+            (*self.key, json.dumps(list(self.targets))),
+        )
+        return {tuple(row)[:3]: tuple(row)[3:] for row in rows}
+
+
 class CodexHookHandler:
     """Stateless per-process handler; durable idempotence lives in core SQLite."""
 
@@ -169,6 +298,7 @@ class CodexHookHandler:
         self.call = HookCall()
         self._pending_runtime_config_path: str | None = None
         self._injection_request_id: str | None = None
+        self._late_delivery: tuple[_DeliveryUndo, dict] | None = None
         self._runtime_attach_attempted = host_runtime is not None
         #: The normalized project directory this hook's payload names, if any.  A
         #: shared entry's configured audience has none, so the request's cwd is
@@ -182,6 +312,8 @@ class CodexHookHandler:
         self.compaction_ack: int | None = None
         self.compaction_watermark: int | None = None
         self.remote_paths = False
+        self._project_identity = "local"
+        self._remote_project_roots: tuple[str, ...] = ()
         self.background_prompt_capture = False
         self.pending_capture: PendingCapture | None = None
         #: An attach the last hook stopped waiting for (``ensure_runtime``), still this handler's.
@@ -194,6 +326,8 @@ class CodexHookHandler:
         #: ``late``, ``without_vectors:<gap>`` or ``failed:<reason>``.  The hook's stderr says this, or else what
         #: ``resident_recall`` says of itself.
         self.resident_outcome: str | None = None
+        self._prompt_occurred_at: str | None = None
+        self._deferred_attach_audience: Any = None
         self.prompt_recall = PromptRecall(self)
         self.record_reader = RecordReader(self)
         self.events = HookEvents(self)
@@ -259,6 +393,9 @@ class CodexHookHandler:
             config, core=core, clock=event_clock if event_clock is not None else clock, hook_started_at=hook_started_at
         )
         handler.remote_paths = remote_paths
+        handler._project_identity = "unverified" if remote_paths else "local"
+        if remote_paths:
+            handler._remote_project_roots = configured_remote_project_roots(Path(home), host)
         handler._pending_runtime_config_path = trusted_runtime_config_path or str(config.runtime_config_path)
         handler._prompt_budget = (
             _configured_budget(handler._pending_runtime_config_path)
@@ -301,25 +438,40 @@ class CodexHookHandler:
     def bind_project_root(self, payload: dict[str, Any], audience) -> str | None:
         """Bind the directory a hook names for project-scoped private intervals.
 
-        The hook's cwd supplies privacy identity. The configured project root
-        remains the audience authorization boundary, independently of this directory.
+        The hook's cwd supplies privacy identity. Remote entries receive
+        verified ``remote`` identity only when matched against server-bound
+        project roots; unbound or unverified remote cwds stay ``unverified``.
         """
         value = payload.get("cwd")
-        self._project_identity = "unverified" if payload.get("project_unverified") is True else "remote"
-        self._host_working_dir = project_root_of(value, resolve_links=not getattr(self, "remote_paths", False))
+        unverified = payload.get("project_unverified") is True
+        if getattr(self, "remote_paths", False):
+            self._host_working_dir, self._project_identity = resolve_remote_project(
+                value,
+                getattr(self, "_remote_project_roots", ()),
+                project_unverified=unverified,
+            )
+            self._project_root = self._host_working_dir
+            return self._project_root
+        self._project_identity = "unverified" if unverified else "local"
+        self._host_working_dir = project_root_of(value, resolve_links=True)
         self._project_root = self._host_working_dir or project_root_of(audience.matched_project_root)
         return self._project_root
 
     def context(self, audience, session_id: str, origin: Origin) -> TrustedContext:
+        identity = getattr(self, "_project_identity", None)
+        if self.remote_paths:
+            if identity not in {"remote", "unverified"}:
+                identity = "unverified"
+        elif identity != "unverified":
+            identity = "local"
         context = trusted_context(
             self.config,
             audience,
             session_id=session_id,
             actor_origin=origin,
             project_root=self._project_root,
+            project_identity=identity,
         )
-        if self.remote_paths or getattr(self, "_project_identity", None) == "unverified":
-            context = replace(context, project_identity=getattr(self, "_project_identity", "remote"))
         return replace(
             context,
             compacted_at=self._compacted_at,
@@ -334,6 +486,7 @@ class CodexHookHandler:
         ``RUNTIME_ATTACH_MIN_S`` it is not begun, and the hook waits for it no longer than its time
         (``BoundedCall``).  One the hook stopped waiting for is this handler's once a later call here finds it done
         (a kept handler's next prompt), and a handler closed meanwhile closes it."""
+        self._deferred_attach_audience = None
         if self._host_runtime is not None:
             return
         attaching = self._attaching
@@ -377,7 +530,7 @@ class CodexHookHandler:
                 project_id=partition.project_id if partition is not None else None,
                 branch_id=partition.branch_id if partition is not None else None,
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - an unavailable optional runtime must leave capture usable.
             host_runtime = None
         return host_runtime, round((time.monotonic() - started) * 1000)
 
@@ -404,7 +557,8 @@ class CodexHookHandler:
                 name="scope-recall-worker-start",
                 remaining_seconds=None if deadline is None else self.remaining(deadline),
             )
-        if not starting.wait(None if deadline is None else self.remaining(deadline)):
+        reserve = _HOST_OUTPUT_RESERVE_S if self.diagnostics.last_event == "UserPromptSubmit" else 0.0
+        if not starting.wait(None if deadline is None else self.remaining(deadline) - reserve):
             self.note("runtime_worker_late")
             return
         worker_gaps = starting.result()
@@ -425,7 +579,7 @@ class CodexHookHandler:
                 project_id=partition.project_id,
                 branch_id=partition.branch_id,
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - worker startup is best effort for a host hook.
             return (GAP_WORKER_LAUNCH_FAILED,)
 
     def _wake_after_capture(self, session_id: str, audience, deadline: float) -> None:
@@ -434,6 +588,18 @@ class CodexHookHandler:
         if self.call.captured:
             self.ensure_runtime(audience, deadline=deadline)
         self.launch_worker(session_id, audience, deadline=deadline)
+
+    def _wake_queued_prompt(self, session_id: str, audience, deadline: float) -> None:
+        """Wake replay once the prompt's latest capture receipt is known."""
+        self.finish_prompt_capture()
+        if not self.call.queued:
+            return
+        if self._host_runtime is None:
+            if self.remaining(deadline) < RUNTIME_ATTACH_MIN_S + WORKER_START_MIN_S:
+                return
+            self.ensure_runtime(audience, deadline=deadline - WORKER_START_MIN_S)
+        if self.remaining(deadline) >= WORKER_START_MIN_S:
+            self.launch_worker(session_id, audience, require_persisted=False, deadline=deadline)
 
     @property
     def runtime_ready(self) -> bool:
@@ -530,7 +696,9 @@ class CodexHookHandler:
         # An unreadable state cannot authorize capture or injection. A prompt still has an unsettled capture:
         # remote clients must retain it, and the session-record ledger can recover it after the store returns.
         try:
-            if self.core.entry_state(context)[0] == "paused":
+            with using_request_deadline(RequestDeadline.from_absolute(deadline, clock=self.clock.monotonic)):
+                state = self.core.entry_state(context)[0]
+            if state == "paused":
                 self.note("entry_state:paused")
                 return {}
         except (ContractError, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
@@ -559,13 +727,47 @@ class CodexHookHandler:
                     pass
             result = self._session_started(session_id, audience, deadline, payload)
         else:
-            result = self.events.prompt(session_id, audience, payload, deadline)
-        return self._finish_compaction(
-            session_id,
-            audience,
-            deadline,
-            self._confirm_brief(result, deadline, self.context(audience, session_id, "host_generated")),
-        )
+            with using_request_deadline(RequestDeadline.from_absolute(deadline, clock=self.clock.monotonic)):
+                result = self.events.prompt(session_id, audience, payload, deadline)
+        with using_request_deadline(RequestDeadline.from_absolute(deadline, clock=self.clock.monotonic)):
+            result = self._finish_compaction(
+                session_id,
+                audience,
+                deadline,
+                self._confirm_brief(result, deadline, self.context(audience, session_id, "host_generated")),
+            )
+        if event == "UserPromptSubmit":
+            self._wake_queued_prompt(session_id, audience, deadline)
+        return self._host_output(result, context, deadline)
+
+    def _host_output(self, result: dict, context: TrustedContext, deadline: float) -> dict:
+        """Withhold expired host text and refund confirmation within a separate cleanup budget."""
+        delivery, self._late_delivery = self._late_delivery, None
+        if self.remaining(deadline) > 0 or not result.get("hookSpecificOutput", {}).get("additionalContext"):
+            return result
+        if delivery is not None:
+            snapshot, prepared = delivery
+            try:
+                with using_request_deadline(RequestDeadline.from_budget(_DELIVERY_UNDO_S)):
+                    tokens = snapshot.restore(prepared)
+                if tokens is not None:
+                    self.diagnostics.session_tokens = tokens
+                else:
+                    self.diagnostics.session_statistics_failed = True
+            except _DELIVERY_ERRORS:
+                self.diagnostics.session_statistics_failed = True
+        # Capture and compaction have their own receipts. Only the late model-visible text is withheld.
+        self.note("deadline_exceeded")
+        self.diagnostics.delivery_reason = "deadline_exceeded"
+        self.diagnostics.injection_tokens = 0
+        self.diagnostics.injection_refs = ()
+        self.diagnostics.brief_tokens = 0
+        self.diagnostics.brief_items = ()
+        self.diagnostics.recall_vectors = False
+        if self.diagnostics.recall_trace is not None:
+            self.diagnostics.recall_trace["vector_packet"] = 0
+        record_delivery_failure(self.core, context, self._injection_request_id, "host_output", "deadline_exceeded")
+        return {key: value for key, value in result.items() if key != "hookSpecificOutput"}
 
     def handle_payload(
         self,
@@ -583,6 +785,8 @@ class CodexHookHandler:
         self.call = HookCall(local_record=record is None and local_record, client_error_reply=error_reply)
         self.diagnostics = HookDiagnostics(capability_gaps=self.diagnostics.capability_gaps)
         self._pending_brief = None
+        self.pending_capture = None
+        self._late_delivery = None
         self._injection_request_id = None
         self._compacted_at = None
         self._compaction_seq = None
@@ -590,6 +794,9 @@ class CodexHookHandler:
         self.compaction_ack = None
         self.compaction_watermark = None
         event = payload.get("hook_event_name")
+        if event == "UserPromptSubmit":
+            self.resident_outcome = None
+            self._prompt_occurred_at = None
         self.diagnostics.last_event = str(event) if event is not None else None
         if event == "PrivateCheck":
             return self._private_check(payload)
@@ -725,13 +932,45 @@ class CodexHookHandler:
                 with self.core.storage.read(context, remaining_seconds=self.remaining(deadline)) as tx:
                     tx.memory_epoch()
                 return ""
-            brief = self.core.session_brief(
+            extra: dict[str, Any] = {}
+            if (
+                enabled
+                and self.host in {"claude-code", "codex"}
+                and not self.remote_paths
+                and self.call.local_record
+                and self._project_identity != "unverified"
+                and self.remaining(deadline) > 0.25
+                and _accepts_host_memory_entries(self.core.session_brief)
+            ):
+                read_mode = getattr(self.core, "private_mode", None)
+                if (read_mode(context) if callable(read_mode) else None) != "full":
+                    home = (
+                        self.config.home
+                        if isinstance(self.config, SharedClientConfig)
+                        else self.config.config_path.parent
+                    )
+                    work_dir = self._host_working_dir or self._project_root
+                    entries = read_host_instruction_entries(
+                        self.host,
+                        home,
+                        project=Path(work_dir) if work_dir else None,
+                        start_reader=lambda: observed_session_start(
+                            self.core.storage,
+                            context,
+                            remaining_seconds=min(0.05, max(0.001, self.remaining(deadline))),
+                        ),
+                        deadline=time.monotonic() + min(0.15, self.remaining(deadline) * 0.25),
+                    )
+                    if entries:
+                        extra["host_memory_entries"] = entries
+            brief = cast(Callable[..., dict[str, Any]], self.core.session_brief)(
                 context,
                 token_limit=tokens if enabled else 0,
                 deliver=enabled,
                 compact=compact,
                 remaining_seconds=self.remaining(deadline),
                 defer_confirmation=True,
+                **extra,
             )
         except (ContractError, sqlite3.Error, OSError, ValueError):
             self.note("brief_unavailable")
@@ -747,27 +986,40 @@ class CodexHookHandler:
 
     def _confirm_brief(self, result: dict, deadline: float, context) -> dict:
         """Fit and confirm only the final response chosen by this host hook."""
+        if self.diagnostics.last_reason == "no_audience":
+            # A refused audience cannot authorize even notices from the hook's cached context.
+            return {}
         pending = self._pending_brief
         brief = pending[1] if pending else None
         output = result.get("hookSpecificOutput", {})
         text = output.get("additionalContext", "")
+        recall_reason = self.diagnostics.last_reason
+        if not text and recall_reason in {"deadline_exceeded", "recall_exception", "recall_incomplete"}:
+            record_delivery_failure(self.core, context, self._injection_request_id, "recall_result", recall_reason)
         if not text and self.remaining(deadline) <= 0:
             return result
+        prepared = None
         try:
             self._injection_limits()
+            rem = self.remaining(deadline)
+            prep_remaining = max(0.02, rem - min(_PREPARE_CONFIRM_RESERVE_S, rem * 0.4)) if rem > 0.05 else rem
             prepared = self.core.prepare_session_injection(
                 context,
                 text,
                 brief=brief,
                 request_id=self._injection_request_id,
-                remaining_seconds=self.remaining(deadline),
+                remaining_seconds=prep_remaining,
             )
             prepared["_injection"]["elapsed_ms"] = max(
                 0, round((self.clock.monotonic() - self._injection_started) * 1000) - prepared["elapsed_ms"]
             )
-            reason = self.core.confirm_session_brief(context, prepared, remaining_seconds=self.remaining(deadline))
-        except Exception:  # noqa: BLE001 - an unfinished safety check cannot release prepared text.
+            reason = self._confirm_prepared_brief(context, prepared, deadline)
+        except Exception as exc:  # noqa: BLE001 - an unfinished safety check cannot release prepared text.
+            from scope_recall.core.session_injection import delivery_failure_reason
+
             self.note("brief_safety_unconfirmed")
+            stage = "prepare" if prepared is None else "confirmation"
+            record_delivery_failure(self.core, context, self._injection_request_id, stage, delivery_failure_reason(exc))
             return {}
         usage = prepared["_injection"]
         for name in ("injection_token_cap", "session_token_cap", "session_tokens"):
@@ -787,16 +1039,47 @@ class CodexHookHandler:
         if reason == "brief_delivered":
             self.compaction_ack = context.compaction_seq
             self.compaction_watermark = prepared.get("_confirmed_seq")
-        if reason == "entry_state:paused":
+        if reason in {"entry_state:paused", "deadline_exceeded"}:
             self.note(reason)
-        if reason in {"brief_invalidated", "brief_safety_unconfirmed", "entry_state:paused"}:
+        if reason in {"brief_invalidated", "brief_safety_unconfirmed", "entry_state:paused", "deadline_exceeded"}:
             self.diagnostics.injection_tokens = 0
             self.diagnostics.injection_refs = ()
+            self.diagnostics.brief_tokens = 0
+            self.diagnostics.brief_items = ()
+            if prepared.get("_log_allowed", True):
+                stage = (
+                    "confirmation"
+                    if reason == "entry_state:paused"
+                    else prepared.get("_confirmation_stage", "confirmation")
+                )
+                record_delivery_failure(
+                    self.core,
+                    context,
+                    self._injection_request_id,
+                    stage,
+                    prepared.get("_confirmation_failure", reason),
+                )
             return {}
         text = usage["text"]
         if not text:
             return {}
         return {"hookSpecificOutput": {"hookEventName": self.diagnostics.last_event, "additionalContext": text}}
+
+    def _confirm_prepared_brief(self, context, prepared, deadline) -> str:
+        """Reserve host return time and retain the undo only for a committed delivery."""
+        left = self.remaining(deadline) - _HOST_OUTPUT_RESERVE_S
+        snapshot = None
+        storage = getattr(self.core, "storage", None)
+        if left > 0 and isinstance(storage, SQLiteStorage) and prepared["_injection"]["text"]:
+            snapshot = _DeliveryUndo.read(storage, context, prepared, min(left, _DELIVERY_UNDO_S))
+            left = self.remaining(deadline) - _HOST_OUTPUT_RESERVE_S
+        if left <= 0:
+            prepared["_confirmation_stage"] = "host_output"
+            return "deadline_exceeded"
+        reason = self.core.confirm_session_brief(context, prepared, remaining_seconds=left)
+        if snapshot is not None and reason in {"brief_delivered", "injection_delivered"}:
+            self._late_delivery = snapshot, prepared
+        return reason
 
     def _injection_limits(self) -> None:
         """Read owner limits even when model runtime attachment is unavailable."""
@@ -1000,7 +1283,7 @@ class CodexHookHandler:
         started = time.perf_counter()
         self.diagnostics.capture_stage = "ingress"
         self.diagnostics.capture_durability = "not_persisted"
-        if self.remaining(deadline) <= 0:
+        if self.remaining(deadline) <= 0 and (not via_inbox or not isinstance(self.core, MemoryCore)):
             self.diagnostics.capture_error_code = "DEADLINE_EXCEEDED"
             self.diagnostics.capture_elapsed_ms = 0
             self.note("deadline_exceeded", gaps=gaps)
@@ -1032,8 +1315,10 @@ class CodexHookHandler:
             self.diagnostics.note_capture_error(receipt.error_code)
         if receipt.durability == "queued":
             self.call.queued = True
-            self.diagnostics.capture_stage = "durable_inbox"
-            gaps = (*gaps, "capture_gap:durable_ingress_pending")
+            self.diagnostics.capture_stage = (
+                "writer_busy_staging" if "capture_stage:writer_busy" in receipt.gaps else "durable_inbox"
+            )
+            gaps = tuple(dict.fromkeys((*gaps, *receipt.gaps)))
             self.note("capture_conflict_pending" if receipt.disposition == "conflict" else "capture_queued", gaps=gaps)
             return (), gaps
         if receipt.error_code in {"PRIVATE_MODE", "PRIVATE_MODE_UNVERIFIED"}:
@@ -1059,15 +1344,15 @@ class CodexHookHandler:
         self.diagnostics.capture_durability = receipt.durability
         if receipt.error_code:
             self.diagnostics.note_capture_error(receipt.error_code)
+        self.call.queued = receipt.durability == "queued"
         if receipt.durability == "persisted":
-            self.call.persisted, self.call.queued = True, False
+            self.call.persisted = True
             self.diagnostics.capture_stage = "source_committed"
             if self.diagnostics.last_reason == "capture_queued":
                 self.diagnostics.last_reason = None
         elif receipt.disposition == "conflict":
             self.note("capture_conflict_pending")
-        elif receipt.durability != "queued":
-            self.call.queued = False
+        elif not self.call.queued:
             self.diagnostics.capture_stage = "ingress"
             if self.diagnostics.last_reason == "capture_queued":
                 self.note(
@@ -1095,6 +1380,15 @@ class CodexHookHandler:
 #: installer writes the key, so without this an entry's hooks would fall back to 2 s, and most automatic
 #: recalls would come back empty.
 _DEFAULT_CONFIGURED_BUDGET_S = RuntimeInstanceConfig.hook_processing_seconds
+
+
+def _accepts_host_memory_entries(session_brief_fn: Any) -> bool:
+    """Return whether ``session_brief`` accepts ``host_memory_entries`` directly or via ``**kwargs``."""
+    try:
+        params = inspect.signature(session_brief_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "host_memory_entries" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _configured_brief(runtime_config_path: str | None) -> tuple[bool, int]:

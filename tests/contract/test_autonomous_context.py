@@ -14,6 +14,7 @@ from scope_recall.core.retrieval import SearchContext
 from tests.contract.test_claims import Clock, accept, capture, draft
 from tests.contract.test_deletion import authorize, request
 from tests.contract.test_episodes import apply, resume
+from tests.contract.test_recall_dating_and_order import _say
 from tests.v11_support import context, recall_request
 
 
@@ -56,6 +57,60 @@ def test_absent_background_preserves_no_match_and_explicit_query_behavior(app):
     assert packet(core, ctx)["status"] == "no_match"
     preference(core, ctx)
     assert packet(core, ctx, query="火星咖啡采购报价是什么", mode="current")["status"] == "no_match"
+
+
+def test_named_original_record_precedes_configuration_and_ambient_preferences(app, monkeypatch):
+    core, ctx = app
+    profile, _ = preference(core, ctx, "深蓝色")
+    config_source = capture(
+        core,
+        replace(ctx, session_id="TEST-configuration"),
+        "DewSampler 原始记录：DewSampler 的写入配置上限是 12000 毫秒。",
+        when="2026-09-05T12:00:00Z",
+    )
+    config = accept(
+        core,
+        ctx,
+        draft(
+            config_source,
+            "12000 毫秒",
+            subject="DewSampler",
+            kind="fact",
+            predicate="写入配置上限",
+            statement_kind="assertion",
+        ),
+    ).items[0]
+    recorded = _say(
+        core,
+        replace(ctx, session_id="TEST-field-capture"),
+        "DewSampler 出现 LiftJam 的原始记录写了这一行：\n> DewSampler [LiftJam] carriage locked after 4.2 seconds.",
+        origin="assistant_visible",
+        role="assistant",
+        when="2026-09-03T09:15:00Z",
+        key="TEST-device-output",
+    )
+
+    rank = core.recall_pipeline._rank_hydrated
+
+    def nearer_configuration(*args, **kwargs):
+        ranked = rank(*args, **kwargs)
+        return sorted(ranked, key=lambda pair: pair[0].ref not in {config.ref, config_source.ref})
+
+    with monkeypatch.context() as prioritization:
+        prioritization.setattr(core.recall_pipeline, "_rank_hydrated", nearer_configuration)
+        result = packet(core, ctx, query="早前 DewSampler 出现 LiftJam 的原始记录，原文写了几秒？")
+    refs = [item["ref"] for item in result["items"]]
+    assert refs[0] == recorded.ref
+    assert "4.2 seconds" in result["items"][0]["content"]
+    if profile.ref in refs:
+        assert refs.index(recorded.ref) < refs.index(profile.ref)
+    if config.ref in refs:
+        assert refs.index(recorded.ref) < refs.index(config.ref)
+
+    ordinary = packet(core, ctx, query="DewSampler 的写入配置上限是多少？")
+    assert config.ref in {item["ref"] for item in ordinary["items"]}
+    explicit_profile = packet(core, ctx, query="TEST-project 表达偏好是什么", mode="current")
+    assert profile.ref in {item["ref"] for item in explicit_profile["items"]}
 
 
 def test_context_filters_precede_limit_and_expiration_is_immediate(app):
@@ -175,6 +230,20 @@ def test_task_context_does_not_guess_among_two_open_tasks(app):
     with core.storage.read(first_ctx) as tx:
         background = background_candidates(tx, search, core.recall_pipeline.storage_reader, core.clock)
     assert [candidate.ref for candidate, _obj in background] == [first.ref]
+
+
+@pytest.mark.parametrize("directory", [None, "c:/test/other-project"])
+def test_directoryless_local_task_resume_stays_within_its_project(app, directory):
+    core, ctx = app
+    reader = replace(ctx, project_id=None, branch_id=None, task_anchor="TEST-local-task")
+    writer = replace(reader, session_id="TEST-local-earlier", project_root=directory)
+    episode = task(core, writer, "TEST 海报排版还未完成")
+    search = SearchContext.from_request(
+        recall_request(query="继续"), reader, now=core.clock.utc_now(), deadline=core.clock.monotonic() + 5
+    )
+    with core.storage.read(reader) as tx:
+        background = background_candidates(tx, search, core.recall_pipeline.storage_reader, core.clock)
+    assert {candidate.ref for candidate, _obj in background} == ({episode.ref} if directory is None else set())
 
 
 def test_explicit_resume_without_evidence_keeps_only_its_grounded_task(app):

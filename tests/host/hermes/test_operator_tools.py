@@ -627,3 +627,271 @@ def test_recall_tool_description_names_routing_situations_and_no_match_fallback(
         blocked_packet = {**packet, "gaps": [blocked_gap], "unmet_needs": []}
         note_explicit_recall_fallback(blocked_packet, budget_tokens=1200)
         assert blocked_packet["unmet_needs"] == []
+
+
+def test_pre_api_request_and_capture_hooks_quietly_skip_ungranted_and_readonly_audiences(tmp_path):
+    """Hermes 0.23.3 pre_api_request and capture hooks skip sessions whose writable_scope_ids are empty."""
+    from scope_recall.adapters.hermes.hooks import _global_callback, _register_adapter_instance
+    from scope_recall.adapters.hermes.installation import build_installation_manifest, write_installation_manifest
+
+    home = tmp_path / "TEST-hermes-wecom"
+    home.mkdir()
+    ro_scope = "scope:TEST-wecom-readonly"
+    base = build_installation_manifest(home, agent_id="TEST-agent", agent_workspace="hermes", test_mode=True)
+    readonly_group = {
+        "platform": "wecom",
+        "user_id": "TEST-viewer",
+        "chat_type": "group",
+        "chat_id": "TEST-room-1",
+        "thread_id": "",
+        "gateway_session_key": "",
+        "agent_workspace": "hermes",
+        "kind": "conversation",
+        "allowed_scope_ids": [ro_scope],
+        "writable_scope_ids": [],
+        "capture_scope_id": "",
+    }
+    manifest = type(base)(
+        **{
+            **base.__dict__,
+            "scope_ids": frozenset({*base.scope_ids, ro_scope}),
+            "audiences": (*base.audiences, readonly_group),
+        }
+    )
+    write_installation_manifest(manifest)
+    from scope_recall.core import CoreConfig, MemoryCore
+
+    MemoryCore(CoreConfig(manifest.to_binding())).initialize()
+
+    pre_api = _global_callback("pre_api_request")
+    post_tool = _global_callback("post_tool_call")
+    post_llm = _global_callback("post_llm_call")
+
+    for session_id, user_id in (
+        ("TEST-wecom-ungranted", "TEST-other-colleague"),
+        ("TEST-wecom-readonly", "TEST-viewer"),
+    ):
+        provider = ScopeRecallHermesAdapter()
+        provider.initialize(
+            session_id,
+            hermes_home=str(home),
+            agent_identity="TEST-agent",
+            agent_workspace="hermes",
+            platform="wecom",
+            user_id=user_id,
+            chat_type="group",
+            chat_id="TEST-room-1",
+            thread_id="",
+        )
+        _register_adapter_instance(provider)
+        try:
+            assert not provider._identity.writable_scope_ids
+            provider.on_turn_start(1, "TEST group question", session_id=session_id, turn_id="turn-1")
+            assert provider.prefetch("TEST group question", session_id=session_id) == ""
+            v0233_payload = {
+                "hermes_home": str(home),
+                "session_id": session_id,
+                "platform": "wecom",
+                "turn_id": "turn-1",
+                "api_request_id": "req-1",
+                "task_id": "task-1",
+                "started_at": 100.0,
+                "retry_count": 0,
+                "user_message": "TEST group question",
+                "conversation_history": [
+                    {"role": "user", "content": "TEST group question", "message_uid": "uid-1", "timestamp": 100.0}
+                ],
+                "request_messages": [{"role": "user", "content": "TEST group question"}],
+            }
+            pre_api(**v0233_payload)
+            assert provider._native_requests.current is None
+            post_tool(
+                hermes_home=str(home),
+                session_id=session_id,
+                platform="wecom",
+                turn_id="turn-1",
+                tool_call_id="call-1",
+                tool_name="search",
+                result="ok",
+                status="success",
+            )
+            post_llm(
+                hermes_home=str(home),
+                session_id=session_id,
+                platform="wecom",
+                turn_id="turn-1",
+                user_message="TEST group question",
+                assistant_response="TEST reply",
+                conversation_history=v0233_payload["conversation_history"],
+            )
+            provider.on_memory_write("add", "memory", "TEST note", {"session_id": session_id, "write_origin": "user"})
+            provider.sync_turn(
+                "TEST group question",
+                "TEST reply",
+                session_id=session_id,
+                messages=v0233_payload["conversation_history"],
+            )
+        finally:
+            provider.shutdown()
+        assert provider.diagnostics.shutdown_state.get("durable_capture_status") != "unknown"
+
+
+def test_group_speaker_eviction_and_uninitialized_turn_hooks(tmp_path):
+    """Evicted group speakers yield senderless hooks to the new speaker; uninitialized turns stay quiet."""
+    import pytest
+    from scope_recall.adapters.hermes import HermesIdentityError
+    from scope_recall.adapters.hermes.hooks import _active_adapter, _global_callback, _register_adapter_instance
+    from scope_recall.adapters.hermes.installation import build_installation_manifest, write_installation_manifest
+    from scope_recall.adapters.hermes.remote import RemoteHermesProvider
+    from scope_recall.adapters.hermes.remote_handler import check_private, handle_hook
+    from scope_recall.core import CoreConfig, MemoryCore
+
+    home = tmp_path / "TEST-hermes-group"
+    home.mkdir()
+    group_scope = "scope:TEST-wecom-group"
+    base = build_installation_manifest(home, agent_id="TEST-agent", agent_workspace="hermes", test_mode=True)
+    owner_group = {
+        "platform": "wecom",
+        "user_id": "TEST-owner",
+        "chat_type": "group",
+        "chat_id": "TEST-room-shared",
+        "thread_id": "",
+        "gateway_session_key": "",
+        "agent_workspace": "hermes",
+        "kind": "conversation",
+        "allowed_scope_ids": [group_scope],
+        "writable_scope_ids": [group_scope],
+        "capture_scope_id": group_scope,
+    }
+    manifest = type(base)(
+        **{
+            **base.__dict__,
+            "scope_ids": frozenset({*base.scope_ids, group_scope}),
+            "owner_principals": (*base.owner_principals, {"platform": "wecom", "user_id": "TEST-owner"}),
+            "audiences": (*base.audiences, owner_group),
+        }
+    )
+    write_installation_manifest(manifest)
+    MemoryCore(CoreConfig(manifest.to_binding())).initialize()
+
+    shared_session = "TEST-shared-group-session"
+    colleague = ScopeRecallHermesAdapter()
+    owner = ScopeRecallHermesAdapter()
+    try:
+        colleague.initialize(
+            shared_session,
+            hermes_home=str(home),
+            agent_identity="TEST-agent",
+            agent_workspace="hermes",
+            platform="wecom",
+            user_id="TEST-colleague",
+            chat_type="group",
+            chat_id="TEST-room-shared",
+            thread_id="",
+        )
+        _register_adapter_instance(colleague)
+        owner.initialize(
+            shared_session,
+            hermes_home=str(home),
+            agent_identity="TEST-agent",
+            agent_workspace="hermes",
+            platform="wecom",
+            user_id="TEST-owner",
+            chat_type="group",
+            chat_id="TEST-room-shared",
+            thread_id="",
+        )
+        _register_adapter_instance(owner)
+        # Before pre_llm_call disambiguates, differing user_ids refuse senderless ambiguity.
+        assert _active_adapter({"hermes_home": str(home), "session_id": shared_session, "platform": "wecom"}) is None
+        # pre_llm_call with sender_id retires the evicted colleague speaker so senderless hooks route to owner.
+        _global_callback("pre_llm_call")(
+            hermes_home=str(home),
+            session_id=shared_session,
+            platform="wecom",
+            sender_id="TEST-owner",
+            turn_id="turn-owner-1",
+            user_message="TEST owner group turn",
+        )
+        assert _active_adapter({"hermes_home": str(home), "session_id": shared_session}) is owner
+    finally:
+        colleague.shutdown()
+        owner.shutdown()
+
+    # An unprincipaled api_server session fails initialize cleanly, then stays quiet across turn hooks.
+    uninitialized = ScopeRecallHermesAdapter()
+    with pytest.raises(HermesIdentityError):
+        uninitialized.initialize(
+            "TEST-api-server",
+            hermes_home=str(home),
+            agent_identity="TEST-agent",
+            agent_workspace="hermes",
+            platform="api_server",
+        )
+    uninitialized.on_turn_start(1, "TEST prompt", session_id="TEST-api-server")
+    assert uninitialized.prefetch("TEST prompt", session_id="TEST-api-server") == ""
+    assert uninitialized.on_pre_compress([]) == ""
+    uninitialized.on_session_switch("TEST-api-server-2")
+    uninitialized.shutdown()
+
+    # Local is_sender and remote matches_hook recognize user_id_alt and CLI default 'local'.
+    feishu_local = ScopeRecallHermesAdapter()
+    feishu_local.initialize(
+        "TEST-feishu-local",
+        hermes_home=str(home),
+        agent_identity="TEST-agent",
+        agent_workspace="hermes",
+        platform="feishu",
+        user_id="ou_1",
+        user_id_alt="on_1",
+        chat_type="dm",
+        chat_id="oc_1",
+    )
+    try:
+        assert feishu_local._require_identity().is_sender("on_1")
+    finally:
+        feishu_local.shutdown()
+
+    remote = RemoteHermesProvider({"config": home / "remote.json"})
+    remote.initialize(
+        "TEST-remote-session", hermes_home=str(home), platform="feishu", user_id="ou_1", user_id_alt="on_1"
+    )
+    assert remote.matches_hook({"session_id": "TEST-remote-session", "platform": "feishu", "sender_id": "on_1"})
+    remote.shutdown()
+
+    remote_cli = RemoteHermesProvider({"config": home / "remote.json"})
+    remote_cli.initialize("TEST-remote-cli", hermes_home=str(home), platform="cli")
+    assert remote_cli.matches_hook({"session_id": "TEST-remote-cli", "platform": "cli", "sender_id": "local"})
+    remote_cli.shutdown()
+
+    bad_remote = {
+        "binding": {
+            "session_id": "TEST-s",
+            "platform": "api_server",
+            "agent_identity": "TEST-agent",
+            "agent_workspace": "hermes",
+        }
+    }
+    assert handle_hook(home, {"payload": bad_remote})["reason"] == "ungranted_route"
+    assert check_private(home, {"hermes": bad_remote})["reason"] == "ungranted_route"
+
+    switched_remote = {
+        "binding": {
+            "session_id": "TEST-s-valid",
+            "platform": "wecom",
+            "user_id": "TEST-owner",
+            "chat_type": "dm",
+            "chat_id": "TEST-dm",
+            "agent_identity": "TEST-agent",
+            "agent_workspace": "hermes",
+        },
+        "events": [
+            {
+                "method": "on_session_switch",
+                "at": "2026-03-01T00:00:00Z",
+                "values": {"new_session_id": "TEST-s-api", "platform": "api_server", "user_id": ""},
+            }
+        ],
+    }
+    assert handle_hook(home, {"payload": switched_remote})["reason"] == "ungranted_route"
+    assert check_private(home, {"hermes": switched_remote})["reason"] == "ungranted_route"

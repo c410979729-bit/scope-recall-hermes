@@ -1,10 +1,14 @@
 """Text projections of already authorized injection items; never a visibility boundary."""
 
+from __future__ import annotations
+
 import json
 
+from .recall_gatekeeper import is_clue_applicability
 from .resume_compaction import resume_evidence_refs
 
-FORMATS = frozenset({"json", "compact", "outline"})
+OUTLINE = "outline"
+FORMATS = frozenset({"json", "compact", OUTLINE})
 
 
 def _plain(value):
@@ -52,7 +56,7 @@ def question(payload, style):
     lines = ["Recalled memory (" + style + "; inspect references for full content):"]
     for item in payload["items"]:
         content = item_content(item)
-        if style == "outline":
+        if style == OUTLINE and not is_clue_applicability(item.get("applicability", "")):
             content = _summary(content)
         identity = f"{item['ref']}@{item['revision']}"
         refs = ", ".join(dict.fromkeys([identity, *item["evidence_refs"]]))
@@ -98,16 +102,16 @@ def background(lines, style):
                 )
             )
             content = _plain(view["resume"])
-            if style == "outline":
+            if style == OUTLINE:
                 content = _summary(content)
             body = f"sender: {view['sender_entry']}; session label unverified: {view['session_label']}; {content}"
             rendered.append(_line(f"{label} | {body} | {view['created_at']} | {refs}"))
         elif separator:
             parts = body.rsplit(" | ", 2)
-            content = _summary(parts[0]) if style == "outline" else parts[0]
+            content = _summary(parts[0]) if style == OUTLINE else parts[0]
             rendered.append(_line(" | ".join([label, content, *parts[1:]])))
         else:
-            rendered.append(_line(_summary(line) if style == "outline" else line))
+            rendered.append(_line(_summary(line) if style == OUTLINE else line))
     return rendered
 
 
@@ -117,7 +121,7 @@ def notice_prefix(value, style):
     if style == "json":
         return old + ": "
     current = value.get("current")
-    target = f"inspect {current['ref']}@{current['revision']} | " if style == "outline" and current else ""
+    target = f"inspect {current['ref']}@{current['revision']} | " if style == OUTLINE and current else ""
     return "update | " + _line(old) + " | " + target
 
 
@@ -126,6 +130,6 @@ def notice(value, style):
     if style == "json":
         return value["text"]
     _ref, _, message = value["text"].partition(": ")
-    if style == "outline" and value["corrected"] and not value.get("_statement"):
+    if style == OUTLINE and value["corrected"] and not value.get("_statement"):
         message = _summary(message)
     return notice_prefix(value, style) + _line(message)

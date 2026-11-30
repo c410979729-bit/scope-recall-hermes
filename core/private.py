@@ -247,12 +247,12 @@ def capture_mode(intervals, events) -> str | None:
 
 
 def _project_for(context) -> str | None:
-    value = getattr(context, "project_root", None)
-    if value is None:
-        return None
     identity = getattr(context, "project_identity", "local")
     if identity == "unverified":
         return _UNVERIFIED_PROJECT
+    value = getattr(context, "project_root", None)
+    if value is None:
+        return None
     try:
         return normalize_project_path(value, require_identity=True, resolve_links=identity != "remote")
     except ContractError:
@@ -491,13 +491,11 @@ def _source_identity(source):
 def _source_matches(interval, source) -> bool:
     kind = interval["target_kind"]
     if kind == "unverified_project":
-        project = _source_field(source, "project_root")
-        if project is None:
-            return False
         identity = _source_identity(source)
         if identity == "unverified":
             return True
-        if identity == "remote":
+        project = _source_field(source, "project_root")
+        if project is None or identity == "remote":
             return False
         try:
             normalize_project_path(project, require_identity=True)

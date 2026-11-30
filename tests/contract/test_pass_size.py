@@ -30,6 +30,7 @@ class Recording:
     def __init__(self, *, max_request_bytes: int = 10**9) -> None:
         self.requests: list[int] = []
         self.bodies: list[int] = []
+        self._prompt_encoding = None
         self._ledger = SimpleNamespace(policy=SimpleNamespace(max_request_bytes=max_request_bytes))
 
     def _request_body(self, texts):

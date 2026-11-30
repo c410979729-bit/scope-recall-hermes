@@ -11,7 +11,7 @@ from scope_recall.core.session_brief import confirm, read
 from scope_recall.core.summary_storage import close_session
 from test_claims import Clock, capture
 from test_episodes import apply, resume
-from v11_support import context
+from v11_support import context, recall_request
 
 
 @pytest.fixture
@@ -69,6 +69,45 @@ def test_codex_hands_off_to_claude_and_is_not_a_fact(app):
     with core.storage.read(sender) as tx:
         assert tx._check().execute("SELECT count(*) FROM claims").fetchone()[0] == 0
         assert tx._check().execute("SELECT count(*) FROM handoff_events").fetchone()[0] == 2
+
+
+def test_shared_brief_includes_only_tasks_belonging_to_its_conversation_or_explicit_project(app):
+    from scope_recall.core.session_brief import rebuild_scope
+
+    core, ctx = app
+    unbound = replace(ctx, session_id="TEST-greenhouse-conversation", task_anchor="TEST-greenhouse-task")
+    maintenance = replace(ctx, session_id="TEST-maintenance-conversation", task_anchor="TEST-maintenance-task")
+    project = replace(ctx, project_id="TEST-press", branch_id="TEST-main", task_anchor="TEST-press-task")
+    source = capture(core, unbound, "TEST 继续校对温室排水布局，余下阀门标记尚未核对。")
+    task = apply(core, unbound, resumes=[resume(source)]).items[0]
+    project_source = capture(core, project, "TEST 继续核对印刷色样，第二张色样尚未签收。")
+    project_task = apply(core, project, resumes=[resume(project_source)]).items[0]
+    with core.storage.write(ctx) as tx:
+        assert rebuild_scope(tx, "TEST-scope", core.clock.utc_now())
+
+    assert task.ref in {item["ref"] for item in core.session_brief(unbound)["items"]}
+    continuation = replace(unbound, session_id=maintenance.session_id)
+    resumed = core.recall_packet(continuation, recall_request(query="继续"), deadline_seconds=5)
+    assert task.ref not in {item["ref"] for item in resumed["items"]}
+    searched = core.recall_packet(
+        maintenance,
+        recall_request(query="温室排水布局", mode="history", focus_refs=[f"{task.ref}@{task.revision}"]),
+        background_without_evidence=False,
+        deadline_seconds=5,
+    )
+    assert task.ref in {item["ref"] for item in searched["items"]}
+
+    next_project_chat = replace(project, entry_id="claude-code", session_id="TEST-project-next-chat")
+    assert {item["ref"] for item in core.session_brief(next_project_chat)["items"]} == {project_task.ref}
+    resumed = core.recall_packet(next_project_chat, recall_request(query="继续"), deadline_seconds=5)
+    assert project_task.ref in {item["ref"] for item in resumed["items"]}
+    next_branch = replace(next_project_chat, branch_id="TEST-review")
+    assert core.session_brief(next_branch)["items"] == []
+    opening = core.session_brief(maintenance)
+    compacted = core.session_brief(maintenance, deliver=True, compact=True)
+    assert task.ref not in {item["ref"] for item in (*opening["items"], *compacted["items"])}
+    reused_session_id = replace(unbound, entry_id="workbuddy")
+    assert task.ref not in {item["ref"] for item in core.session_brief(reused_session_id)["items"]}
 
 
 def test_only_one_concurrent_entry_accepts(app):

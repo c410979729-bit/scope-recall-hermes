@@ -35,7 +35,14 @@ from .recall_restatement import normalized_statement
 from .recall_trace import CURRENT_TRACE, logged_recall
 from .records import Records
 from .restore import InstallationMaintenance, validate_owner_context
-from .retrieval import CandidateRef, RetrievalResult, SearchContext, SearchLimits, validate_host_memory_entries
+from .retrieval import (
+    CandidateRef,
+    NativeContextBoundary,
+    RetrievalResult,
+    SearchContext,
+    SearchLimits,
+    validate_host_memory_entries,
+)
 from .source_records import StoredSource
 from .storage import SQLiteStorage, StoreStatus
 
@@ -68,6 +75,10 @@ class VectorPort(Protocol):
 
 class ConsolidationPort(Protocol):
     def propose(self, messages: list[dict], *, remaining_seconds: float) -> str: ...
+
+
+class GatekeeperPort(Protocol):
+    def evaluate(self, request: Any, *, remaining_seconds: float) -> Any: ...
 
 
 if TYPE_CHECKING:
@@ -129,6 +140,7 @@ class MemoryCore:
         vectors: VectorPort | None = None,
         consolidation: ConsolidationPort | None = None,
         retrieval_policy=None,
+        gatekeeper: GatekeeperPort | None = None,
     ) -> None:
         self.config = config
         self.clock = clock if clock is not None else SystemClock()
@@ -143,11 +155,16 @@ class MemoryCore:
         self.vectors = vectors
         self.storage.entity_vectors = lambda: self.vectors
         self.consolidation = consolidation
+        self.gatekeeper = gatekeeper
         from .recall import RetrievalPipeline
         from .recall_packet import RecallPacketCompiler, RecallPacketRenderer
 
         self.recall_pipeline = RetrievalPipeline(
-            self.storage, vector_port=vectors, policy=retrieval_policy, clock=self.clock
+            self.storage,
+            vector_port=vectors,
+            policy=retrieval_policy,
+            clock=self.clock,
+            gatekeeper=gatekeeper,
         )
         self.recall_diagnostics = RecallDiagnostics(
             self.storage.path.with_name("recall.sqlite3"), config.recall_log_policy
@@ -177,6 +194,7 @@ class MemoryCore:
         deliver: bool = False,
         compact: bool = False,
         defer_confirmation: bool = False,
+        host_memory_entries: frozenset[str] | set[str] | tuple[str, ...] = frozenset(),
     ) -> dict:
         """Read a bounded, source-checked briefing for the bound session."""
         from .session_brief import read
@@ -196,6 +214,7 @@ class MemoryCore:
             deliver=deliver,
             compact=compact,
             defer_confirmation=True,
+            host_memory_entries=host_memory_entries,
         )
         if "_entry_fence" in brief:
             fence = brief["_entry_fence"].copy()
@@ -569,13 +588,13 @@ class MemoryCore:
                     moments.append(dict(occurred_at=utc_timestamp(value) if value is not None else None))
         else:
             raise ContractError("INPUT_INVALID", "times")
+        if project_unverified:
+            context = replace(context, project_identity="unverified")
         now = utc_timestamp(self.clock.utc_now())
         with self.storage.capture_privacy(context, remaining_seconds=self.config.write_timeout_seconds) as tx:
             private_rules = private.has_rules(tx)
             events = [dict(occurred_at=now, recorded_at=now), *[dict(moment, recorded_at=now) for moment in moments]]
             intervals = private.matching_intervals(tx, context, events=events)
-            if project_unverified:
-                intervals.extend(private.unverified_project_rule(tx))
             mode = private.mode_at(intervals, now)
             event_modes = [private.capture_mode(intervals, [event]) for event in events[1:]]
             decisions = [mode is not None for mode in event_modes]
@@ -674,6 +693,7 @@ class MemoryCore:
         remaining_seconds=1.0,
         _prepared=None,
         background: Literal[False] = False,
+        stage_on_busy: bool = True,
     ) -> CaptureReceipt: ...
 
     @overload
@@ -687,6 +707,7 @@ class MemoryCore:
         remaining_seconds=1.0,
         _prepared=None,
         background: Literal[True],
+        stage_on_busy: bool = True,
     ) -> CaptureReceipt | PendingCapture: ...
 
     @overload
@@ -700,24 +721,33 @@ class MemoryCore:
         remaining_seconds=1.0,
         _prepared=None,
         background: bool,
+        stage_on_busy: bool = True,
     ) -> CaptureReceipt | PendingCapture: ...
 
     def record_host_event(
-        self, context, value, *, scope_id, host_scope, remaining_seconds=1.0, _prepared=None, background=False
+        self,
+        context,
+        value,
+        *,
+        scope_id,
+        host_scope,
+        remaining_seconds=1.0,
+        _prepared=None,
+        background=False,
+        stage_on_busy=True,
     ):
-        """Authenticated host ingress with durable recovery before derivation."""
-        from .capture_inbox import durable_record_event, start_record_event
+        """Record authenticated ingress, leaving a failed enqueue with its native retry owner when requested."""
+        from .capture_inbox import record_host_ingress
 
-        record = start_record_event if background else durable_record_event
-        return record(
+        return record_host_ingress(
             self.storage,
             self.clock,
             context,
             value if _prepared is None else _prepared,
-            scope_id=scope_id,
-            host_scope=host_scope,
+            (scope_id, host_scope, stage_on_busy),
             admission_policy=self.config.admission_policy,
             remaining_seconds=remaining_seconds,
+            background=background,
         )
 
     def search_sources(
@@ -780,10 +810,16 @@ class MemoryCore:
         deadline_seconds: float | None,
         background_without_evidence: bool,
         zone: tzinfo | None,
-        in_context_since: str | None = None,
+        in_context_since: str | NativeContextBoundary | None = None,
+        *,
+        invocation: tuple[tuple[str, ...], tuple[str, ...], str],
     ) -> tuple[SearchContext, float]:
         """A recall request's search context, and the seconds it was given: the caller's, else the core's for an
         automatic recall and 2 for any other; an automatic recall never gets more than the core's."""
+        raw_window, window_refs, actor_context = invocation
+        if not isinstance(raw_window, tuple) or any(type(turn) is not str for turn in raw_window):
+            raise ContractError("INPUT_INVALID", "conversation_window")
+        scrubbed_window = tuple(without_private(turn)[0] for turn in raw_window)
         if not context.allowed_scope_ids and (trace := CURRENT_TRACE.get()) is not None:
             # Validate only the diagnostic shape; the original unbound request
             # still fails its ordinary authorization check below.
@@ -792,6 +828,9 @@ class MemoryCore:
                 replace(context, allowed_scope_ids=context.binding.scope_ids),
                 now=self.clock.utc_now(),
                 deadline=self.clock.monotonic() + 1,
+                conversation_window=scrubbed_window,
+                conversation_window_refs=window_refs,
+                actor_context=actor_context,
             )
             trace.context = replace(diagnostic_context, trusted_context=context)
             privacy_state = self._recall_private_state(context)
@@ -821,6 +860,9 @@ class MemoryCore:
             background_without_evidence=background_without_evidence,
             zone=zone,
             in_context_since=in_context_since,
+            conversation_window=scrubbed_window,
+            conversation_window_refs=window_refs,
+            actor_context=actor_context,
         )
         trace = CURRENT_TRACE.get()
         if trace is not None:
@@ -834,7 +876,7 @@ class MemoryCore:
         return search_context, effective_deadline
 
     @logged_recall
-    def recall(
+    def recall(  # noqa: PLR0913 - trusted request options are discovered by host adapters.
         self,
         context: TrustedContext,
         request,
@@ -843,6 +885,10 @@ class MemoryCore:
         deadline_seconds: float | None = None,
         background_without_evidence: bool = True,
         zone: tzinfo | None = None,
+        conversation_window: tuple[str, ...] = (),
+        conversation_window_refs: tuple[str, ...] = (),
+        invocation_context: str = "primary",
+        actor_context: str | None = None,
     ):
         """Run the sole read-only P08 pipeline for auto and tool callers.
 
@@ -850,7 +896,17 @@ class MemoryCore:
         request field; see :class:`SearchContext`.
         """
         search_context, _deadline = self._search_context(
-            context, request, current_source_refs, deadline_seconds, background_without_evidence, zone
+            context,
+            request,
+            current_source_refs,
+            deadline_seconds,
+            background_without_evidence,
+            zone,
+            invocation=(
+                conversation_window,
+                conversation_window_refs,
+                actor_context if invocation_context == "primary" and actor_context is not None else invocation_context,
+            ),
         )
         fence = self._entry_fence(context)
         if self._entry_blocked(context, fence):
@@ -883,7 +939,7 @@ class MemoryCore:
         return result
 
     @logged_recall
-    def recall_packet(
+    def recall_packet(  # noqa: PLR0913 - trusted request options are discovered by host adapters.
         self,
         context: TrustedContext,
         request,
@@ -892,8 +948,12 @@ class MemoryCore:
         deadline_seconds: float | None = None,
         background_without_evidence: bool = True,
         zone: tzinfo | None = None,
-        in_context_since: str | None = None,
+        in_context_since: str | NativeContextBoundary | None = None,
         host_memory_entries: tuple[str, ...] | frozenset[str] = (),
+        conversation_window: tuple[str, ...] = (),
+        conversation_window_refs: tuple[str, ...] = (),
+        invocation_context: str = "primary",
+        actor_context: str | None = None,
     ):
         """Retrieve once, compile once, and return the public RecallPacket contract.
 
@@ -906,7 +966,18 @@ class MemoryCore:
         conversational prompt skipping when the requested mode is auto.
         """
         search_context, _effective_deadline = self._search_context(
-            context, request, current_source_refs, deadline_seconds, background_without_evidence, zone, in_context_since
+            context,
+            request,
+            current_source_refs,
+            deadline_seconds,
+            background_without_evidence,
+            zone,
+            in_context_since,
+            invocation=(
+                conversation_window,
+                conversation_window_refs,
+                actor_context if invocation_context == "primary" and actor_context is not None else invocation_context,
+            ),
         )
         fence = self._entry_fence(context)
         if self._entry_blocked(context, fence):

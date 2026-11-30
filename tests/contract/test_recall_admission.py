@@ -528,11 +528,53 @@ def test_P08_relation_expansion_stays_within_two_hops_and_24_objects(tmp_path):
         assert accepted.items and accepted.items[0].state in {"active", "proposed"}
     vectors.candidates = (_candidate(root),)
 
-    result = recall(core, ctx, query="量子生物学。", max_items=30, deadline_seconds=0.5)
+    result = recall(core, ctx, query="量子生物学。", mode="current", max_items=30, deadline_seconds=0.5)
 
     assert len(result.items) <= 25  # one seed plus the documented 24 related objects
     assert "relation_bound_reached" in result.gaps
     assert vectors.calls and 0 <= vectors.calls[0]["remaining_seconds"] <= 0.5
+
+
+def test_P08_auto_relation_expansion_caps_roots_and_neighbors_and_stops_at_one_hop(tmp_path):
+    core, ctx, _vectors = _app(tmp_path)
+    roots = [_capture(core, ctx, f"TEST-root/{i}", f"TEST root record {i}.") for i in range(5)]
+    neighbors = {
+        root.ref: [_capture(core, ctx, f"TEST-neighbor/{i}/{j}", f"TEST linked record {i}/{j}.") for j in range(3)]
+        for i, root in enumerate(roots)
+    }
+    deep = _capture(core, ctx, "TEST-deep", "TEST second-hop record.")
+    links = [
+        (source.ref, target.ref)
+        for root in roots
+        for peer in neighbors[root.ref]
+        for source, target in ((root, peer), (peer, deep))
+    ]
+    with core.storage.write(ctx) as tx:
+        tx._check(write=True).executemany(
+            """INSERT INTO evidence_links(
+                object_kind,object_ref,object_revision,source_ref,source_revision,relation,quote
+            ) VALUES ('event',?,1,?,1,'supports','TEST evidence')""",
+            links,
+        )
+
+    def expanded_refs(mode):
+        search = SearchContext.from_request(
+            recall_request(query="root record", mode=mode), ctx, now=FixedClock.now, deadline=105
+        )
+        pipeline = core.recall_pipeline
+        with core.storage.read(ctx) as tx:
+            seeds = [_candidate(root) for root in roots]
+            pipeline.storage_reader.prefetch(tx, seeds, search)
+            hydrated = [(seed, pipeline.storage_reader.hydrate(tx, seed, search)) for seed in seeds]
+            assert all(obj is not None for _, obj in hydrated)
+            pipeline._hydrate_related(tx, search, hydrated, [])
+        return {candidate.ref for candidate, _obj in hydrated}
+
+    auto = expanded_refs("auto")
+    per_root = [sum(peer.ref in auto for peer in neighbors[root.ref]) for root in roots]
+    assert sorted(per_root) == [0, 2, 2, 2, 2]
+    assert deep.ref not in auto
+    assert deep.ref in expanded_refs("current")
 
 
 def test_P08_related_lookup_keeps_evidence_object_kind_isolated(tmp_path):
@@ -853,7 +895,7 @@ def test_P08_relation_budget_counts_rejected_candidates_and_checks_original_dead
     storage_reader.hydrate = hydrate
     # The injected clock charges every budget probe. Leave enough time for the
     # initial channels to reach blocked peers, while keeping expansion bounded.
-    result = recall(core, ctx, query="无关查询", max_items=30, deadline_seconds=2.0)
+    result = recall(core, ctx, query="无关查询", mode="current", max_items=30, deadline_seconds=2.0)
     assert rejected
     assert len(examined) <= 24
     assert "deadline_exceeded_relation" in result.gaps or "relation_bound_reached" in result.gaps

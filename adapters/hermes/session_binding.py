@@ -6,14 +6,19 @@ a record ``doctor`` reads (``unbound_sessions``).  It works on the adapter's sta
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
+import time
 from typing import TYPE_CHECKING, Any
 
-from scope_recall.contracts import ContractError
+from scope_recall.contracts import ContractError, TrustedContext
 from scope_recall.core import CoreConfig, MemoryCore
+from scope_recall.core.capture_inbox import INGRESS_PENDING_GAP, replay_inbox, resolve_conflicted_ingress
+from scope_recall.core.capture_staging import pending_paths
 
 from ..clients import local_endpoint
 from .audiences import LOCAL_PLATFORMS, LOCAL_USER_ID
+from .authorization import build_ingress_authorizer
 from .capture import CAPTURE_TIMEOUT_S
 from .identity import (
     HermesIdentity,
@@ -39,6 +44,45 @@ _BOUNDED_MESSAGE_SCAN = 8
 # Routes can cool after minutes idle; warm separately from the 3–5 second recall window.
 _QUERY_WARM_IDLE_S = 60.0
 _QUERY_WARM_BUDGET_S = 8.0
+_INGRESS_WAKE_SECONDS = 4.0
+_INGRESS_WAKE_GRACE_S = 1.0
+_INGRESS_PAGE = 8
+_MAX_INGRESS_WAKE_PASSES = 4
+
+
+def _replay_ingress(core: MemoryCore, context: TrustedContext, deadline: float, stopping: threading.Event) -> bool:
+    """Replay bounded pages for the queued capture's original authorized partition; return whether drained."""
+    authorize = build_ingress_authorizer(context.binding)
+    while not stopping.is_set() and (left := deadline - time.monotonic()) > 0:
+        pending = False
+        for replay in (replay_inbox, resolve_conflicted_ingress):
+            try:
+                receipts = replay(
+                    core.storage,
+                    core.clock,
+                    context,
+                    authorize=authorize,
+                    admission_policy=core.config.admission_policy,
+                    limit=_INGRESS_PAGE,
+                    remaining_seconds=min(0.25, left),
+                )
+            except (ContractError, OSError, RuntimeError, sqlite3.Error, ValueError):
+                pending = True
+            else:
+                pending |= len(receipts) >= _INGRESS_PAGE or any(INGRESS_PENDING_GAP in r.gaps for r in receipts)
+            left = deadline - time.monotonic()
+            if left <= 0 or stopping.is_set():
+                return not pending and not pending_paths(
+                    context.binding.data_directory, context.allowed_scope_ids, context.project_id, context.branch_id
+                )
+        if not pending and not pending_paths(
+            context.binding.data_directory, context.allowed_scope_ids, context.project_id, context.branch_id
+        ):
+            return True
+        stopping.wait(min(0.05, left))
+    return not pending_paths(
+        context.binding.data_directory, context.allowed_scope_ids, context.project_id, context.branch_id
+    )
 
 
 class SessionBinding:
@@ -52,18 +96,39 @@ class SessionBinding:
         self._warm_lock = threading.Lock()
         self._last_query_at: float | None = None
         self._warm_thread: threading.Thread | None = None
+        # This lock protects wakeups only. Shutdown can join the worker while holding the adapter lock.
+        self._ingress_lock = threading.Lock()
+        self._ingress_wakes: dict[tuple, tuple[MemoryCore, TrustedContext, int]] = {}
+        self._ingress_stopping = threading.Event()
+
+    def _reset_before_bind(self) -> bool:
+        """Mark the adapter inactive before binding so a failed re-bind cannot retain old session state."""
+        from .hooks import unregister_adapter
+
+        with self._adapter._lock:
+            was_unbound = self._adapter._unbound_session
+            self._adapter._initialized = False
+            self._adapter._unbound_session = False
+        unregister_adapter(self._adapter)
+        return was_unbound
+
+    def _mark_session_unbound(self, *, was_unbound: bool) -> None:
+        with self._adapter._lock:
+            first = not was_unbound
+            self._adapter._unbound_session = True
+            self._adapter._initialized = False
+            self._adapter._diagnostics.capability_gaps = ("capability_gap:unbound_session",)
+        if first:
+            _log.debug("scope-recall: unbound_session; scheduled session has no user, memory inactive")
 
     def bind(self, session_id: str, **kwargs) -> None:
+        from .hooks import update_adapter_binding
+
+        was_unbound = self._reset_before_bind()
         try:
             fresh = bind_hermes_identity(session_id, **kwargs)
         except SessionUnbound:
-            with self._adapter._lock:
-                first = not self._adapter._unbound_session
-                self._adapter._unbound_session = True
-                self._adapter._initialized = False
-                self._adapter._diagnostics.capability_gaps = ("capability_gap:unbound_session",)
-            if first:
-                _log.debug("scope-recall: unbound_session; scheduled session has no user, memory inactive")
+            self._mark_session_unbound(was_unbound=was_unbound)
             return
         except LocalSurfaceUnapproved as refused:
             # The owner's session there, refused for want of the surface's approval, keeps nothing either.
@@ -143,8 +208,6 @@ class SessionBinding:
             self._adapter._retry.load_kept()
             self._unbound_route = None
             self._report_unbound(fresh)
-            from .hooks import update_adapter_binding
-
             update_adapter_binding(self._adapter)
             self._warm_query_if_idle()
 
@@ -268,18 +331,14 @@ class SessionBinding:
             return
         self._unbound_route = route
         said = (
-            "scope-recall: session bound to no memory scope: a %s session for %s (%s); nothing in it is "
-            "captured or recalled; %s"
-        ) % (
-            scope.platform,
-            scope.user_id[:120],
-            ", ".join(identity.runtime_audience.capability_gaps),
-            unbound_session_hint(
+            f"scope-recall: session bound to no memory scope: a {scope.platform} session for {scope.user_id[:120]} "
+            f"({', '.join(identity.runtime_audience.capability_gaps)}); nothing in it is captured or recalled; "
+            + unbound_session_hint(
                 scope.platform,
                 scope.user_id,
                 shared_entry=bool(scope.entry_id),
                 gaps=identity.runtime_audience.capability_gaps,
-            ),
+            )
         )
         _log.warning("%s", "".join(character for character in said if character.isprintable()))
 
@@ -301,13 +360,13 @@ class SessionBinding:
             )
         )
 
-    def wake_worker(self, *, context=None) -> None:
+    def wake_worker(self, *, context=None, queued: bool = False) -> None:
         """Use the host runtime's coalesced launcher, never drain in a hook."""
         identity = self._adapter._require_identity()
         if identity.read_only or not identity.writable_scope_ids:
             return
         runtime = self._adapter._host_runtime
-        if isinstance(runtime, HermesHostRuntime) and runtime.configured:
+        if isinstance(runtime, HermesHostRuntime) and runtime.configured and (not queued or identity.entry_id is None):
             try:
                 gaps = runtime.maybe_launch_bounded_worker(
                     session_id=identity.session_id if context is None else context.session_id,
@@ -315,9 +374,54 @@ class SessionBinding:
                     project_id=(identity.trusted_context().project_id if context is None else context.project_id),
                     branch_id=(identity.trusted_context().branch_id if context is None else context.branch_id),
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001 - the durable queue remains recoverable if launch fails.
                 gaps = (GAP_WORKER_LAUNCH_FAILED,)
             self.replace_worker_launch_gaps(gaps)
+            if not queued or not gaps:
+                return
+        if queued and context is not None and not self._ingress_stopping.is_set():
+            core = self._adapter._require_core()
+            if isinstance(core, MemoryCore):
+                key = (context.allowed_scope_ids, context.project_id, context.branch_id)
+                with self._ingress_lock:
+                    self._ingress_wakes[key] = (core, context, 0)
+                self._adapter._worker.submit(self._replay_queued, kind="capture_ingress")
+
+    def _replay_queued(self) -> None:
+        """Coalesce wakeups for each partition while leaving capture payloads to Core."""
+        with self._ingress_lock:
+            if not self._ingress_wakes:
+                return
+        deadline = time.monotonic() + _INGRESS_WAKE_SECONDS
+        # Give the current writer and the normal lifecycle replay a chance to finish before competing again.
+        if self._ingress_stopping.wait(_INGRESS_WAKE_GRACE_S):
+            return
+        with self._ingress_lock:
+            wakes, self._ingress_wakes = self._ingress_wakes, {}
+        unfinished: dict[tuple, tuple[MemoryCore, TrustedContext, int]] = {}
+        items = list(wakes.items())
+        for index, (key, (core, context, passes)) in enumerate(items):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                if passes + 1 < _MAX_INGRESS_WAKE_PASSES:
+                    unfinished[key] = (core, context, passes + 1)
+                continue
+            drained = _replay_ingress(
+                core, context, time.monotonic() + left / (len(items) - index), self._ingress_stopping
+            )
+            if not drained and not self._ingress_stopping.is_set() and passes + 1 < _MAX_INGRESS_WAKE_PASSES:
+                unfinished[key] = (core, context, passes + 1)
+        if unfinished and not self._ingress_stopping.is_set():
+            with self._ingress_lock:
+                for key, entry in unfinished.items():
+                    self._ingress_wakes.setdefault(key, entry)
+            self._adapter._worker.submit(self._replay_queued, kind="capture_ingress")
+
+    def stop_ingress_replay(self) -> None:
+        """Release local wakeups while shutdown checkpoints any remaining durable work."""
+        self._ingress_stopping.set()
+        with self._ingress_lock:
+            self._ingress_wakes.clear()
 
     def end(self, messages: list[dict[str, Any]], *, deadline: float) -> None:
         """Write pending captures on ``deadline`` and wake the worker on its own budget.
@@ -343,7 +447,7 @@ class SessionBinding:
                             project_id=identity.trusted_context().project_id,
                             branch_id=identity.trusted_context().branch_id,
                         )
-                except Exception:
+                except Exception:  # noqa: BLE001 - persisted work remains recoverable on the next wakeup.
                     # Persisted work remains recoverable on the next wakeup.
                     pass
                 self.replace_worker_launch_gaps(gaps)
@@ -359,6 +463,7 @@ class SessionBinding:
                 context = identity.trusted_context(mutation=True)
 
                 def drain() -> None:
+                    self._replay_queued()
                     core.drain_worker(context, max_items=8, remaining_seconds=CAPTURE_TIMEOUT_S)
 
             self._adapter._worker.submit(drain, kind="drain")

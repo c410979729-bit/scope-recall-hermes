@@ -70,6 +70,7 @@ class Said:
     cwd: str | None = None
     private_spans_removed: int = 0
     native_occurrence: bool = False
+    native_occurred_at: str | None = None
 
 
 def _human(origin: object) -> bool:
@@ -166,13 +167,84 @@ def _prompt_id(row: dict) -> str | None:
     return prompt_id.strip()
 
 
+def _has_codex_user_provenance(payload: dict) -> bool:
+    """Return True when Codex metadata explicitly marks at least one content item as user-authored."""
+    passthrough = payload.get("internal_chat_message_metadata_passthrough")
+    if not isinstance(passthrough, dict):
+        return False
+    kinds = passthrough.get("content_item_kinds")
+    if isinstance(kinds, list) and any(type(k) is str and k.startswith("user.") for k in kinds):
+        return True
+    meta = passthrough.get("content_item_metadata")
+    return bool(
+        isinstance(meta, list)
+        and any(
+            isinstance(item, dict)
+            and isinstance(item.get("provenance"), dict)
+            and item["provenance"].get("type") == "user"
+            for item in meta
+        )
+    )
+
+
+def _is_codex_harness_envelope(payload: dict) -> bool:
+    """Return True when Codex metadata marks every content item in a user message as harness/instructions."""
+    passthrough = payload.get("internal_chat_message_metadata_passthrough")
+    if not isinstance(passthrough, dict):
+        return False
+    kinds = passthrough.get("content_item_kinds")
+    if isinstance(kinds, list) and kinds and all(type(k) is str and not k.startswith("user.") for k in kinds):
+        return True
+    meta = passthrough.get("content_item_metadata")
+    return bool(
+        isinstance(meta, list)
+        and meta
+        and all(
+            isinstance(item, dict)
+            and isinstance(item.get("provenance"), dict)
+            and item["provenance"].get("type") != "user"
+            for item in meta
+        )
+    )
+
+
+def _codex_message_text(blocks: list, role: str, payload: dict) -> str:
+    """Extract visible speaker text, excluding harness/instruction items injected into Codex user messages."""
+    passthrough = payload.get("internal_chat_message_metadata_passthrough") if role == "user" else None
+    raw_kinds = passthrough.get("content_item_kinds") if isinstance(passthrough, dict) else None
+    kinds = raw_kinds if isinstance(raw_kinds, list) and len(raw_kinds) == len(blocks) else None
+    raw_meta = passthrough.get("content_item_metadata") if isinstance(passthrough, dict) else None
+    meta = raw_meta if isinstance(raw_meta, list) and len(raw_meta) == len(blocks) else None
+    parts: list[str] = []
+    for idx, block in enumerate(blocks):
+        if (
+            not isinstance(block, dict)
+            or block.get("type") not in ("input_text", "output_text")
+            or type(block.get("text")) is not str
+        ):
+            continue
+        if kinds is not None and (type(kinds[idx]) is not str or not kinds[idx].startswith("user.")):
+            continue
+        if meta is not None:
+            prov = meta[idx].get("provenance") if isinstance(meta[idx], dict) else None
+            if isinstance(prov, dict) and prov.get("type") != "user":
+                continue
+        parts.append(block["text"])
+    return "\n".join(parts)
+
+
 def codex_said(row: object) -> Said | None:
     """Read only visible response-item messages from a Codex rollout.
 
     event_msg repeats those messages and is deliberately ignored. Developer instructions, reasoning and function
     calls are not visible speaker evidence. The byte offset supplies an identity where the rollout omits one.
     """
-    from ..host_profiles import host_prompt, is_codex_suggestions_reply
+    from ..host_profiles import (
+        host_prompt,
+        is_codex_suggestions_prompt,
+        is_codex_suggestions_reply,
+        strip_codex_citations,
+    )
 
     if not isinstance(row, dict) or row.get("type") != "response_item":
         return None
@@ -181,23 +253,23 @@ def codex_said(row: object) -> Said | None:
     if not isinstance(payload, dict) or payload.get("type") != "message" or stamp is None:
         return None
     role = payload.get("role")
-    if role not in ("user", "assistant"):
+    if role not in ("user", "assistant") or (role == "user" and _is_codex_harness_envelope(payload)):
         return None
     if role == "assistant" and payload.get("channel") not in (None, "final", "commentary"):
         return None
     blocks = payload.get("content")
     if not isinstance(blocks, list):
         return None
-    text = "\n".join(
-        block["text"]
-        for block in blocks
-        if isinstance(block, dict)
-        and block.get("type") in ("input_text", "output_text")
-        and type(block.get("text")) is str
-    )
-    if not text.strip() or (role == "user" and host_prompt("codex", text)):
-        return None
-    if role == "assistant" and is_codex_suggestions_reply(text):
+    text = _codex_message_text(blocks, role, payload)
+    if role == "assistant":
+        text = strip_codex_citations(text)
+    has_user_prov = role == "user" and _has_codex_user_provenance(payload)
+    if (
+        not text.strip()
+        or (role == "user" and is_codex_suggestions_prompt(text))
+        or (role == "user" and not has_user_prov and host_prompt("codex", text))
+        or (role == "assistant" and is_codex_suggestions_reply(text))
+    ):
         return None
     entry = payload.get("id") or row.get("id")
     if type(entry) is not str or not entry.strip() or len(entry) > 100:
@@ -273,7 +345,11 @@ def codex_openers(rows):
 
     Input order is not assumed to restart at zero. An incomplete first user
     boundary prevents a later steer from taking the opening hook's identity.
+    Harness-injected instruction/context items precede the opening user prompt
+    and are ignored so they do not shadow the real turn opener.
     """
+    from ..host_profiles import host_prompt
+
     first = {}
     for row in rows:
         if not isinstance(row, dict) or row.get("type") != "response_item":
@@ -285,7 +361,15 @@ def codex_openers(rows):
         turn = passthrough.get("turn_id") if isinstance(passthrough, dict) else None
         if payload.get("role") != "user" or type(turn) is not str or not turn or turn in first:
             continue
+        if _is_codex_harness_envelope(payload):
+            continue
         occurrence = codex_user_occurrence(row)
+        if occurrence is None and not _has_codex_user_provenance(payload):
+            blocks = payload.get("content")
+            if isinstance(blocks, list):
+                raw = _codex_message_text(blocks, "user", payload)
+                if raw.strip() and host_prompt("codex", raw):
+                    continue
         first[turn] = occurrence[0] if occurrence is not None else None
     return {message: turn for turn, message in first.items() if message is not None}
 
@@ -575,8 +659,9 @@ def said_from_wire(value: object) -> Said | None:
 
 #: The 16 MiB tail bounds per-prompt I/O while leaving room for records after the latest compaction; if a larger
 #: session record has no compaction in that tail, ``context_since`` returns ``None`` instead of treating the whole
-#: session record as in context.
+#: session record as in context. Antigravity uses a 2 MiB tail window so large transcripts stay bounded.
 _CONTEXT_TAIL_BYTES = 16 * 1024 * 1024
+_ANTIGRAVITY_CONTEXT_TAIL_BYTES = 2 * 1024 * 1024
 #: What a record line naming a compaction holds: the summary that replaces what came before, or its boundary.  Only
 #: the names: a line is parsed and its values checked (``_compaction``) whatever spacing its JSON has.
 _COMPACTION_MARKS = (b'"isCompactSummary"', b'"compact_boundary"')
@@ -592,6 +677,37 @@ def _compaction(row: object) -> str | None:
     return None
 
 
+def _claude_opening(row: object) -> str | None:
+    if isinstance(row, dict) and not row.get("isSidechain"):
+        return _stamp(row.get("timestamp"))
+    return None
+
+
+def _antigravity_compaction(row: object) -> str | None:
+    if (
+        isinstance(row, dict)
+        and type(row.get("step_index")) is int
+        and (row.get("type"), row.get("source")) == ("CHECKPOINT", "SYSTEM")
+    ):
+        return _stamp(row.get("created_at"))
+    return None
+
+
+def _antigravity_opening(row: object) -> str | None:
+    if isinstance(row, dict) and type(row.get("step_index")) is int:
+        return _stamp(row.get("created_at"))
+    return None
+
+
+_COMPACTION_SPECS: dict[
+    str, tuple[tuple[bytes, ...], Callable[[object], str | None], Callable[[object], str | None]]
+] = {
+    "claude-code": (_COMPACTION_MARKS, _compaction, _claude_opening),
+    "antigravity": ((b'"CHECKPOINT"',), _antigravity_compaction, _antigravity_opening),
+}
+CONTEXT_SINCE_FORMATS = frozenset(_COMPACTION_SPECS)
+
+
 def _line(raw: bytes) -> object:
     try:
         return json.loads(raw)
@@ -599,30 +715,35 @@ def _line(raw: bytes) -> object:
         return None
 
 
-def context_since(path: Path) -> str | None:
-    """Since when Claude Code's model still holds the session's own turns word for word: the session record's last
-    compaction, or its first line when it has had none.  None when that cannot be told: a record that cannot be read,
-    or one longer than ``_CONTEXT_TAIL_BYTES`` with no compaction in that much of its end.
+def context_since(path: Path, *, record_format: str = "claude-code") -> str | None:
+    """Since when the asking host's model still holds the session's own turns word for word: the session record's last
+    compaction, or its first line when it has had none.  None when that cannot be told: an unsupported format, a record
+    that cannot be read, or one longer than the bounded tail window with no compaction in that much of its end.
 
     What was said before a compaction reaches the model only as the compaction's summary, so an automatic recall may
     bring it back; what was said after it is still there, and recalled it would be a second copy."""
+    spec = _COMPACTION_SPECS.get(record_format)
+    if spec is None:
+        return None
+    marks, compaction_of, opening_of = spec
+    tail_limit = _ANTIGRAVITY_CONTEXT_TAIL_BYTES if record_format == "antigravity" else _CONTEXT_TAIL_BYTES
+    tail_bytes = min(tail_limit, READ_BYTES)
     try:
         with path.open("rb") as handle:
-            start = max(0, handle.seek(0, os.SEEK_END) - _CONTEXT_TAIL_BYTES)
+            start = max(0, handle.seek(0, os.SEEK_END) - tail_bytes)
             handle.seek(start)
-            lines = handle.read().split(b"\n")
+            lines = handle.read(tail_bytes).split(b"\n")
     except OSError:
         return None
     if start > 0:
         lines = lines[1:]  # cut by where the read began
     for raw in reversed(lines):
-        if any(mark in raw for mark in _COMPACTION_MARKS) and (moment := _compaction(_line(raw))) is not None:
+        if any(mark in raw for mark in marks) and (moment := compaction_of(_line(raw))) is not None:
             return moment
     if start > 0:
         return None
     for raw in lines:
-        row = _line(raw)
-        if isinstance(row, dict) and not row.get("isSidechain") and (moment := _stamp(row.get("timestamp"))):
+        if (moment := opening_of(_line(raw))) is not None:
             return moment
     return None
 

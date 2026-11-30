@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import inspect
+import math
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import Any, Protocol, cast
@@ -17,13 +19,16 @@ from .owner_view import OwnerView, owner_names, owner_view
 from .recall_needs import statement_text
 from .recall_policy import (
     BUILTIN_VECTOR_THRESHOLD,
+    COMMON_TOPIC_MAX_SHARE,
     VECTOR_SCORE_TOLERANCE,
     RecallPolicy,
     cjk_run_bigrams,
     claim_embedding_text,
+    compact_topic_terms,
     extreme_value_vector_margin,
     hard_identifiers,
     meaningful_query_terms,
+    rare_atomic_anchors,
     rrf_score,
     synonym_expansions,
 )
@@ -42,6 +47,35 @@ CLAIM_CANDIDATES = 16
 #: every 10-60 ms of statement time.  Each look takes the GIL back from the statement, and beside a busy thread (the
 #: MCP server's hook threads, a gateway's) waits for it: one every 10,000 steps made a 25 ms statement take 1.4 s.
 _INTERRUPT_STEPS = 1_000_000
+#: A lexical slice has less slack between its cutoff and the next channel's turn.
+_LEXICAL_INTERRUPT_STEPS = 50_000
+
+
+@contextmanager
+def candidate_sql_cutoff(tx: Any, expired, *, steps: int = 10_000):
+    """Bound an in-flight read-only SQLite statement against a request cutoff."""
+    check = getattr(tx, "_check", None)
+    conn: Any = check() if callable(check) else None
+    progress = getattr(conn, "set_progress_handler", None)
+    if callable(progress):
+        progress(lambda: 1 if expired() else 0, steps)
+    try:
+        yield
+    finally:
+        if callable(progress):
+            progress(None, 0)
+
+
+def candidate_sql_interrupted(exc: sqlite3.OperationalError) -> bool:
+    """Return whether ``exc`` was raised by a progress-handler cutoff interrupt."""
+    return getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT or "interrupted" in str(exc).lower()
+
+
+def _channel_cutoff_error(exc: sqlite3.OperationalError | TimeoutError | ContractError) -> bool:
+    """Recognize a deadline raised by SQLite or by a deadline-aware candidate reader."""
+    if isinstance(exc, sqlite3.OperationalError):
+        return candidate_sql_interrupted(exc)
+    return isinstance(exc, TimeoutError) or exc.code == "DEADLINE_EXCEEDED"
 
 
 #: ``vector_owner`` is the vector channel's search for a question that names the owner, asked in their first person
@@ -107,21 +141,50 @@ def _corpus_term_stats(tx: Any, question: str, *, remaining: float | None = None
     if not terms:
         return {}, total
     all_terms = tuple(dict.fromkeys((*terms, *cjk_run_bigrams(question, limit=_STAT_TERM_CAP))))[:_STAT_TERM_CAP]
-    key = ("auto_term_stats", all_terms)
+    cap = min(max(64, total + 1), _STAT_POSTING_CAP)
+    topic_terms = compact_topic_terms(question)
+    topic_cap = math.ceil(total * COMMON_TOPIC_MAX_SHARE) if topic_terms else cap
+    key = ("auto_term_stats", all_terms, topic_terms) if topic_cap > cap else ("auto_term_stats", all_terms)
     if _deadline_expired(remaining) and (not isinstance(cache, dict) or key not in cache):
         return None, 0
-    cap = min(max(64, total + 1), _STAT_POSTING_CAP)
-    freqs: dict[str, int] = tx.remembered(key, lambda: lexical_index.document_frequency(conn, all_terms, limit=cap))
+
+    def read_frequencies():
+        freqs = lexical_index.document_frequency(conn, all_terms, limit=cap)
+        # A saturated general count is only a lower bound. Verify it against
+        # the noise limit before treating a compact topic as moderately frequent.
+        saturated = tuple(term for term in topic_terms if freqs.get(term) == cap)
+        if topic_cap > cap and saturated:
+            freqs.update(lexical_index.document_frequency(conn, saturated, limit=topic_cap))
+        return freqs
+
+    freqs: dict[str, int] = tx.remembered(key, read_frequencies)
     return freqs, total
+
+
+def _conversational_corpus_size(tx: Any, *, remaining: float | None = None) -> int:
+    """Read and cache conversational turn count (`user` and `assistant`) for CJK bigram ubiquity."""
+    if not hasattr(tx, "_check") or not hasattr(tx, "remembered"):
+        return 0
+    cache = getattr(tx, "_cache", None)
+    key = ("conversational_corpus_size",)
+    if _deadline_expired(remaining) and (not isinstance(cache, dict) or key not in cache):
+        return 0
+    conn = tx._check()
+    return int(
+        tx.remembered(
+            key,
+            lambda: int(
+                conn.execute("SELECT COUNT(*) FROM source_events WHERE role IN ('user','assistant')").fetchone()[0] or 0
+            ),
+        )
+    )
 
 
 def _has_rare_identifier(tx: Any, question: str, *, remaining: float | None = None) -> bool:
     """Whether ``question`` names a store-specific identifier rather than a ubiquitous technical token."""
     identifiers = tuple(sorted(hard_identifiers(question)))[:_STAT_TERM_CAP]
-    if not identifiers:
-        return False
     if not hasattr(tx, "_check") or not hasattr(tx, "remembered") or _deadline_expired(remaining):
-        return True
+        return bool(identifiers)
     conn = tx._check()
     total = int(
         tx.remembered(
@@ -130,13 +193,17 @@ def _has_rare_identifier(tx: Any, question: str, *, remaining: float | None = No
         )
     )
     if total < 64:
-        return True
-    cap = max(16, int(total * 0.002))
-    freqs: dict[str, int] = tx.remembered(
-        ("identifier_term_freqs", identifiers),
-        lambda: lexical_index.document_frequency(conn, identifiers, limit=cap + 1),
-    )
-    return any(freqs.get(identifier, 0) < cap for identifier in identifiers)
+        return bool(identifiers)
+    if identifiers:
+        cap = max(16, int(total * 0.002))
+        freqs: dict[str, int] = tx.remembered(
+            ("identifier_term_freqs", identifiers),
+            lambda: lexical_index.document_frequency(conn, identifiers, limit=cap + 1),
+        )
+        if any(freqs.get(identifier, 0) < cap for identifier in identifiers):
+            return True
+    term_freqs, corpus_size = _corpus_term_stats(tx, question, remaining=remaining)
+    return bool(rare_atomic_anchors(question, term_freqs, corpus_size))
 
 
 def _claim_statement_for_matching(obj: Any) -> str:
@@ -278,6 +345,7 @@ class RecallChannels:
         policy: RecallPolicy | None = None,
         clock: RetrievalClock | None = None,
         storage_reader: RetrievalStorage | None = None,
+        gatekeeper: Any = None,
     ):
         self.storage = storage
         self.vector_port = vector_port
@@ -286,6 +354,7 @@ class RecallChannels:
         self.storage_reader = storage_reader if storage_reader is not None else RetrievalStorage(clock=self.clock)
         if hasattr(self.storage_reader, "clock"):
             self.storage_reader.clock = self.clock
+        self.gatekeeper = gatekeeper
 
     def _remaining(self, context: SearchContext) -> float:
         return context.deadline - self.clock.monotonic()
@@ -308,7 +377,7 @@ class RecallChannels:
             if view is not None and _takes_also(prefetch):
                 return prefetch(context, also=(view.first,))
             return prefetch(context)
-        except Exception:
+        except Exception:  # noqa: BLE001 - An optional vector port can fail before collection begins.
             return None
 
     def _owner_view(self, context: SearchContext) -> OwnerView | None:
@@ -379,7 +448,7 @@ class RecallChannels:
                     limit,
                 )
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Port failures leave the SQLite channels usable.
             note_embedding_failure(exc)
             # The class alone does not say what went wrong; see core/vector_failure.py.
             gaps.append("vector_unavailable")
@@ -457,16 +526,24 @@ class RecallChannels:
             named = scoped or [item for item in signals if item.source == "dated"]
             if named and representative.source != "exact_ref":
                 representative = named[0]
-            seeds.append(replace(representative, fusion_score=fusion))
+            semantic = max(
+                (
+                    float(val)
+                    for item in signals
+                    if (val := item.semantic_score if item.semantic_score is not None else item.vector_score)
+                    is not None
+                ),
+                default=None,
+            )
+            seeds.append(replace(representative, fusion_score=fusion, semantic_score=semantic))
         return tuple(seeds)
 
     def _automatic_floor(self, tx, candidate: CandidateRef, context: SearchContext, gaps: list[str]) -> bool:
         """Apply the channel floor before fusion and relation expansion.
 
         Storage reports lexical matches, including credited synonyms. Ports
-        without those matches, and marginal vector hits on mature stores, are
-        checked against their hydrated statement. Rejections count channel
-        candidates, once per collection round.
+        without those matches are checked against their hydrated statement.
+        Rejections count channel candidates once per collection round.
         """
         question = self._admission_query(context)
         if candidate.source == "dated" and context.time is not None:
@@ -480,13 +557,8 @@ class RecallChannels:
             )
             score = candidate.vector_score if isinstance(candidate.vector_score, (int, float)) else None
             margin = extreme_value_vector_margin(corpus_size)
-            if (
-                freqs is not None
-                and margin > 0.0
-                and score is not None
-                and score + VECTOR_SCORE_TOLERANCE < base + margin
-                and candidate.matched_query_terms is None
-            ):
+            below_strong = score is not None and score + VECTOR_SCORE_TOLERANCE < base + margin
+            if below_strong and candidate.matched_query_terms is None:
                 if self._remaining(context) <= 0:
                     return False
                 obj = self.storage_reader.hydrate(tx, candidate, context)
@@ -498,7 +570,13 @@ class RecallChannels:
                 obj = self.storage_reader.hydrate(tx, candidate, context)
                 candidate = replace(candidate, matched_query_terms=_matched_statement_terms(question, obj))
             freqs, corpus_size = _corpus_term_stats(tx, question, remaining=self._remaining(context))
-        if self.policy.automatic_admission(candidate, question, term_frequencies=freqs, corpus_size=corpus_size):
+        if self.policy.automatic_admission(
+            candidate,
+            question,
+            term_frequencies=freqs,
+            corpus_size=corpus_size,
+            allow_common_topic=self.gatekeeper is not None,
+        ):
             return True
         note_candidate(candidate, "threshold")
         _note_below_floor(gaps, candidate.source)
@@ -514,8 +592,7 @@ class RecallChannels:
         Each object with no legacy-admitted channel uses its passing signals
         directly, so an unrelated candidate cannot suppress that fallback.
         For a named time window, the dated channel owns relaxed lexical
-        admission; ordinary fallback would bypass that window.  Lexical hits
-        a completed scope's vector search passed over are dropped (``_outside_vector_pool``).
+        admission; ordinary fallback would bypass that window.
         """
         for candidate in raw:
             note_candidate(
@@ -542,16 +619,16 @@ class RecallChannels:
     def _outside_vector_pool(
         self, tx, candidates: list[CandidateRef], context: SearchContext, pool: _VectorPool | None
     ) -> frozenset[tuple[str, str, int]]:
-        """Embedded non-owner lexical hits absent from the finite vector pool in fully searched scopes.
-
-        Non-owner events (assistant replies, tool outputs, system events) with live embeddings are dropped when the
-        completed vector search passed them over, unless a store-specific identifier is named. Owner messages stay
-        exempt because aggregate and preference questions are answered across many owner statements that lexical
-        search finds outside the finite vector pool.
-        """
+        """Embedded non-owner lexical hits absent from the finite vector pool in fully searched scopes."""
         reader = getattr(self.storage_reader, "embedded_replies", None)
         remaining = self._remaining(context)
-        if pool is None or not pool.searched_scopes or not callable(reader) or remaining <= 0:
+        if (
+            self.gatekeeper is not None
+            or pool is None
+            or not pool.searched_scopes
+            or not callable(reader)
+            or remaining <= 0
+        ):
             return frozenset()
         loose = [
             candidate for candidate in candidates if candidate.source == "lexical" and candidate.key not in pool.keys
@@ -592,6 +669,20 @@ class RecallChannels:
             accepted = self._qualified_candidates(tx, raw, context, [] if quiet else gaps, pool)
             return self._fuse_candidates(accepted, seen)
 
+        if self._collect_sql(tx, context, gaps, raw, budget):
+            return admitted()
+        return self._collect_optional(
+            context, gaps, raw, budget, prefetched=prefetched, admitted=admitted, on_ready=on_ready, pool=pool
+        )
+
+    def _collect_sql(self, tx, context, gaps, raw, budget: ChannelBudget) -> bool:
+        """Load SQLite candidates, returning whether the request cutoff ended collection."""
+        claims = getattr(self.storage_reader, "claims", None)
+        reserve_lexical = (claims is not None and budget.allowance("claim", CLAIM_CANDIDATES) > 0) or (
+            self.vector_port is not None
+            and getattr(self.vector_port, "available", True)
+            and budget.allowance("vector", context.limits.vector_limit) > 0
+        )
         channels = (
             # First, so a slow statement after it cannot cost the one channel that reads what the question names.
             (
@@ -607,56 +698,54 @@ class RecallChannels:
                 DATED_CANDIDATES,
             ),
             # A reader predating the claim channel simply offers no claims.
-            ("claim", getattr(self.storage_reader, "claims", None), CLAIM_CANDIDATES),
+            ("claim", claims, CLAIM_CANDIDATES),
             ("recent", self.storage_reader.recent, context.limits.recent_items),
         )
-        # A statement cannot see the recall's deadline: with no planner statistics the lexical one ran 18-21 s for a
-        # long Telegram message, and the recall came back empty long after its deadline.  Past the
-        # deadline a channel's statement is interrupted: that channel gives nothing, the gap says so, and what the
-        # channels before it found still answers.  Only here: interrupted while hydrating, a recall would lose what
-        # it had already found.
-        check = getattr(tx, "_check", None)
-        conn = check() if callable(check) else None
-        interruptible = callable(getattr(conn, "set_progress_handler", None))
-        if interruptible:
-            conn.set_progress_handler(lambda: 1 if self._remaining(context) <= 0 else 0, _INTERRUPT_STEPS)
-        stopped_early = False
         try:
             for channel, loader, limit in channels:
                 if loader is None:
                     continue
-                if self._remaining(context) <= 0:
+                remaining = self._remaining(context)
+                if remaining <= 0:
                     gaps.append("deadline_exceeded_collect")
-                    stopped_early = True
-                    break
+                    return True
                 allowance = budget.allowance(channel, limit)
                 if allowance <= 0:
                     continue
-                values = tuple(loader(tx, context, limit=allowance))
+                sliced = channel == "lexical" and reserve_lexical
+                working = replace(context, deadline=context.deadline - remaining / 2) if sliced else context
+                try:
+                    values = self._load_sql_channel(tx, loader, working, allowance, sliced=sliced)
+                except (sqlite3.OperationalError, TimeoutError, ContractError) as exc:
+                    if not (sliced and _channel_cutoff_error(exc) and self._remaining(context) > 0):
+                        raise
+                    # Leave the remaining channels their share of the deadline without marking vector incomplete.
+                    gaps.append("deadline_exceeded_lexical")
+                    continue
                 budget.spend(channel, len(values))
                 raw.extend(values)
         except ContractError:
             raise
         except sqlite3.OperationalError as exc:
             # Only the interrupt is the deadline; a locked store past it is still reported as the error it is.
-            if interruptible and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            if candidate_sql_interrupted(exc):
                 gaps.append("deadline_exceeded_collect")
-                stopped_early = True
+                return True
             else:
                 gaps.append(f"sqlite_candidate_error:{type(exc).__name__}")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Keep candidates from earlier channels on reader failures.
             gaps.append(f"sqlite_candidate_error:{type(exc).__name__}")
-        finally:
-            if interruptible:
-                conn.set_progress_handler(None, 0)
-        if stopped_early:
-            return admitted()
         if self._remaining(context) <= 0:
             gaps.append("deadline_exceeded_collect")
-            return admitted()
-        return self._collect_optional(
-            context, gaps, raw, budget, prefetched=prefetched, admitted=admitted, on_ready=on_ready, pool=pool
-        )
+            return True
+        return False
+
+    def _load_sql_channel(self, tx, loader, context, allowance, *, sliced: bool) -> tuple[CandidateRef, ...]:
+        """Apply the channel cutoff to both SQLite statements and deadline-aware readers."""
+        deadline = self._deadline(context)
+        steps = min(_INTERRUPT_STEPS, _LEXICAL_INTERRUPT_STEPS) if sliced else _INTERRUPT_STEPS
+        with using_request_deadline(deadline), candidate_sql_cutoff(tx, deadline.exhausted, steps=steps):
+            return tuple(loader(tx, context, limit=allowance))
 
     def _collect_optional(self, context, gaps, raw, budget, *, prefetched, admitted, on_ready, pool=None):
         """Hydrate ready channels before an optional wait, then merge any added signals."""

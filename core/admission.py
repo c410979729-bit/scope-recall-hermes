@@ -22,6 +22,10 @@ from .work_storage import FRESH_CONVERSATION_ORIGINS, fresh_since
 
 WORK_TYPES = frozenset({"consolidate", "embed"})
 
+# Large raw tool results have a lexical projection. Bound their contribution
+# to the semantic queue, including every part of a segmented transcript.
+_MAX_TOOL_EMBED_BYTES = 8192
+
 
 @dataclass(frozen=True)
 class AdmissionPolicy:
@@ -70,6 +74,8 @@ class SourceScheduleReceipt:
 #: what recall already returned.  So it earns no derived work: not at capture,
 #: not on refill and not on demand.
 _REINJECTION = AdmissionDecision("source_only", "memory_reinjection")
+_TOOL_NO_EMBED = AdmissionDecision("source_only", "tool_output_not_embedded")
+_TOOL_OVERSIZE = AdmissionDecision("source_only", "tool_output_too_large")
 
 
 _ACKS = frozenset(
@@ -104,7 +110,9 @@ _ACKS = frozenset(
     }
 )
 _IMPORTANT = re.compile(
-    r"更正|纠正|改为|改成|换成|调整为|取消|作废|不再|停止使用|停止采用|弃用|不要|必须|记住|偏好|喜欢|决定|采用|截止|完成|修复|失败|错误|\b(?:correct(?:ion)?|instead|cancel(?:led)?|no longer|switch to|discontinue|remember|prefer|decid\w*|deadline|must|error|fail\w*)\b",
+    r"更正|纠正|改为|改成|换成|调整为|取消|作废|不再|停止使用|停止采用|弃用|不要|必须|记住|偏好|喜欢|决定|采用|截止|"
+    r"完成|修复|失败|错误|\b(?:correct(?:ion)?|instead|cancel(?:led)?|no longer|switch to|discontinue|remember|"
+    r"prefer|decid\w*|deadline|must|error|fail\w*)\b",
     re.I,
 )
 _TOOL_OK = re.compile(
@@ -176,7 +184,7 @@ def _says_nothing_more(body: dict) -> bool:
     return empty_output and empty_message
 
 
-def _memory_material(event):
+def is_memory_material(event) -> bool:
     """Reserved source identities are minted by adapters, never inferred from prose.
 
     This marker only restricts work admission; it cannot attest human origin or
@@ -196,14 +204,25 @@ def _memory_material(event):
     )
 
 
+def _tool_embedding_gate(event, policy) -> AdmissionDecision | None:
+    """Apply the tool embedding setting and the automatic transcript size limit."""
+    if _effective_origin(event) != "tool_observation":
+        return None
+    if not policy.tool_output_embedding:
+        return _TOOL_NO_EMBED
+    if policy.enabled and (event.get("segment") or len(event["content"].encode("utf-8")) > _MAX_TOOL_EMBED_BYTES):
+        return _TOOL_OVERSIZE
+    return None
+
+
 def classify(event, policy=None):
     """No semantic guesses: a keyword only raises scheduling priority."""
     policy = policy or AdmissionPolicy()
-    material = _memory_material(event)
-    if material or event.get("origin") == "memory_reinjection" and policy.enabled:
-        return AdmissionDecision("source_only", "import_requires_confirmation") if material else _REINJECTION
-    if not policy.enabled:
-        return AdmissionDecision("schedule", "policy_disabled")
+    tool_gate = _tool_embedding_gate(event, policy)
+    if tool_gate is not None or is_memory_material(event):
+        return tool_gate or AdmissionDecision("source_only", "import_requires_confirmation")
+    if not policy.enabled or event.get("origin") == "memory_reinjection":
+        return _REINJECTION if policy.enabled else AdmissionDecision("schedule", "policy_disabled")
     text = event["content"]
     if withheld_tool_output(event):
         # Nothing in it to search for by meaning, to derive from or to find by its words (``core/events.py``).
@@ -293,8 +312,6 @@ def wanted_work_types(event) -> frozenset[str]:
 
 def decide(tx, event, scope_id, policy=None, *, source_ref=None, source_revision=None):
     policy = policy or AdmissionPolicy()
-    if not policy.tool_output_embedding and _effective_origin(event) == "tool_observation":
-        return AdmissionDecision("source_only", "tool_output_not_embedded")
     decision = classify(event, policy)
     if decision.disposition != "schedule":
         return decision
@@ -363,7 +380,8 @@ def _schedule(tx, clock, ref, revision, policy, *, on_demand=True, fresh=False):
         raise ContractError("SOURCE_MISSING")
     conn = tx._check(write=True)
     existing = conn.execute(
-        "SELECT work_type FROM work_items WHERE subject_ref=? AND subject_revision=? AND work_type IN ('consolidate','embed')",
+        "SELECT work_type FROM work_items WHERE subject_ref=? AND subject_revision=? "
+        "AND work_type IN ('consolidate','embed')",
         (ref, revision),
     ).fetchall()
     present = {row[0] for row in existing}
@@ -379,10 +397,8 @@ def _schedule(tx, clock, ref, revision, policy, *, on_demand=True, fresh=False):
             )
         return SourceScheduleReceipt(ref, revision, "unchanged", "already_scheduled")
     decision = classify(source.event, policy)
-    if decision == _REINJECTION:
-        # Neither a refill nor an explicit request turns recall output into
-        # work.  A row deferred before this rule settles as source_only, so the
-        # refill page stops selecting it; a settled marker is not rewritten.
+    if decision in (_REINJECTION, _TOOL_NO_EMBED, _TOOL_OVERSIZE):
+        # Settle previously deferred rows so the automatic refill can move on.
         if decision_marker(tx, ref, revision) != decision.gap:
             store_decision(tx, ref, revision, decision)
         return SourceScheduleReceipt(ref, revision, decision.disposition, decision.reason)
@@ -535,7 +551,10 @@ def _deferred_page(tx, clock, context, policy, scopes, marks, limit) -> list[tup
         AND json_extract(e.extra_json,'$._scope_recall_admission.disposition')='deferred'
         AND json_extract(e.extra_json,'$._scope_recall_admission.reason')='queue_capacity'
         AND ({" OR ".join(eligible)})
-        AND NOT EXISTS(SELECT 1 FROM source_events n WHERE n.source_group_key=e.source_group_key AND n.source_revision>e.source_revision)
+        AND NOT EXISTS(
+            SELECT 1 FROM source_events n
+            WHERE n.source_group_key=e.source_group_key AND n.source_revision>e.source_revision
+        )
         ORDER BY fresh DESC,e.persisted_at,e.event_id LIMIT ?""",
             (*fresh_params, *scopes, context.project_id, context.branch_id, *eligibility_params, limit),
         )

@@ -18,6 +18,7 @@ from scope_recall.runtime.consolidation_models import ConsolidationRouteConfig, 
 from scope_recall.runtime.embedding_models import EmbeddingRouteConfig
 from scope_recall.runtime.instance_config import RuntimeInstanceConfig, VectorRuntimeConfig, configuration_value
 from scope_recall.runtime.model_budget import BudgetPolicy, ModelPricing, ModelTokenCapInput
+from scope_recall.runtime.rerank_models import GatekeeperConfig, RerankRouteConfig
 from scope_recall.runtime.subscription_budget import SubscriptionBudgetPolicy
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,6 +94,12 @@ def input_definitions() -> tuple[InputDefinition, ...]:
             dict(executable=str(ROOT / "example-cli"), executable_sha256="0" * 64),
         ),
         InputDefinition(SubscriptionBudgetPolicy, SubscriptionBudgetPolicy.from_mapping, {}),
+        InputDefinition(GatekeeperConfig, GatekeeperConfig.from_mapping, {}),
+        InputDefinition(
+            RerankRouteConfig,
+            RerankRouteConfig.from_mapping,
+            dict(model="example", endpoint="https://example.test/rerank"),
+        ),
     )
 
 
@@ -147,13 +154,24 @@ def render() -> str:
         [
             "",
             "Nested objects use the definitions above: binding → InstanceBinding; auxiliary → AuxiliaryRuntimeConfig;",
-            "budget → BudgetPolicy; pricing values → ModelPricing; subscription_budget → SubscriptionBudgetPolicy.",
+            "budget → BudgetPolicy; pricing values → ModelPricing; subscription_budget → SubscriptionBudgetPolicy;",
+            "gatekeeper → GatekeeperConfig; reranker → RerankRouteConfig.",
             "In model_token_caps each model maps to an object with input and output integers or null; "
             "both keys are stated.",
             "Embedding descriptor fields may be omitted together to select the built-in space.",
             "On EmbeddingRouteConfig, credential_env may be omitted or null only when endpoint addresses a loopback "
             "host; query_prefix and document_prefix move together into the space digest and require an explicit "
             "vector_threshold.",
+            "",
+            "## Recall and reranking",
+            "",
+            "Recall collects lexical and structured matches and uses vector matches when a vector route is available.",
+            "For automatic recall, `gatekeeper.mode` selects candidate scoring (`auto`, `reranker`, `llm`, "
+            "`clue_only`, or `off`). With `auto` (default), a ready local ONNX scorer (`hs-rerank-1`, extra "
+            "`rerank-onnx`, warmed via `scope-recall warmup-reranker --config <path>`) is preferred ahead of an "
+            "explicit HTTPS `gatekeeper.reranker` route or an approved consolidation route.",
+            "`resident_recall_minutes` (`0..1440`) configures the worker-managed loopback resident recall service so "
+            "short-lived hooks can reuse a warm local scorer and snapshot.",
         ]
     )
     return "\n".join(lines) + "\n"

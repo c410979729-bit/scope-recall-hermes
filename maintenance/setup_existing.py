@@ -50,16 +50,22 @@ def _catalog_target(target: Path, user_root: Path) -> Path:
     """Resolve only local catalog paths within the marketplace root; never fetch a catalog source."""
     if not (target / ".mcp.json").is_file():
         catalog = _read(user_root / ".agents" / "plugins" / "marketplace.json") or {}
+        local_candidates = set()
         for entry in catalog.get("plugins", []):
-            if entry.get("name") == "scope-recall":
+            if entry.get("name") in ("scope-recall", "scope-recall-codex"):
                 source = entry.get("source") or {}
                 relative = source.get("path") if isinstance(source, dict) else source
-                if not isinstance(relative, str):
+                remote = isinstance(source, dict) and source.get("source", "local") != "local"
+                if remote or not isinstance(relative, str):
                     raise InstallError("existing marketplace connector is not a local plugin")
                 candidate = (user_root / relative).resolve()
                 if not candidate.is_relative_to(user_root):
                     raise InstallError("local marketplace plugin is outside its declared root")
-                target = candidate
+                local_candidates.add(candidate)
+        if len(local_candidates) > 1:
+            raise InstallError("the local catalog names multiple Scope Recall plugins; select the installed target")
+        if local_candidates:
+            return local_candidates.pop()
     return target
 
 

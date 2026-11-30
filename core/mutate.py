@@ -14,11 +14,13 @@ from ..contracts import (
     EvidenceSpan,
     SourceSnapshot,
     TrustedContext,
+    clean_claim_enumeration_suffix,
     validate_model_request,
     validate_payload,
     validate_proposal_references,
     verified_human_principal_ref,
 )
+from .adoption_order import recorded_key
 from .adoption_storage import adoption_qualification
 from .aliases import validate_alias_source, validate_alias_target
 from .candidate_lifecycle import SELF_SUBJECTS
@@ -35,25 +37,34 @@ from .claims import (
     DENIAL_REASON,
     DENIED_REASON,
     NOT_A_VALUE_REASON,
+    REPLACED_MEMBER_REASON,
+    VERIFIED_TURN_REASON,
     ClaimVersion,
     Qualification,
+    RootEvidence,
+    accepts_turn_outcome,
     bind_claim_subject,
     canonical_time,
+    claim_slot,
     dated_after,
     effective_origin,
     evidence_context,
     evidence_refs,
+    evidence_span_context,
     grounded_time,
     negates,
     qualify,
     read_denial,
     same_assertion,
     select_effective,
+    valid_at,
 )
 from .confirmation import CONFIRMED_REASON, confirmation_targets, is_confirmation
 from .corroboration import CORROBORATED_REASON, corroboration_promotes
+from .evidence_question import assistant_reply
 from .evidence_quote import resolve_evidence_quotes, same_evidence
 from .evidence_support import positioned, support_verdict
+from .fact_identity import FACT_REPLACEMENT, functional_predicate, member_predicate, normalize_fact_component
 from .fact_temporal_semantics import date_value
 from .model_revision_storage import ModelRevisionReceipts
 from .reflection_revision import revise_observation
@@ -132,6 +143,9 @@ def validate_claims(
     # follow reject them.
     source_text = {(s.ref, s.revision): s.content for s in snapshots}
     resolve_evidence_quotes(result, source_text)
+    for proposal in result.get("claim_proposals") or ():
+        if isinstance(proposal, dict):
+            clean_claim_enumeration_suffix(proposal, source_text)
     if contents is not None:
         contents.update(source_text)
     return validate_proposal_references(result, tuple(snapshots), tx.context, ungrounded_values=ungrounded_values)
@@ -225,6 +239,121 @@ def _historical_start(proposal):
     return start
 
 
+def _assistant_turn_context(tx, source) -> tuple[str | None, tuple[str, int] | None]:
+    """Find a preceding human or tool in this reply's turn and exact audience via the conversation-order index."""
+    from .retrieval_hydration import recall_echo
+
+    if source.suppressed or recall_echo(tx, source):
+        return None, None
+    conn = tx._check()
+    rec_expr = recorded_key("e.recorded_at")
+    reply_row = conn.execute(
+        f"SELECT session_id,scope_id,project_id,branch_id,entry_id,occurred_at,recorded_at,source_id,"
+        f"{recorded_key('recorded_at')} AS moment FROM source_events WHERE event_id=? AND source_revision=?",
+        (source.ref, source.revision),
+    ).fetchone()
+    if reply_row is None:
+        return None, None
+    reply_stamp = canonical_time(reply_row["occurred_at"] or reply_row["recorded_at"])
+    if reply_stamp is None:
+        return None, None
+    reply_dt = datetime.fromisoformat(reply_stamp)
+    reply_occ_stamp = canonical_time(reply_row["occurred_at"]) if reply_row["occurred_at"] else None
+    reply_occ_dt = datetime.fromisoformat(reply_occ_stamp) if reply_occ_stamp is not None else None
+    rows = conn.execute(
+        f"""SELECT e.event_id,e.source_revision,e.origin,e.role,e.source_group_key,e.occurred_at,e.recorded_at
+           FROM source_events e INDEXED BY source_adoption_order
+           WHERE e.session_id=? AND e.scope_id=? AND e.project_id IS ? AND e.branch_id IS ? AND e.entry_id=?
+             AND {rec_expr}<=? AND ({rec_expr},e.source_id)<(?,?)
+             AND e.origin IN ('human_direct','tool_observation','assistant_visible')
+             AND e.read_blocked=0 AND e.suppressed=0
+             AND NOT EXISTS(SELECT 1 FROM source_events newer WHERE newer.source_group_key=e.source_group_key
+                            AND newer.source_revision>e.source_revision)
+             AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event' AND b.object_ref=e.event_id
+                            AND (b.read_blocked=1 OR b.suppressed=1))
+           ORDER BY {rec_expr} DESC,e.source_id DESC LIMIT 64""",
+        (
+            reply_row["session_id"],
+            reply_row["scope_id"],
+            reply_row["project_id"],
+            reply_row["branch_id"],
+            reply_row["entry_id"],
+            reply_row["moment"],
+            reply_row["moment"],
+            reply_row["source_id"],
+        ),
+    ).fetchall()
+    tool_seen = False
+    for row in rows:
+        row_stamp = canonical_time(row["occurred_at"] or row["recorded_at"])
+        if row_stamp is None:
+            continue
+        row_dt = datetime.fromisoformat(row_stamp)
+        if reply_occ_dt is not None and row["occurred_at"]:
+            occ_stamp = canonical_time(row["occurred_at"])
+            if occ_stamp is not None and datetime.fromisoformat(occ_stamp) >= reply_occ_dt:
+                continue
+        if row_dt > reply_dt:
+            continue
+        if reply_dt - row_dt > timedelta(hours=2):
+            break
+        if row["origin"] == "assistant_visible":
+            if ":interim:" not in row["source_group_key"]:
+                break
+            continue
+        is_tool = row["origin"] == "tool_observation"
+        if row["role"] != ("tool" if is_tool else "user"):
+            continue
+        key = row["event_id"], row["source_revision"]
+        parent = tx.source(*key)
+        if parent is not None and parent.event["capture_state"] == "complete" and not parent.capture_gaps:
+            if is_tool:
+                tool_seen = True
+            else:
+                return ("tool_observation" if tool_seen else "human_direct"), key
+    return ("tool_observation" if tool_seen else None), None
+
+
+def _claim_roots(tx, proposal, *, check_turn=False):
+    """Add only directly cited assistant replies; context itself is never a claim citation."""
+    roots = {(r.ref, r.revision): r for r in tx.claims.roots(evidence_refs(proposal))}
+    if proposal["kind"] not in {"fact", "procedure"}:
+        return tuple(roots.values())
+    for span in proposal["evidence_spans"]:
+        key = span["source_ref"], span["source_revision"]
+        if key in roots:
+            continue
+        source = tx.source(*key)
+        if source is None or source.event["origin"] != "assistant_visible":
+            continue
+        event = source.event
+        context, opener = None, None
+        if (
+            check_turn
+            and accepts_turn_outcome(proposal)
+            and assistant_reply(source)
+            and event["capture_state"] == "complete"
+            and not source.capture_gaps
+        ):
+            context, opener = tx.remembered(
+                ("assistant_turn_context", *key), lambda source=source: _assistant_turn_context(tx, source)
+            )
+        roots[key] = RootEvidence(
+            source.ref,
+            source.revision,
+            "assistant_visible",
+            None,
+            event["content"],
+            event["occurred_at"],
+            event["capture_state"],
+            source.session_id,
+            capture_gaps=source.capture_gaps,
+            turn_context=context,
+            turn_opener=opener,
+        )
+    return tuple(roots.values())
+
+
 def _order_against_head(tx, proposal, roots, previous, qualification, scope_id):
     """Decide whether a differing assertion advances the slot head.
 
@@ -233,7 +362,15 @@ def _order_against_head(tx, proposal, roots, previous, qualification, scope_id):
     evidence whose order against the head is unknown and has no live human
     behind it becomes disputed.
     """
-    if same_assertion(previous.payload, proposal):
+    old_roots = _claim_roots(tx, previous.payload, check_turn=previous.reason == VERIFIED_TURN_REASON)
+    previous_assistant_only = previous.reason == VERIFIED_TURN_REASON or (
+        previous.basis == "observed"
+        and bool(old_roots)
+        and all(effective_origin(r) == "assistant_visible" for r in old_roots)
+    )
+    assistant_replaces_human = qualification.reason == VERIFIED_TURN_REASON and previous.basis == "direct_report"
+    human_replaces_assistant = qualification.basis == "direct_report" and previous_assistant_only
+    if same_assertion(previous.payload, proposal) and not (assistant_replaces_human or human_replaces_assistant):
         # Replaying an assertion cannot create a conflict with itself. An
         # existing dispute still needs changed evidence before it can resolve.
         if (
@@ -243,7 +380,11 @@ def _order_against_head(tx, proposal, roots, previous, qualification, scope_id):
         ):
             qualification = Qualification(previous.state, previous.basis, previous.reason)
         return qualification, True, ()
-    old_roots = tx.claims.roots(evidence_refs(previous.payload))
+    # An observed outcome does not acquire a human owner from source lineage.
+    if qualification.reason == VERIFIED_TURN_REASON:
+        roots = tuple(root for root in roots if effective_origin(root) == "assistant_visible")
+    if previous_assistant_only:
+        old_roots = tuple(root for root in old_roots if effective_origin(root) == "assistant_visible")
     proof_memo: dict = {}
     new_owner, old_owner = human_owner(roots, tx=tx, memo=proof_memo), human_owner(old_roots, tx=tx, memo=proof_memo)
     new_order, old_order = source_order(tx, roots), source_order(tx, old_roots)
@@ -255,12 +396,29 @@ def _order_against_head(tx, proposal, roots, previous, qualification, scope_id):
         and all(r.occurred_at is None for r in (*roots, *old_roots))
     )
     new_start, old_start = _historical_start(proposal), _historical_start(previous.payload)
-    new_times, old_times = _said_times(roots), _said_times(old_roots)
+
+    def authority_times(items, reason, basis):
+        origin = (
+            "assistant_visible"
+            if reason == VERIFIED_TURN_REASON
+            else "human_direct"
+            if basis == "direct_report"
+            else None
+        )
+        return _said_times([r for r in items if origin is None or effective_origin(r) == origin])
+
+    new_times = authority_times(roots, qualification.reason, qualification.basis)
+    old_times = authority_times(old_roots, previous.reason, previous.basis)
     late = _dated_before(new_start, old_start, new_times, old_times) or (ingestion_ordered and new_order < old_order)
     if new_owner is not None and old_owner is not None and new_owner != old_owner:
         return Qualification("proposed", "inferred_suggestion", "different_source_principal"), False, ()
-    if late:
+    dated = dated_after(new_start, old_start, new_times, old_times)
+    if assistant_replaces_human and (not dated or _same_user_turn(roots, previous.payload)):
+        return Qualification("proposed", "inferred_suggestion", "human_head_requires_later_outcome"), False, ()
+    if late and not (human_replaces_assistant and _same_user_turn(old_roots, proposal)):
         return Qualification("active", qualification.basis, "late_historical_evidence"), False, ()
+    if human_replaces_assistant:
+        return qualification, True, ()
     if (
         new_owner is None
         and any(r.origin == "imported" and effective_origin(r) == "human_direct" for r in roots)
@@ -272,11 +430,17 @@ def _order_against_head(tx, proposal, roots, previous, qualification, scope_id):
         live_human = True
     except ContractError:
         live_human = False
-    ordered = dated_after(new_start, old_start, new_times, old_times) or (ingestion_ordered and new_order > old_order)
-    if not live_human and not ordered:
+    ordered = dated or (ingestion_ordered and new_order > old_order)
+    if (not live_human or qualification.reason == VERIFIED_TURN_REASON) and not ordered:
         conflicts = tuple(dict.fromkeys((*previous.conflict_revisions, previous.revision)))
         return Qualification("disputed", qualification.basis, "conflicting_evidence_order_unknown"), True, conflicts
     return qualification, True, ()
+
+
+def _same_user_turn(roots, previous) -> bool:
+    """A reply to the statement that set the head cannot overrule it inside that turn."""
+    old_sources = {(span["source_ref"], span["source_revision"]) for span in previous["evidence_spans"]}
+    return any(root.turn_opener in old_sources for root in roots)
 
 
 def denial_verdict(proposal, held, roots, versions=()) -> tuple[str | None, bool]:
@@ -381,15 +545,167 @@ def _qualify_incoming(
     return proposal, qualification, verdict is not None and verdict.action == "duplicate"
 
 
-def _repeat_claim(tx, proposal, history, previous, qualification, denial_reason, scope_id, now):
+def _related_fact_slots(tx, scope_id, proposal):
+    """Recover legacy keys in the same audience and exact subject, matching only named attributes."""
+    predicate = proposal["predicate"]
+    relation = functional_predicate(predicate) or member_predicate(predicate)
+    if proposal["kind"] != "fact" or relation is None:
+        return
+    rows = tx._check().execute(
+        """SELECT claim_id,predicate FROM claims WHERE scope_id=? AND subject=? AND kind='fact'
+           AND project_id IS ? AND branch_id IS ? AND read_blocked=0 AND suppressed=0""",
+        (scope_id, proposal["subject"], tx.context.project_id, tx.context.branch_id),
+    )
+    for row in rows:
+        label = row["predicate"]
+        if (functional_predicate(label) or member_predicate(label)) != relation:
+            continue
+        versions = tx.claims.versions(row["claim_id"])
+        head = next((v for v in versions if v.revision == v.current_revision), None)
+        if head is not None and set(head.payload["conditions"]) == set(proposal["conditions"]):
+            yield head, versions
+
+
+def _slot_history(tx, scope_id, proposal):
+    """Resolve the normal key first, then recover the most recent compatible pre-normalization slot."""
+    history = tx.claims.slot(scope_id, proposal)
+    if history:
+        return history
+    namespace = (scope_id, tx.context.project_id, tx.context.branch_id)
+    slot = claim_slot(*namespace, proposal)
+    matches = [
+        (head, versions)
+        for head, versions in _related_fact_slots(tx, scope_id, proposal)
+        if claim_slot(*namespace, head.payload) == slot
+    ]
+    if not matches:
+        return ()
+    matches.sort(
+        key=lambda pair: (
+            pair[0].state == "active",
+            canonical_time(pair[0].recorded_from) or "",
+            pair[0].ref,
+        ),
+        reverse=True,
+    )
+    return matches[0][1]
+
+
+def _replacement_clauses(proposal, roots, qualification):
+    """Read transitions from the same qualified source as the new value."""
+    for root in roots:
+        origin = effective_origin(root)
+        if root.capture_state != "complete" or root.capture_gaps:
+            continue
+        if qualification.reason == VERIFIED_TURN_REASON:
+            if origin != "assistant_visible" or not root.turn_context:
+                continue
+        elif origin not in {"human_direct", "tool_observation", "external_document"}:
+            continue
+        for span in proposal["evidence_spans"]:
+            if (span["source_ref"], span["source_revision"]) == (root.ref, root.revision):
+                context = evidence_span_context(root.content, span)
+                for clause in re.split(r"[。！？!?;；\n]", context):
+                    for signal in FACT_REPLACEMENT.finditer(clause):
+                        if bound_literal(clause[signal.end() :], proposal["value_text"]):
+                            yield clause[: signal.start()]
+
+
+def _member_to_replace(tx, scope_id, proposal, clauses, now):
+    """Resolve a set-member replacement to one old value, without dropping other members."""
+    predicate = member_predicate(proposal["predicate"])
+    if not clauses or predicate is None:
+        return None, None
+    clauses = tuple(
+        clause for clause in clauses if bound_literal(clause, proposal["subject"]) and bound_literal(clause, predicate)
+    )
+    if not clauses:
+        return None, "member_replacement_not_bound"
+    current = [
+        head
+        for head, _versions in _related_fact_slots(tx, scope_id, proposal)
+        if head.state == "active"
+        and valid_at(head, now, historical=False)
+        and normalize_fact_component(head.payload["value_text"], max_chars=2048)
+        != normalize_fact_component(proposal["value_text"], max_chars=2048)
+    ]
+    named = [head for head in current if any(bound_literal(clause, head.payload["value_text"]) for clause in clauses)]
+    if named:
+        if len(named) > 1:
+            return None, "ambiguous_member_replacement"
+        return named[0], None
+    # If the clause explicitly names an old member that is not currently stored,
+    # add the new member independently instead of retiring an unrelated active member.
+    for clause in clauses:
+        remainder = clause
+        for token in (proposal["subject"], proposal["predicate"], predicate):
+            remainder = re.sub(re.escape(token), " ", remainder, flags=re.I)
+        remainder = re.sub(r"^(?:\s|[的之把将由从])+|(?:\s|[的之])+$", "", remainder)
+        if remainder and any(ch.isalnum() for ch in remainder):
+            return None, None
+    if len(current) > 1:
+        return None, "ambiguous_member_replacement"
+    return (current[0] if current else None), None
+
+
+def _ordered_member_replacement(tx, scope_id, proposal, roots, qualification, clauses, now):
+    """Apply the ordinary source-order and authority checks to the explicit target member."""
+    member, reason = _member_to_replace(tx, scope_id, proposal, clauses, now)
+    if member is None:
+        return None, reason
+    ordered, advance, _ = _order_against_head(tx, proposal, roots, member, qualification, scope_id)
+    if not advance or ordered.state != "active":
+        return None, ordered.reason
+    return member, None
+
+
+def _retire_member(tx, previous, saved, now):
+    """Close only the replaced member through its own version chain."""
+    ended = deepcopy(previous.payload)
+    ended.update(valid_from=saved.valid_from or now, valid_to=None, evidence_spans=saved.payload["evidence_spans"])
+    retired = tx.claims.append(
+        previous.scope_id,
+        ended,
+        Qualification("superseded", saved.basis, REPLACED_MEMBER_REASON),
+        recorded_at=now,
+        previous=previous,
+    )
+    tx.candidates.register(retired.ref, retired.revision, observed_at=now, schedule_initial=False)
+
+
+def _mark_replaced_version(tx, previous, saved, now, *, transition=False):
+    """Mark a displaced concrete value while keeping its original validity interval."""
+    if (
+        previous is not None
+        and previous.state == saved.state == "active"
+        and saved.replaces_revision == previous.revision
+        and saved.valid_to is None
+        and valid_at(saved, now, historical=False)
+        and (
+            transition
+            or previous.reason == VERIFIED_TURN_REASON
+            or (saved.payload["kind"] == "fact" and functional_predicate(saved.payload["predicate"]) is not None)
+        )
+        and (
+            (previous.reason == VERIFIED_TURN_REASON and saved.basis == "direct_report")
+            or normalize_fact_component(previous.payload["value_text"], max_chars=2048, allow_empty=True)
+            != normalize_fact_component(saved.payload["value_text"], max_chars=2048, allow_empty=True)
+        )
+    ):
+        tx._check(write=True).execute(
+            "UPDATE claim_versions SET state='superseded' WHERE claim_id=? AND revision=? AND recorded_to IS NOT NULL",
+            (previous.ref, previous.revision),
+        )
+
+
+def _repeat_claim(tx, proposal, roots, history, previous, qualification, denial_reason, now):
     """Return final duplicates without writes; independent corroboration may promote the same assertion."""
-    roots = tx.claims.roots(evidence_refs(proposal))
     for identical in reversed(history):
         if not same_assertion(identical.payload, proposal):
             continue
         if _corroborated(tx, proposal, roots, identical, previous, qualification, denial_reason):
             saved = tx.claims.append(
-                scope_id,
+                identical.scope_id,
                 proposal,
                 Qualification("active", "direct_report", CORROBORATED_REASON),
                 recorded_at=now,
@@ -399,10 +715,16 @@ def _repeat_claim(tx, proposal, history, previous, qualification, denial_reason,
             return Mutation(saved.ref, saved.revision, "inserted", saved.state)
         # Legacy active-assertion replays are no-ops even when another source
         # repeats them after retraction. Final disputed verdicts cannot use this path.
-        legacy_active = not positioned(proposal) and identical.state == qualification.state == "active"
+        upgrades_authority = identical.reason == VERIFIED_TURN_REASON and qualification.basis == "direct_report"
+        legacy_active = (
+            not upgrades_authority and not positioned(proposal) and identical.state == qualification.state == "active"
+        )
         if legacy_active or (
-            (identical.state, identical.basis, identical.reason)
-            == (qualification.state, qualification.basis, qualification.reason)
+            (
+                identical.state == "superseded"
+                or (identical.state, identical.basis, identical.reason)
+                == (qualification.state, qualification.basis, qualification.reason)
+            )
             and same_evidence(identical.payload, proposal, {(r.ref, r.revision): r.content for r in roots})
         ):
             return Mutation(identical.ref, identical.revision, "duplicate", identical.state)
@@ -410,10 +732,11 @@ def _repeat_claim(tx, proposal, history, previous, qualification, denial_reason,
 
 
 def apply_claim(tx, proposal: ClaimProposal, scope_id: str, now: str, *, _subject_bound: bool = False) -> Mutation:
-    roots = tx.claims.roots(evidence_refs(proposal))
+    """Publish a grounded assertion and its slot transition in the same transaction."""
+    roots = _claim_roots(tx, proposal, check_turn=True)
 
     proposal, qualification, semantic_duplicate = _qualify_incoming(tx, proposal, roots, scope_id, now, _subject_bound)
-    history = tx.claims.slot(scope_id, proposal)
+    history = _slot_history(tx, scope_id, proposal)
     previous = next((v for v in history if v.revision == v.current_revision), None)
     reviewed = held_proposal(tx, proposal, scope_id, history)
     if reviewed is not None:
@@ -435,7 +758,12 @@ def apply_claim(tx, proposal: ClaimProposal, scope_id: str, now: str, *, _subjec
     gated = qualification
     if denial_reason is not None and qualification.state != "proposed":
         qualification = Qualification("proposed", "inferred_suggestion", denial_reason)
-    if semantic_duplicate and previous is not None and previous.state == qualification.state == "active":
+    if (
+        semantic_duplicate
+        and previous is not None
+        and previous.state == qualification.state == "active"
+        and not (previous.reason == VERIFIED_TURN_REASON and qualification.basis == "direct_report")
+    ):
         ordered, advance, _ = _order_against_head(tx, proposal, roots, previous, qualification, scope_id)
         qualification = ordered
         if ordered.state == "active" and advance:
@@ -454,12 +782,28 @@ def apply_claim(tx, proposal: ClaimProposal, scope_id: str, now: str, *, _subjec
             qualification, advance, conflicts = _order_against_head(
                 tx, proposal, roots, previous, qualification, scope_id
             )
-    repeated = _repeat_claim(tx, proposal, history, previous, qualification, denial_reason, scope_id, now)
+    clauses = (
+        tuple(_replacement_clauses(proposal, roots, qualification))
+        if (advance and proposal["kind"] == "fact" and qualification.state == "active")
+        else ()
+    )
+    replaced_member, reason = _ordered_member_replacement(tx, scope_id, proposal, roots, qualification, clauses, now)
+    if reason is not None:
+        qualification = Qualification("proposed", "inferred_suggestion", reason)
+        advance = previous is None
+    repeated = (
+        None
+        if replaced_member is not None and qualification.state == "active"
+        else _repeat_claim(tx, proposal, roots, history, previous, qualification, denial_reason, now)
+    )
     if repeated is not None:
         return repeated
     saved = tx.claims.append(
         scope_id, proposal, qualification, recorded_at=now, previous=previous, advance_head=advance, conflicts=conflicts
     )
+    _mark_replaced_version(tx, previous, saved, now, transition=bool(clauses))
+    if advance and replaced_member is not None and saved.state == "active" and saved.valid_to is None:
+        _retire_member(tx, replaced_member, saved, now)
     return Mutation(saved.ref, saved.revision, "inserted" if advance else "historical", saved.state)
 
 
@@ -509,11 +853,13 @@ def accept_claim_proposals(
 
 
 _CORRECTION = re.compile(
-    r"写错|说错|不对|改为|改成|改用|换成|换为|调整为|调整成|更正|纠正|替代|替换|更换|\b(?:correct|replace|change to|switch to)\b",
+    r"写错|说错|不对|改为|改成|改用|换成|换为|调整为|调整成|更正|纠正|替代|替换|更换|"
+    r"\b(?:correct|replace|change to|switch to)\b",
     re.I,
 )
 _RETRACT = re.compile(
-    r"撤回|撤销|作废|删除这个事实|不再使用|不再采用|停止使用|停止采用|弃用|\b(?:retract|withdraw|revoke|stop using|discontinue)\b",
+    r"撤回|撤销|作废|删除这个事实|不再使用|不再采用|停止使用|停止采用|弃用|"
+    r"\b(?:retract|withdraw|revoke|stop using|discontinue)\b",
     re.I,
 )
 _AMBIGUOUS = re.compile(
@@ -529,7 +875,9 @@ _NO_FAST_PATH = re.compile(
     re.I,
 )
 _NEGATED_ACTION = re.compile(
-    r"(?:不要|别|不能|不必|暂不)[^。！？!?;；\n]{0,4096}(?:改|换成|换为|调整为|调整成|替换|更换|更正|撤回|撤销|作废|停止|不再|弃用)|\b(?:do not|don't|never)\s+(?:change|correct|retract|withdraw|replace|stop|discontinue|switch)\b",
+    r"(?:不要|别|不能|不必|暂不)[^。！？!?;；\n]{0,4096}"
+    r"(?:改|换成|换为|调整为|调整成|替换|更换|更正|撤回|撤销|作废|停止|不再|弃用)|"
+    r"\b(?:do not|don't|never)\s+(?:change|correct|retract|withdraw|replace|stop|discontinue|switch)\b",
     re.I,
 )
 #: A question asked without a question mark ("换成 X 怎么样", "为什么改成 X 了", "Did it change to X"), beside those
@@ -730,7 +1078,8 @@ def _revision_qualification(tx, updated, proof: str, authority: _Authority, held
 def _record_revision(tx, clock, head, updated, qualification, request, authority: _Authority) -> Mutation:
     """The revision written: nothing for a duplicate, a claim of its own when the conditions changed, else the
     claim's next version."""
-    if same_assertion(head.payload, updated) and head.state == qualification.state:
+    replaces_outcome = head.reason == VERIFIED_TURN_REASON and qualification.basis == "direct_report"
+    if not replaces_outcome and same_assertion(head.payload, updated) and head.state == qualification.state:
         return Mutation(head.ref, head.revision, "duplicate", head.state)
     same_conditions = sorted(set(head.payload["conditions"])) == sorted(set(updated["conditions"]))
     if not same_conditions:
@@ -742,14 +1091,29 @@ def _record_revision(tx, clock, head, updated, qualification, request, authority
         tx.claims.resolve_updates(mutation.ref, resolved_at=now)
         return mutation
     now = clock.utc_now()
+    separate_member = (
+        updated["kind"] == "fact"
+        and member_predicate(updated["predicate"]) is not None
+        and claim_slot(head.scope_id, head.project_id, head.branch_id, updated)
+        != claim_slot(head.scope_id, head.project_id, head.branch_id, head.payload)
+    )
+    previous = head
+    if separate_member:
+        previous = next(
+            (v for v in _slot_history(tx, head.scope_id, updated) if v.revision == v.current_revision), None
+        )
     saved = tx.claims.append(
         head.scope_id,
         updated,
         qualification,
         recorded_at=now,
-        previous=head,
-        expected_revision=request["expected_revision"],
+        previous=previous,
+        expected_revision=request["expected_revision"] if not separate_member else None,
     )
+    if separate_member:
+        _retire_member(tx, head, saved, now)
+    else:
+        _mark_replaced_version(tx, head, saved, now, transition=updated["kind"] == "fact")
     mutation = Mutation(saved.ref, saved.revision, "retracted" if authority.retraction else "revised", saved.state)
     register_applied_candidate(tx, mutation, now)
     # The ambiguity this claim was a candidate for has now been answered by an

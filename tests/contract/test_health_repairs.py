@@ -90,7 +90,7 @@ def test_brief_tracks_health_merge_choice_and_correction(app):
 
     def decision(value, subject):
         source = capture(core, ctx, f"{subject} color {value}.")
-        proposal = draft(source, value, subject=subject, predicate="color")
+        proposal = draft(source, value, subject=subject, predicate="color", importance=4)
         with core.storage.write(ctx) as tx:
             return tx.claims.append(
                 "TEST-scope",

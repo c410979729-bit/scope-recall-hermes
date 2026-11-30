@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, fields, is_dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ..contracts import ENTRY_HOSTS, ContractError, InstanceBinding, Origin, TrustedContext
 from ..core.injection_format import FORMATS
@@ -16,6 +16,7 @@ from ..core.recall_log_storage import DEFAULT_LOG_POLICY, LOG_POLICY_BOUNDS
 from ..core.recall_policy import EMBEDDING_SPACE, RecallPolicy, embedding_space_id
 from .auxiliary import AuxiliaryRuntimeConfig
 from .models import validate_credential_env_name
+from .rerank_models import GatekeeperConfig
 from .validation import (
     absolute_path,
     identifier,
@@ -80,8 +81,8 @@ class VectorRuntimeConfig:
         return cls(
             backend=raw.get("backend", "sqlite"),
             storage_dir=absolute_path("vector_storage_dir", raw.get("storage_dir")),
-            table_name=raw.get("table_name"),
-            dimensions=raw.get("dimensions"),
+            table_name=cast(str, raw.get("table_name")),
+            dimensions=cast(int, raw.get("dimensions")),
             metric=raw.get("metric", "cosine"),
             test_injection_override=raw.get("test_injection_override", False),
             tool_output_retention_days=raw.get("tool_output_retention_days", 180),
@@ -118,7 +119,7 @@ _COUNT_BOUNDS = {
 
 
 #: Fields assembled from nested mappings rather than copied from the top level.
-_COMPOSED_FIELDS = frozenset({"binding", "allowed_scope_ids", "auxiliary", "vector"})
+_COMPOSED_FIELDS = frozenset({"binding", "allowed_scope_ids", "auxiliary", "vector", "gatekeeper"})
 
 
 #: ``resident_recall_minutes``: none kept, up to a day.
@@ -186,6 +187,7 @@ class RuntimeInstanceConfig:
     #: (``adapters/clients/resident_entry``); 0 keeps none.  Unset, the client's default applies
     #: (``adapters/clients/local_endpoint.RESIDENT_DEFAULT_MINUTES``).
     resident_recall_minutes: int | None = None
+    gatekeeper: GatekeeperConfig = GatekeeperConfig()
 
     def __post_init__(self) -> None:
         if not isinstance(self.binding, InstanceBinding):
@@ -236,6 +238,8 @@ class RuntimeInstanceConfig:
         # valid space, is an invalid configuration rather than a failed build.
         self.recall_policy()
         self._check_vector_binding()
+        if not isinstance(self.gatekeeper, GatekeeperConfig):
+            raise ValueError("gatekeeper")
 
     def _check_worker_environment_names(self) -> None:
         if type(self.worker_environment_names) is not tuple or len(self.worker_environment_names) > 32:
@@ -293,8 +297,8 @@ class RuntimeInstanceConfig:
         raw = mapping("runtime_config_mapping_required", raw)
         binding_raw = mapping("binding_mapping_required", raw.get("binding"))
         binding = InstanceBinding(
-            agent_id=identifier("agent_id", binding_raw.get("agent_id")),
-            installation_id=identifier("installation_id", binding_raw.get("installation_id")),
+            agent_id=cast(str, identifier("agent_id", binding_raw.get("agent_id"))),
+            installation_id=cast(str, identifier("installation_id", binding_raw.get("installation_id"))),
             data_directory=absolute_path("data_directory", binding_raw.get("data_directory")),
             scope_ids=frozenset(binding_raw.get("scope_ids") or ()),
             test_mode=binding_raw.get("test_mode", False),
@@ -318,6 +322,7 @@ class RuntimeInstanceConfig:
             allowed_scope_ids=frozenset(raw.get("allowed_scope_ids") or ()),
             auxiliary=AuxiliaryRuntimeConfig.from_mapping(aux_raw),
             vector=None if vector_raw is None else VectorRuntimeConfig.from_mapping(vector_raw),
+            gatekeeper=GatekeeperConfig.from_mapping(raw.get("gatekeeper")),
             **plain,
         )
 

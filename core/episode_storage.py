@@ -389,7 +389,7 @@ class Episodes:
             target, revision = parse_source_ref(artifact)
             item = self.tx.artifacts.get(target, revision)
             if item is None:
-                raise ContractError("SOURCE_MISSING")
+                raise ContractError("SOURCE_MISSING", "artifact_version")
             exact_version = dict(artifact_ref=target, revision=revision)
             observed = any(exact_version in s.event.get("display_snapshot", {}).get("items", []) for s in sources)
             if not observed and not set(item.evidence_refs).intersection(payload["evidence_refs"]):

@@ -15,10 +15,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from typing import Literal, Protocol, cast
 
@@ -26,13 +28,27 @@ from ..contracts import ContractError, RecallItem, RecallPacket
 from . import recall_log_view
 from .background_context import is_background, mark_background
 from .entity_queries import fence_entity_query
-from .recall_budget import canonical_render_json, estimate_tokens, event_admission_order
+from .model_content import withhold_secret_items
+from .recall_budget import (
+    RerankedCandidate,
+    canonical_render_json,
+    estimate_tokens,
+    event_admission_order,
+    release_reserve_seconds,
+    rerank_fallback,
+)
+from .recall_channels import candidate_sql_cutoff, candidate_sql_interrupted
 from .recall_diagnostics import RECALL_DIAGNOSTIC_PREFIX, RecallDiagnostics, RecallTimings
+from .recall_gatekeeper import (
+    is_clue_applicability,
+    neutral_provenance_header,
+    to_clue_object,
+)
 from .recall_items import PacketKind as PacketKind
 from .recall_items import packet_item as packet_item
 from .recall_items import packet_kind as packet_kind
 from .recall_needs import asks_to_resume, unmet_needs
-from .recall_overflow import append_overflow
+from .recall_overflow import append_overflow, query_evidence_roots, visible_evidence, visible_query_object
 from .recall_restatement import (
     has_conversation_summaries,
     host_memory_duplicate,
@@ -83,6 +99,7 @@ _MAX_PACKET_ITEM_CHARS = 12000
 _MAX_APPLICABILITY_CHARS = 2048
 _MAX_ORIGIN_CHARS = 80
 _MAX_EVIDENCE_REFS = 32
+_MAX_GAPS = 16
 _MAX_RENDER_PREPARED = 64
 _RENDER_CONTEXT_SCHEMA = "scope-recall.recall_context/1.1"
 # Same width as ``RecallDiagnostics.record`` refs (the prefix + 16 hex),
@@ -114,7 +131,7 @@ def public_marker(value: object) -> str:
 
 
 def public_gaps(values) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(public_marker(value) for value in values if value))[:16]
+    return tuple(dict.fromkeys(public_marker(value) for value in values if value))[:_MAX_GAPS]
 
 
 def public_needs(values) -> tuple[str, ...]:
@@ -135,6 +152,16 @@ def fits_packet_schema(obj: RetrievedObject) -> bool:
         and len(obj.evidence_refs) <= _MAX_EVIDENCE_REFS
         and all(type(ref) is str and len(ref) <= 240 for ref in obj.evidence_refs)
     )
+
+
+def _as_clue_object(context: SearchContext, obj: RetrievedObject) -> RetrievedObject:
+    """Render one released object as a single-line directory clue without raw text expansion."""
+    provenance = neutral_provenance_header(
+        obj,
+        fallback_entry=context.trusted_context.entry_id or context.trusted_context.binding.agent_id,
+    )
+    clue = to_clue_object(obj, query=context.query, provenance=provenance)
+    return replace(clue, applicability=clue.applicability[:_MAX_APPLICABILITY_CHARS])
 
 
 # -- ordering -----------------------------------------------------------------
@@ -184,13 +211,32 @@ def prioritize_current_claims(context: SearchContext, verified: list[Pair]) -> l
     if any(candidate.source == "exact_ref" for candidate, _obj in verified):
         return verified
 
+    scored = any(isinstance(candidate, RerankedCandidate) for candidate, _obj in verified)
+    best_event_score = max(
+        (
+            candidate.rerank_score
+            for candidate, obj in verified
+            if obj.kind == "event" and isinstance(candidate, RerankedCandidate) and candidate.rerank_score is not None
+        ),
+        default=0.0,
+    )
+    minimum_claim_score = max(0.35, best_event_score - 0.25)
     prioritized: list[Pair] = []
     run: list[Pair] = []
+
+    def eligible(candidate: CandidateRef) -> bool:
+        return not scored or (
+            isinstance(candidate, RerankedCandidate)
+            and candidate.rerank_score is not None
+            and candidate.rerank_score >= minimum_claim_score
+        )
 
     def flush_run() -> None:
         event_refs = {f"{obj.ref}@{obj.revision}" for _candidate, obj in run if obj.kind == "event"}
         promoted = [
-            pair for pair in run if is_active_direct_claim(pair[1]) and event_refs.intersection(pair[1].evidence_refs)
+            (candidate, obj)
+            for candidate, obj in run
+            if is_active_direct_claim(obj) and event_refs.intersection(obj.evidence_refs) and eligible(candidate)
         ]
         promoted_keys = {pair[0].key for pair in promoted}
         prioritized.extend(promoted)
@@ -266,26 +312,26 @@ class _Draft:
 
 
 def _packet_status(
-    items, result, gaps, needs, dropped: bool, *, failed: bool
+    items, result, gaps, needs, dropped: bool, *, failed: bool, partial_override: bool = False
 ) -> Literal["ok", "no_match", "partial", "unavailable"]:
     """Unavailable when authority or a read failed and nothing came back; no match when nothing came back (partial
-    if results were dropped); partial with gaps, unmet needs or drops; else ok."""
+    if results were dropped); partial with gaps, unmet needs, drops, or clue-only delivery; else ok."""
     if failed and not items:
         return "unavailable"
     if not items:
         return "partial" if result.items and dropped else "no_match"
-    if gaps or needs or dropped:
+    if gaps or needs or dropped or partial_override:
         return "partial"
     return "ok"
 
 
 def _answerability(
-    status: str, answer_objects, needs, incomplete: bool, verdict
+    status: str, answer_objects, needs, incomplete: bool, verdict, *, clue_only: bool = False
 ) -> Literal["supported", "partial", "ambiguous", "unknown"]:
-    """Unknown without answer evidence; partial with unmet needs, or when the evidence delivered may lack part of the
+    """Unknown without full answer evidence; partial with unmet needs, or when the evidence may lack part of the
     answer (``incomplete``: ``_INCOMPLETE_GAP_PREFIXES``, ``_Draft.answer_dropped``); else the retrieval's verdict on
     its evidence (``RetrievalPipeline._result``)."""
-    if status in {"no_match", "unavailable"} or not answer_objects:
+    if status in {"no_match", "unavailable"} or not answer_objects or clue_only:
         return "unknown"
     if needs or incomplete:
         return "partial"
@@ -312,23 +358,41 @@ def assemble_packet(draft: _Draft, *, items=None, objects=None, extra_needs=()) 
     items = draft.items if items is None else items
     objects = draft.objects if objects is None else objects
     result = draft.result
+    # The closed packet schema carries empty-verdict control metadata only when items is empty.
+    gate_gaps = ["gate_decided_empty"] if result.gate_decided_empty else []
+    if result.gate_decided_empty and result.gatekeeper_backend is not None:
+        gate_gaps.append(f"gatekeeper_backend:{result.gatekeeper_backend}")
     raw_gaps = tuple(dict.fromkeys(gap for gap in draft.gaps if gap))
-    gaps = public_gaps(raw_gaps)
+    gaps = public_gaps((*gate_gaps, *raw_gaps))
+    evidence_gaps = tuple(gap for gap in gaps if not gap.startswith("gatekeeper_backend:"))
     authority_failed = any(gap.startswith(prefix) for gap in raw_gaps for prefix in _AUTHORITY_GAP_PREFIXES)
     # An unfinished read, without treating ordinary vector gaps as faults.
     read_incomplete = any(gap.startswith(prefix) for gap in raw_gaps for prefix in _INCOMPLETE_GAP_PREFIXES)
     answer_objects = tuple(obj for obj in objects if not is_background(obj))
+    full_answer_objects = tuple(obj for obj in answer_objects if not is_clue_applicability(obj.applicability))
+    non_clue_objects = tuple(obj for obj in objects if not is_clue_applicability(obj.applicability))
+    clue_only = bool(answer_objects) and not full_answer_objects
     raw_needs = [*draft.unmet_needs, *extra_needs]
     if items and not answer_objects:
         raw_needs.append("query_evidence_missing")
-    raw_needs = [*raw_needs, *unmet_needs(draft.context.query, answer_objects), *result.unmet_needs]
+    raw_needs = [*raw_needs, *unmet_needs(draft.context.query, non_clue_objects), *result.unmet_needs]
     needs = list(public_needs(dict.fromkeys(raw_needs)))
     dropped = bool(draft.stale_drops or draft.budget_drops)
 
-    status = _packet_status(items, result, gaps, needs, dropped, failed=authority_failed or read_incomplete)
+    status = _packet_status(
+        items,
+        result,
+        evidence_gaps,
+        needs,
+        dropped,
+        failed=authority_failed or read_incomplete,
+        partial_override=clue_only,
+    )
     incomplete = read_incomplete or draft.answer_dropped
-    answerability = _answerability(status, answer_objects, needs, incomplete, result.answerability_hint)
-    coverage = "partial" if gaps or dropped or needs else result.coverage
+    answerability = _answerability(
+        status, answer_objects, needs, incomplete, result.answerability_hint, clue_only=clue_only
+    )
+    coverage = "partial" if evidence_gaps or dropped or needs or clue_only else result.coverage
     packet_epoch = _packet_epoch(status, items, draft.memory_epoch)
 
     packet: RecallPacket = {
@@ -357,7 +421,15 @@ def bounded_packet(packet: RecallPacket, budget: int) -> RecallPacket:
         status="unavailable",
         memory_epoch=None,
         items=[],
-        gaps=["budget_packet_cap", *[gap for gap in packet["gaps"] if gap.startswith("superseded_evidence_withheld:")]],
+        gaps=[
+            "budget_packet_cap",
+            *[
+                gap
+                for gap in packet["gaps"]
+                if gap == "gate_decided_empty"
+                or gap.startswith(("gatekeeper_backend:", "superseded_evidence_withheld:"))
+            ],
+        ],
         diagnostic_ref=None,
         answerability="unknown",
         coverage="unknown",
@@ -403,7 +475,7 @@ class RecallPacketCompiler:
             return self._finalize(draft, limits, started)
         timings = RecallTimings(self._clock.monotonic)
         with timings.measure("verify"):
-            verified = self._verify(storage, draft, list(zip(result.candidates, result.items)))
+            verified = self._verify(storage, draft, list(zip(result.candidates, result.items, strict=False)))
         with timings.measure("fence"):
             verified = self._fence(storage, draft, verified)
         if context.automatic_injection and context.host_memory_entries:
@@ -415,6 +487,14 @@ class RecallPacketCompiler:
                 if duplicate:
                     note_candidate(candidate, "host_memory_duplicate", obj=obj)
             verified = [pair for pair, duplicate in zip(verified, matches, strict=True) if not duplicate]
+        verified = withhold_secret_items(verified, draft.gaps, content=lambda pair: pair[1])
+        if result.clue_keys:
+            verified = [
+                (cand, _as_clue_object(context, obj))
+                if cand.key in result.clue_keys and not is_background(obj)
+                else (cand, obj)
+                for cand, obj in verified
+            ]
         draft.result = replace(result, diagnostics=(*result.diagnostics, *timings.snapshot()))
         draft, include_diagnostic_ref = self._select(draft, self._ordered(context, verified, limits), limits)
         if context.mode == "auto" and not any(not is_background(obj) for obj in draft.objects):
@@ -430,14 +510,16 @@ class RecallPacketCompiler:
         if draft.items and self._remaining_ms(context) == 0:
             draft.expire()
         packet = self._finalize(draft, limits, started, include_diagnostic_ref=include_diagnostic_ref)
-        extended = append_overflow(
-            storage,
-            replace(context, limits=limits),
-            replace(result, withheld_evidence=tuple(sorted(draft.withheld_evidence))),
-            packet,
-            self.storage_reader,
-            self._clock,
-        )
+        extended = packet
+        if context.mode == "current" and "deadline_exceeded_release" not in draft.gaps:
+            extended = append_overflow(
+                storage,
+                replace(context, limits=limits),
+                replace(result, withheld_evidence=tuple(sorted(draft.withheld_evidence))),
+                packet,
+                self.storage_reader,
+                self._clock,
+            )
         if draft.withheld_evidence or extended["gaps"] != packet["gaps"]:
             extended = bounded_packet(extended, limits.budget_tokens)
         self._note_selection(verified, extended)
@@ -467,6 +549,9 @@ class RecallPacketCompiler:
         if record is not None and self.diagnostics is not None:
             metrics = asdict(record)
             metrics.pop("ref")
+            extra_details = metrics.pop("details", {})
+            if isinstance(extra_details, dict):
+                metrics.update(extra_details)
             measured = canonical_render_json(extended)
             metrics.update(
                 compile_gaps=tuple(gap for gap in extended["gaps"] if gap not in record.retrieval_gaps),
@@ -493,13 +578,14 @@ class RecallPacketCompiler:
     def _recheck(
         self, tx, context: SearchContext, candidate: CandidateRef, obj: RetrievedObject, gaps: list[str]
     ) -> RetrievedObject | None:
+        """Read the authoritative candidate even if the previous object was a clue."""
         if self._remaining_ms(context) == 0:
             gaps.append("deadline_exceeded_release")
             return None
         if context.automatic_injection:
-            from .session_brief import already_injected
+            from .session_brief import recall_already_injected
 
-            if already_injected(tx, candidate.kind, candidate.ref, candidate.revision):
+            if recall_already_injected(tx, context, candidate):
                 return None
         fresh = self.storage_reader.hydrate(tx, candidate, context)
         if fresh is None:
@@ -512,6 +598,20 @@ class RecallPacketCompiler:
             return None
         fresh = recheck_restatement(tx, context, obj, fresh)
         return mark_background(fresh) if candidate.source == "background" else fresh
+
+    def _recheck_candidate(self, tx, draft: _Draft, candidate: CandidateRef, previous: RetrievedObject):
+        """Apply the same evidence-root fence to clues in both release snapshots."""
+        context = draft.context
+        fresh = self._recheck(tx, context, candidate, previous, draft.gaps)
+        if fresh is not None and candidate.key in draft.result.clue_keys:
+            now = getattr(self._clock, "utc_now", lambda: context.now)()
+            if not (
+                visible_query_object(tx, candidate.key)
+                and visible_evidence(tx, query_evidence_roots(tx, candidate, fresh), now=now)
+            ):
+                note_candidate(candidate, "private_or_muted")
+                return None
+        return fresh
 
     def _retracted(self, tx, context: SearchContext) -> Callable[[int], bool] | None:
         """This read's view of whether anything in the recall's scopes was withdrawn since an epoch."""
@@ -531,19 +631,47 @@ class RecallPacketCompiler:
             )
 
     def _verify(self, storage, draft: _Draft, ranked: list[Pair]) -> list[Pair]:
-        """Rehydrate every candidate in one fresh read; a withdrawal in its scopes empties it."""
+        """Rehydrate the ready prefix while there is time for a second fresh read and rendering."""
         context = draft.context
+        started = self._clock.monotonic()
+        remaining = max(0.0, context.deadline - started)
+        render_reserve = min(0.04, remaining / 8)
+        read_context = replace(context, deadline=started + (remaining - render_reserve) / 2)
         verified: list[Pair] = []
+        recheck_seconds = 0.0
         try:
-            with self._read(storage, context) as tx:
+            with self._read(storage, read_context) as tx:
                 retracted = self._retracted(tx, context)
                 draft.note_epoch(self.storage_reader.epoch(tx), "epoch_changed", retracted=retracted)
-                self._prefetch(tx, context, ranked)
+                self._prefetch(tx, read_context, ranked)
+                cutoff = read_context.deadline
+                prefetched_at = self._clock.monotonic()
+                one_item = release_reserve_seconds(1)
+                cold_prefetch = (
+                    cutoff - prefetched_at <= 0.001
+                    and context.deadline - prefetched_at >= 2 * one_item + render_reserve
+                )
+                if cold_prefetch:
+                    cutoff = prefetched_at + one_item
+                    if len(ranked) > 1:
+                        draft.gaps.append("deadline_exceeded_release")
+                    ranked = ranked[:1]
                 for candidate, item in ranked:
-                    if self._remaining_ms(context) == 0:
+                    check_started = self._clock.monotonic()
+                    if cutoff - check_started <= max(0.001, recheck_seconds):
                         draft.gaps.append("deadline_exceeded_release")
                         break
-                    fresh = self._recheck(tx, context, candidate, item, draft.gaps)
+                    guard = (
+                        candidate_sql_cutoff(tx, lambda: self._clock.monotonic() >= cutoff)
+                        if cold_prefetch
+                        else nullcontext()
+                    )
+                    with guard:
+                        fresh = self._recheck_candidate(tx, draft, candidate, item)
+                    recheck_seconds = self._clock.monotonic() - check_started
+                    if cold_prefetch and self._clock.monotonic() >= cutoff:
+                        draft.gaps.append("deadline_exceeded_release")
+                        break
                     note_superseded_evidence(tx, draft.gaps, draft.withheld_evidence)
                     if fresh is None:
                         draft.stale_drops += 1
@@ -552,7 +680,10 @@ class RecallPacketCompiler:
                     verified.append((candidate, fresh))
                 if draft.note_epoch(self.storage_reader.epoch(tx), "epoch_changed_release", retracted=retracted):
                     return draft.discard(verified)
-        except Exception as exc:
+        except sqlite3.OperationalError as exc:
+            gap = "deadline_exceeded_release" if candidate_sql_interrupted(exc) else _sqlite_gap(exc)
+            return draft.discard(verified, gap)
+        except Exception as exc:  # noqa: BLE001 - failures of the authority read withhold unverified evidence.
             return draft.discard(verified, _sqlite_gap(exc))
         return verified
 
@@ -576,7 +707,7 @@ class RecallPacketCompiler:
                 verified = fence_entity_query(tx, context, verified, draft.gaps)
                 refreshed = []
                 for candidate, obj in verified:
-                    fresh = self._recheck(tx, context, candidate, obj, draft.gaps)
+                    fresh = self._recheck_candidate(tx, draft, candidate, obj)
                     note_superseded_evidence(tx, draft.gaps, draft.withheld_evidence)
                     if fresh is None:
                         return draft.discard(verified, "release_delete_fence")
@@ -586,11 +717,11 @@ class RecallPacketCompiler:
                 verified = refreshed
                 if draft.note_epoch(self.storage_reader.epoch(tx), "epoch_changed_release_fence", retracted=retracted):
                     return draft.discard(verified)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - an unavailable release fence must withhold the packet.
             return draft.discard(verified, _sqlite_gap(exc))
-        if self._remaining_ms(context) == 0:
-            return draft.discard(verified, "deadline_exceeded_release_fence")
-        return verified
+        return (
+            draft.discard(verified, "deadline_exceeded_release_fence") if self._remaining_ms(context) == 0 else verified
+        )
 
     # -- selection ------------------------------------------------------------
 
@@ -599,8 +730,14 @@ class RecallPacketCompiler:
         verified = event_admission_order(verified, limits)
         verified = prioritize_resume_evidence(context, verified)
         verified = prioritize_current_claims(context, verified)
-        # Ambient preferences/task state cannot displace answer evidence.
-        verified.sort(key=lambda pair: pair[0].source == "background")
+        # Ambient preferences/task state and unexpanded directory clues cannot displace full answer evidence.
+        verified.sort(
+            key=lambda pair: (
+                is_background(pair[1]),
+                is_clue_applicability(pair[1].applicability),
+                rerank_fallback(pair[0]),
+            )
+        )
         return verified
 
     def _pack(self, base: _Draft, verified: list[Pair], limits: SearchLimits) -> tuple[_Draft, bool]:
@@ -625,9 +762,9 @@ class RecallPacketCompiler:
         """Prefer originals only when their complete fitted packet preserves the ordinary answer."""
         ordinary = self._pack(base, verified, limits)
         if has_conversation_summaries(verified) and self._remaining_ms(base.context) > 0:
-            trial = self._deduplicate(
-                base, verified, limits, self._pack(base, prioritize_summary_originals(verified), limits)
-            )
+            originals_first = prioritize_summary_originals(verified)
+            originals_first.sort(key=lambda pair: (is_background(pair[1]), rerank_fallback(pair[0])))
+            trial = self._deduplicate(base, verified, limits, self._pack(base, originals_first, limits))
             if self._represents(ordinary[0].objects, self._displayed(trial[0])):
                 return trial
         return self._deduplicate(base, verified, limits, ordinary)
@@ -703,14 +840,17 @@ class RecallPacketCompiler:
             if not fits_packet_schema(obj):
                 reject(obj, "budget_oversized", expandable)
                 continue
-            variants = compact_episode_variants(obj)
-            if obj.kind == "episode" and not next_step_provenance_supported(obj):
-                if not variants:
-                    reject(obj, "resume_state_unverified", "resume_state")
-                    continue
-                contents, needs = variants, ["resume_state"]
+            if is_clue_applicability(obj.applicability):
+                variants, contents, needs = (), (None,), []
             else:
-                contents, needs = (None, *variants), []
+                variants = compact_episode_variants(obj)
+                if obj.kind == "episode" and not next_step_provenance_supported(obj):
+                    if not variants:
+                        reject(obj, "resume_state_unverified", "resume_state")
+                        continue
+                    contents, needs = variants, ["resume_state"]
+                else:
+                    contents, needs = (None, *variants), []
             for content in contents:
                 item = packet_item(obj, content=content)
                 if self._fits(
@@ -755,6 +895,8 @@ class RecallPacketCompiler:
         """Replace the lowest-ranked episode with its first smaller complete variant that fits."""
         for index in range(len(draft.items) - 1, -1, -1):
             obj = draft.objects[index]
+            if is_clue_applicability(obj.applicability):
+                continue
             current = draft.items[index]["content"]
             for compact in compact_episode_variants(obj):
                 if canonical_render_json(compact) == current:
@@ -801,6 +943,8 @@ class RecallPacketCompiler:
                     *draft.result.diagnostics,
                     ("compile", f"{(self._clock.monotonic() - started) * 1000:.3f}"),
                 ),
+                gatekeeper_backend=draft.result.gatekeeper_backend,
+                gate_decided_empty=bool(draft.result.gate_decided_empty),
             )
         packet["diagnostic_ref"] = diagnostic_ref if packet.get("diagnostic_ref") else None
         if packet["items"] and self._remaining_ms(draft.context) == 0:

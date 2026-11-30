@@ -10,16 +10,23 @@ from datetime import datetime, timedelta
 
 from ..contracts import ContractError, utc_timestamp
 from . import handoff, lineage, private
+from .background_context import claim_project_filter, claim_project_matches, task_project_filter
 from .claim_storage import parse_source_ref
 from .claims import statement_key
 from .entry_control import context_fence, entry_changed
 from .recall_budget import estimate_tokens
-from .retrieval import CandidateRef, SearchContext, SearchLimits
+from .recall_restatement import host_memory_duplicate, normalized_statement
+from .retrieval import CandidateRef, SearchContext, SearchLimits, optional_json, validate_host_memory_entries
 from .retrieval_hydration import RetrievalHydration
 from .visibility import allowed
 from .writer_lease import TruthWriterBusyError
 
 _HEADING = "Session background:"
+CLUE_APPLICABILITY_PREFIX = "clue_directory; unexpanded summary clue, call inspect before relying on details; "
+_DELIVERY_KIND = {"procedure": "claim", "task": "episode"}
+_BRIEF_DELIVERY_KIND = {**_DELIVERY_KIND, "decision": "claim", "preference": "claim"}
+_BRIEF_LIMITS = {"task": 3, "decision": 5, "preference": 8}
+_CLAIM_ORDER = "CASE WHEN pinned=1 THEN 5 ELSE importance END DESC,stamp DESC,ref"
 
 
 def _dependencies(conn, items):
@@ -43,45 +50,139 @@ def _dependencies(conn, items):
     return result
 
 
+def _brief_items(kind, rows):
+    """Map a per-kind ranking to the briefing manifest's reference format."""
+    return [
+        {"kind": kind, "ref": ref, "revision": revision, "time": stamp, "rank": rank}
+        for _scope, ref, revision, stamp, *rank in rows
+    ]
+
+
+def _brief_window(conn, kind, select, order, params, *, prepared):
+    """Rank each authorized scope's candidates, retaining cached task and decision versions."""
+    limit = _BRIEF_LIMITS[kind]
+    if not prepared:
+        return _brief_items(kind, conn.execute(f"SELECT * FROM ({select}) ORDER BY {order} LIMIT ?", (*params, limit)))
+    # Cached task and decision versions still govern previously admitted lines.
+    # Project matches outside those scope-wide windows can enter at their live head.
+    if kind == "preference":
+        saved, revision, stamp = "", "r.revision", "r.stamp"
+    else:
+        saved = f"""JOIN session_briefs b ON b.scope_id=r.scope_id
+            LEFT JOIN json_each(b.items_json) item ON json_extract(item.value,'$.kind')='{kind}'
+                AND json_extract(item.value,'$.ref')=r.ref"""
+        revision = "coalesce(json_extract(item.value,'$.revision'),r.revision)"
+        stamp = "coalesce(json_extract(item.value,'$.time'),r.stamp)"
+    rank = ",r.importance,r.pinned" if kind != "task" else ""
+    rows = conn.execute(
+        f"""WITH ranked AS (
+            SELECT candidates.*,row_number() OVER (PARTITION BY scope_id ORDER BY {order}) AS position
+            FROM ({select}) candidates
+        )
+        SELECT r.scope_id,r.ref,{revision},{stamp}{rank} FROM ranked r {saved} WHERE r.position<=?""",
+        (*params, limit),
+    )
+    return _brief_items(kind, rows)
+
+
+def _manifest_items(conn, scope_ids, now, context=None):
+    """Select scope-wide cache inputs or bounded project windows over prepared scopes."""
+    scopes = "SELECT value FROM json_each(?)"
+    prepared = context is not None
+    if prepared:
+        scopes = f"SELECT scope_id FROM session_briefs WHERE scope_id IN ({scopes})"
+    scopes_json = json.dumps(scope_ids)
+    task_where, task_params = ("1", ()) if context is None else task_project_filter(context)
+    claim_where, claim_params = ("1", ()) if context is None else claim_project_filter(context)
+    tasks = _brief_window(
+        conn,
+        "task",
+        "SELECT e.scope_id,e.episode_id AS ref,e.current_revision AS revision,v.recorded_at AS stamp FROM episodes e "
+        "JOIN episode_versions v ON v.episode_id=e.episode_id AND v.revision=e.current_revision "
+        f"WHERE e.scope_id IN ({scopes}) AND e.anchor_kind='task' AND e.read_blocked=0 AND e.suppressed=0 "
+        f"AND v.state IN ('open','interrupted') AND v.resume_json IS NOT NULL AND {task_where}",
+        "stamp DESC,ref",
+        (scopes_json, *task_params),
+        prepared=prepared,
+    )
+    claim_select = (
+        "SELECT c.scope_id,c.claim_id AS ref,c.current_revision AS revision,"
+        "coalesce(v.valid_from,v.recorded_from) AS stamp,c.importance,c.pinned FROM claims c"
+    )
+    claim_heads = (
+        " JOIN claim_versions v ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
+        f"WHERE c.scope_id IN ({scopes}) AND c.read_blocked=0 AND c.suppressed=0 AND v.state='active'"
+    )
+    cutoff = (datetime.fromisoformat(utc_timestamp(now)) - timedelta(days=14)).isoformat()
+    unconditional = "(c.pinned=1 OR coalesce(json_array_length(v.payload_json,'$.conditions'),0)=0)"
+    decisions = _brief_window(
+        conn,
+        "decision",
+        f"{claim_select}{claim_heads} AND c.kind='decision' AND (c.importance>=4 OR c.pinned=1) "
+        f"AND {unconditional} AND stamp>=? AND {claim_where}",
+        _CLAIM_ORDER,
+        (scopes_json, cutoff, *claim_params),
+        prepared=prepared,
+    )
+    preferences = _brief_window(
+        conn,
+        "preference",
+        f"{claim_select} INDEXED BY claim_profile_heads {claim_heads} "
+        f"AND c.kind IN ('preference','constraint') AND (c.importance>=4 OR c.pinned=1) "
+        f"AND {unconditional} AND {claim_where}",
+        _CLAIM_ORDER,
+        (scopes_json, *claim_params),
+        prepared=prepared,
+    )
+    return [*tasks, *decisions, *preferences]
+
+
+def _scope_manifest(conn, scope_id: str, now: str) -> tuple[str, str]:
+    """Compute ``(signature, encoded_items)`` for one scope without mutating storage."""
+    items = _manifest_items(conn, (scope_id,), now)
+    encoded = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    dependencies = json.dumps(_dependencies(conn, items), ensure_ascii=False, separators=(",", ":"))
+    signature = hashlib.sha256((encoded + dependencies).encode("utf-8")).hexdigest()
+    return signature, encoded
+
+
+def dirty_scopes(tx, scope_ids: list[str] | tuple[str, ...], now: str) -> tuple[str, ...]:
+    """Return only scopes whose pending handoffs expired or whose briefing signature changed, using reads only."""
+    if not scope_ids:
+        return ()
+    conn = tx._check()
+    stamp = utc_timestamp(now)
+    scopes_json = json.dumps(list(scope_ids))
+    expired = {
+        row[0]
+        for row in conn.execute(
+            "SELECT DISTINCT scope_id FROM handoffs "
+            "WHERE scope_id IN (SELECT value FROM json_each(?)) AND state='pending' AND expires_at<=?",
+            (scopes_json, stamp),
+        ).fetchall()
+    }
+    existing = dict(
+        conn.execute(
+            "SELECT scope_id,signature FROM session_briefs WHERE scope_id IN (SELECT value FROM json_each(?))",
+            (scopes_json,),
+        ).fetchall()
+    )
+    dirty: list[str] = []
+    for scope_id in scope_ids:
+        if scope_id in expired:
+            dirty.append(scope_id)
+            continue
+        signature, _encoded = _scope_manifest(conn, scope_id, now)
+        if existing.get(scope_id) != signature:
+            dirty.append(scope_id)
+    return tuple(dirty)
+
+
 def rebuild_scope(tx, scope_id: str, now: str) -> bool:
     """Replace one scope's manifest when the selected object versions or their rank change."""
     conn = tx._check(write=True)
     handoff.expire_pending(tx, scope_id, now)
-    cutoff = (datetime.fromisoformat(utc_timestamp(now)) - timedelta(days=14)).isoformat()
-    tasks = conn.execute(
-        "SELECT e.episode_id,e.current_revision,v.recorded_at FROM episodes e "
-        "JOIN episode_versions v ON v.episode_id=e.episode_id AND v.revision=e.current_revision "
-        "WHERE e.scope_id=? AND e.anchor_kind='task' AND e.read_blocked=0 AND e.suppressed=0 "
-        "AND v.state IN ('open','interrupted') AND v.resume_json IS NOT NULL "
-        "ORDER BY v.recorded_at DESC,e.episode_id LIMIT 3",
-        (scope_id,),
-    ).fetchall()
-    decisions = conn.execute(
-        "SELECT c.claim_id,c.current_revision,coalesce(v.valid_from,v.recorded_from),c.importance,c.pinned "
-        "FROM claims c JOIN claim_versions v ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
-        "WHERE c.scope_id=? AND c.kind='decision' AND c.read_blocked=0 AND c.suppressed=0 "
-        "AND v.state='active' AND coalesce(v.valid_from,v.recorded_from)>=? "
-        "ORDER BY CASE WHEN c.pinned=1 THEN 5 ELSE c.importance END DESC, "
-        "coalesce(v.valid_from,v.recorded_from) DESC,c.claim_id LIMIT 5",
-        (scope_id, cutoff),
-    ).fetchall()
-    preferences = conn.execute(
-        "SELECT c.claim_id,c.current_revision,coalesce(v.valid_from,v.recorded_from),c.importance,c.pinned "
-        "FROM claims c JOIN claim_versions v ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
-        "WHERE c.scope_id=? AND c.kind IN ('preference','constraint') AND c.read_blocked=0 AND c.suppressed=0 "
-        "AND v.state='active' AND (c.importance>=4 OR c.pinned=1) "
-        "ORDER BY CASE WHEN c.pinned=1 THEN 5 ELSE c.importance END DESC, "
-        "coalesce(v.valid_from,v.recorded_from) DESC,c.claim_id LIMIT 8",
-        (scope_id,),
-    ).fetchall()
-    items = [
-        {"kind": kind, "ref": row[0], "revision": row[1], "time": row[2], "rank": list(row[3:])}
-        for kind, rows in (("task", tasks), ("decision", decisions), ("preference", preferences))
-        for row in rows
-    ]
-    encoded = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    dependencies = json.dumps(_dependencies(conn, items), ensure_ascii=False, separators=(",", ":"))
-    signature = hashlib.sha256((encoded + dependencies).encode("utf-8")).hexdigest()
+    signature, encoded = _scope_manifest(conn, scope_id, now)
     old = conn.execute("SELECT signature FROM session_briefs WHERE scope_id=?", (scope_id,)).fetchone()
     if old is not None and old[0] == signature:
         return False
@@ -94,23 +195,21 @@ def rebuild_scope(tx, scope_id: str, now: str) -> bool:
     return True
 
 
-def _line(tx, item, obj, now: str) -> str | None:
+def _line(tx, item, head, now: str) -> str | None:
     """Render a current fact or task without copying quoted evidence."""
     if item["kind"] == "task":
-        episode = tx.episodes.get(item["ref"])
-        if episode is None or episode.state not in {"open", "interrupted"} or not episode.resume:
+        if head.state not in {"open", "interrupted"} or not head.resume:
             return None
-        content = episode.resume.get("goal", {}).get("text", "")
+        content = head.resume.get("goal", {}).get("text", "")
         kind = "task"
     else:
-        claim = tx.claims.version(item["ref"], item["revision"])
-        if claim is None or claim.state != "active" or claim.current_revision != claim.revision:
+        if head.state != "active" or head.current_revision != head.revision:
             return None
         if item["kind"] == "decision":
             cutoff = datetime.fromisoformat(utc_timestamp(now)) - timedelta(days=14)
             if datetime.fromisoformat(utc_timestamp(item["time"])) < cutoff:
                 return None
-        payload = claim.payload
+        payload = head.payload
         content = " ".join(str(payload.get(key, "")) for key in ("subject", "predicate", "value_text"))
         conditions = payload.get("conditions") or []
         if conditions:
@@ -121,7 +220,7 @@ def _line(tx, item, obj, now: str) -> str | None:
             and tx._check()
             .execute(
                 "SELECT 1 FROM adoption_relations WHERE claim_ref=? AND claim_revision=? AND state='bound' LIMIT 1",
-                (claim.ref, claim.revision),
+                (head.ref, head.revision),
             )
             .fetchone()
         ):
@@ -170,20 +269,37 @@ def observed_session_start(storage, context, *, remaining_seconds: float) -> flo
 
 
 def already_injected(tx, kind: str, ref: str, revision: int) -> bool:
-    """Whether this session received this object after the latest compaction."""
-    if kind != "claim":
+    """Whether this session received the full object in the active compaction window."""
+    kind = _DELIVERY_KIND.get(kind, kind)
+    if kind not in {"claim", "episode", "event", "artifact"}:
         return False
     context = tx.context
     row = (
         tx._check()
         .execute(
             "SELECT delivery_compacted_seq FROM session_brief_injections WHERE entry_id=? AND session_id=? "
-            "AND object_kind=? AND object_ref=? AND revision=?",
+            "AND object_kind=? AND object_ref=? AND revision=? AND delivery_level='full'",
             (session_entry(context), context.session_id, kind, ref, revision),
         )
         .fetchone()
     )
     return row is not None and row[0] >= compaction_cutoff(tx, context)
+
+
+def recall_already_injected(tx, search: SearchContext, candidate: CandidateRef) -> bool:
+    """Use the native record's context boundary for its own conversation turns."""
+    if not already_injected(tx, candidate.kind, candidate.ref, candidate.revision):
+        return False
+    if search.in_context_since is None or candidate.kind != "event":
+        return True
+    source = tx.source(candidate.ref, candidate.revision)
+    context = search.trusted_context
+    return (
+        source is None
+        or source.session_id != context.session_id
+        or source.entry_id != (context.entry_id or "local")
+        or source.event["origin"] not in {"human_direct", "assistant_visible"}
+    )
 
 
 def compaction_cutoff(tx, context) -> int:
@@ -355,16 +471,6 @@ def session_stats(storage, context) -> dict:
     }
 
 
-def _manifest(tx, context):
-    """Read only the saved manifests, merging scope rankings without joining scopes."""
-    result = []
-    for scope in sorted(context.allowed_scope_ids):
-        row = tx._check().execute("SELECT items_json FROM session_briefs WHERE scope_id=?", (scope,)).fetchone()
-        if row:
-            result.extend(json.loads(row[0]))
-    return result
-
-
 def _rank(item):
     rank = item["rank"]
     score = (5 if rank[1] else rank[0]) if rank else 0
@@ -422,6 +528,8 @@ def _safe_line(tx, search, item, intervals, hydration):
         if head.revision != saved.revision:
             if statement_key(head.payload) != statement_key(saved.payload):
                 return None
+            if not claim_project_matches(tx, search.trusted_context, item["ref"], head.revision):
+                return None
             # Rehydrate every current evidence root; an unchanged assertion may
             # acquire more evidence without invalidating its cached selection.
             item = {**item, "revision": head.revision}
@@ -430,7 +538,11 @@ def _safe_line(tx, search, item, intervals, hydration):
     obj = visible_object(tx, search, kind, item["ref"], item["revision"], batch=batch)
     if obj is None or obj.temporal_status != "current" or not obj.evidence_refs:
         return None
-    line = _line(tx, item, obj, search.now)
+    if kind == "episode":
+        head = tx.episodes.get(item["ref"])
+        if head is None:
+            return None
+    line = _line(tx, item, head, search.now)
     if not line:
         return None
     from .secret_patterns import contains_secret_like_text
@@ -440,42 +552,76 @@ def _safe_line(tx, search, item, intervals, hydration):
     return candidate, obj, line
 
 
-def mark_delivered(tx, context, items, now: str, cutoff: int, source: str = "brief") -> None:
-    """Record only selected object identities under the confirmed context watermark."""
-    pairs = [
-        (
-            "episode"
-            if item["kind"] == "task"
-            else "claim"
-            if source == "brief"
-            else "claim"
-            if item["kind"] == "procedure"
-            else item["kind"],
-            item["ref"],
-            item["revision"],
-        )
-        for item in items
-        if item["kind"] != "handoff"
-    ]
+def delivery_level(item) -> str:
+    """Read the explicit delivery level or infer it from the frozen clue marker."""
+    if item.get("delivery_level") == "clue" or str(item.get("applicability") or "").startswith(
+        CLUE_APPLICABILITY_PREFIX
+    ):
+        return "clue"
+    return "full"
+
+
+def mark_delivered(tx, context, items, now: str, cutoff: int, source: str = "brief", *, outline: bool = False) -> None:
+    """Record selected identities, retaining the strongest delivery at each watermark."""
+    entry, session = session_entry(context), context.session_id
+    kinds = _BRIEF_DELIVERY_KIND if source == "brief" else _DELIVERY_KIND
     tx._check(write=True).executemany(
         "INSERT INTO session_brief_injections(entry_id,session_id,object_kind,object_ref,revision,delivered_at,"
-        "delivery_compacted_at,delivery_compacted_seq,source) VALUES(?,?,?,?,?,?,?,?,?) "
+        "delivery_compacted_at,delivery_compacted_seq,source,delivery_level) VALUES(?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(entry_id,session_id,object_kind,object_ref,revision) DO UPDATE SET "
         "delivered_at=excluded.delivered_at,delivery_compacted_at=excluded.delivery_compacted_at,"
-        "delivery_compacted_seq=excluded.delivery_compacted_seq",
-        [
-            (session_entry(context), context.session_id, *pair, now, context.compacted_at, cutoff, source)
-            for pair in pairs
-        ],
+        "delivery_compacted_seq=excluded.delivery_compacted_seq,delivery_level=excluded.delivery_level "
+        "WHERE excluded.delivery_compacted_seq > session_brief_injections.delivery_compacted_seq "
+        "OR (excluded.delivery_compacted_seq = session_brief_injections.delivery_compacted_seq "
+        "AND (session_brief_injections.delivery_level = 'clue' OR excluded.delivery_level = 'full'))",
+        (
+            (
+                entry,
+                session,
+                kinds.get(item["kind"], item["kind"]),
+                item["ref"],
+                item["revision"],
+                now,
+                context.compacted_at,
+                cutoff,
+                source,
+                "clue" if outline else delivery_level(item),
+            )
+            for item in items
+            if item["kind"] != "handoff"
+        ),
     )
+
+
+def _host_duplicate(obj, entries, *, pinned: bool = False) -> bool:
+    """Match plain statements or unpinned verbatim excerpts of active host instruction files."""
+    payload = optional_json(obj.content)
+    if not isinstance(payload, dict):
+        return False
+    spans = payload.get("evidence_spans")
+    if not pinned and isinstance(spans, list) and spans:
+        quotes = [
+            norm
+            for span in spans
+            if isinstance(span, dict)
+            and isinstance(span.get("quote"), str)
+            and len(norm := normalized_statement(span["quote"])) >= 6
+        ]
+        if quotes and len(quotes) == len(spans) and all(any(q in entry for entry in entries) for q in quotes):
+            return True
+    # The briefing owns the presentation labels. Compare the assertion without
+    # those labels, retaining conditions, validity bounds and structured fields.
+    copied = dict(payload, kind="fact")
+    if copied.get("statement_kind") == "decision":
+        copied["statement_kind"] = "assertion"
+    return host_memory_duplicate(replace(obj, content=json.dumps(copied)), entries)
 
 
 def _render(tx, search, manifests, intervals, token_limit: int, deliver: bool, clock):
     """Render at most the per-kind limits, never a partial line."""
-    limits = {"task": 3, "decision": 5, "preference": 8}
     items, lines = [], []
     hydration = RetrievalHydration()
-    for kind, limit in limits.items():
+    for kind, limit in _BRIEF_LIMITS.items():
         selected = sorted((entry for entry in manifests if entry["kind"] == kind), key=_rank, reverse=True)
         for item in selected:
             if sum(found["kind"] == kind for found in items) >= limit:
@@ -484,12 +630,23 @@ def _render(tx, search, manifests, intervals, token_limit: int, deliver: bool, c
             if found is None:
                 continue
             candidate, obj, line = found
+            pinned = bool(item.get("rank") and len(item["rank"]) > 1 and item["rank"][1])
+            if (
+                search.host_memory_entries
+                and candidate.kind == "claim"
+                and _host_duplicate(obj, search.host_memory_entries, pinned=pinned)
+            ):
+                continue
             if deliver and already_injected(tx, candidate.kind, candidate.ref, candidate.revision):
                 continue
             if estimate_tokens("\n".join([_HEADING, *lines, line])) > token_limit:
                 continue
             lines.append(line)
-            items.append({"kind": kind, "ref": candidate.ref, "revision": candidate.revision})
+            item = {"kind": kind, "ref": candidate.ref, "revision": candidate.revision}
+            if kind == "task":
+                # The opening line delivers the goal; the full resume remains eligible.
+                item["delivery_level"] = "clue"
+            items.append(item)
     handoff.append_brief(
         tx, search.now, items, lines, _HEADING, token_limit, deadline=search.deadline, monotonic=clock.monotonic
     )
@@ -525,7 +682,7 @@ def remove_question_overlaps(brief: dict, question_text: str) -> None:
     brief["tokens"] = estimate_tokens(brief["text"]) if kept else 0
 
 
-def read(
+def read(  # noqa: PLR0913 - Keep delivery controls and the optional host snapshot as named inputs.
     storage,
     clock,
     context,
@@ -535,6 +692,7 @@ def read(
     deliver: bool = False,
     compact: bool = False,
     defer_confirmation: bool = False,
+    host_memory_entries: frozenset[str] | set[str] | tuple[str, ...] = frozenset(),
 ) -> dict:
     """Read saved manifests and confirm only after the preparation snapshot closes."""
     started = clock.monotonic()
@@ -548,6 +706,7 @@ def read(
             deliver=deliver,
             compact=compact,
             started=started,
+            host_memory_entries=host_memory_entries,
         )
     if "_epoch" not in result:
         return result
@@ -561,8 +720,27 @@ def read(
     return result
 
 
-def read_snapshot(
-    tx, clock, context, *, token_limit=1024, remaining_seconds=None, deliver=False, compact=False, started=None
+def _host_entries(entries: frozenset[str] | set[str] | tuple[str, ...]) -> frozenset[str]:
+    """Bound the optional host snapshot before normalizing its entries."""
+    snapshot = frozenset(entries) if isinstance(entries, set) else entries
+    try:
+        validate_host_memory_entries(snapshot)
+    except ContractError:
+        return frozenset()
+    return frozenset(normalized_statement(entry) for entry in snapshot)
+
+
+def read_snapshot(  # noqa: PLR0913 - Snapshot borrowers pass their existing clock and delivery controls.
+    tx,
+    clock,
+    context,
+    *,
+    token_limit=1024,
+    remaining_seconds=None,
+    deliver=False,
+    compact=False,
+    started=None,
+    host_memory_entries: frozenset[str] | set[str] | tuple[str, ...] = frozenset(),
 ):
     """Prepare a briefing in an active snapshot without confirming delivery.
 
@@ -584,6 +762,7 @@ def read_snapshot(
         started + (5 if remaining_seconds is None else min(5, max(0, remaining_seconds))),
         now,
         context,
+        host_memory_entries=_host_entries(host_memory_entries),
     )
     entry = context_fence(tx, context)
     if entry_changed(tx, entry):
@@ -603,11 +782,11 @@ def read_snapshot(
         return empty
     items, lines = (
         ([], [])
-        if mode == "full"
+        if mode == "full" or token_limit <= 0
         else _render(
             tx,
             search,
-            _manifest(tx, context),
+            _manifest_items(tx._check(), sorted(context.allowed_scope_ids), now, context),
             private.active_intervals(tx, now),
             token_limit,
             deliver and not compact,
@@ -653,10 +832,15 @@ def validate_prepared(tx, clock, context, brief, *, deadline=None) -> bool:
         return False
     if not handoff.brief_valid(tx, now, brief["items"], brief["_lines"], deadline=deadline, monotonic=clock.monotonic):
         return False
-    if tx.memory_epoch() == brief["_epoch"] and marker == brief["_privacy_marker"]:
+    if not any(item["kind"] != "handoff" for item in brief["items"]) or (
+        tx.memory_epoch() == brief["_epoch"] and marker == brief["_privacy_marker"]
+    ):
         return True
     search = SearchContext("session briefing", "auto", None, (), SearchLimits(), clock.monotonic() + 5, now, context)
-    manifest = {(item["kind"], item["ref"]): item for item in _manifest(tx, context)}
+    manifest = {
+        (item["kind"], item["ref"]): item
+        for item in _manifest_items(tx._check(), sorted(context.allowed_scope_ids), now, context)
+    }
     intervals, hydration = private.active_intervals(tx, now), RetrievalHydration()
     for item, line in zip(brief["items"], brief["_lines"], strict=True):
         if item["kind"] == "handoff":

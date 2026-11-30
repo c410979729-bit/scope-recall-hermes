@@ -106,6 +106,7 @@ def test_claude_configured_directory_is_reported_without_reading_topics(tmp_path
     directory = tmp_path / "TEST-memory"
     home.mkdir()
     directory.mkdir()
+    (tmp_path / ".git").mkdir()
     (home / "settings.json").write_text(
         json.dumps({"autoMemoryEnabled": True, "autoMemoryDirectory": str(directory)}), encoding="utf-8"
     )
@@ -138,6 +139,7 @@ def test_doctor_exposes_each_host_memory_state(tmp_path, host):
     home.mkdir()
     project.mkdir()
     if host == "claude-code":
+        (project / ".git").mkdir()
         (home / "settings.json").write_text(json.dumps({"autoMemoryEnabled": True}), encoding="utf-8")
     elif host == "codex":
         (home / "config.toml").write_text(

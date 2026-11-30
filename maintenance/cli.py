@@ -424,7 +424,10 @@ def _add_install_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--agent-workspace",
         default=None,
-        help="Hermes audience workspace; defaults to hermes to match the host memory-provider init contract. Codex rejects this flag.",
+        help=(
+            "Hermes audience workspace; defaults to hermes to match the host memory-provider init contract. "
+            "Codex rejects this flag."
+        ),
     )
     parser.add_argument("--python", required=True)
     parser.add_argument(
@@ -514,6 +517,48 @@ def _doctor(args: argparse.Namespace) -> int:
     )
     _emit(report.to_dict())
     return 0 if report.status == "ok" else 1
+
+
+def _add_warmup_reranker_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register the library selector and download mirror options."""
+    library = parser.add_mutually_exclusive_group()
+    library.add_argument("--data-dir", "--data-directory", dest="data_directory", help="library data directory")
+    library.add_argument("--config", help="runtime configuration containing the library binding")
+    parser.add_argument("--hf-endpoint", help="override HF_ENDPOINT for this download")
+
+
+def _warmup_reranker(args: argparse.Namespace) -> int:
+    """Download or verify the shared reranker assets and print the cache location."""
+    from scope_recall.runtime.instance_config import RuntimeInstanceConfig
+    from scope_recall.runtime.local_reranker import (
+        MODEL_ID,
+        LocalRerankerError,
+        ensure_model_downloaded,
+        resolve_shared_model_dir,
+    )
+
+    directory = Path(args.data_directory) if args.data_directory is not None else None
+    if args.config is not None:
+        try:
+            raw = json.loads(Path(args.config).read_text(encoding="utf-8"))
+            directory = RuntimeInstanceConfig.from_mapping(raw).binding.data_directory
+        except (OSError, ValueError, RecursionError):
+            _emit({"status": "error", "error": "invalid_runtime_config"})
+            return 2
+    try:
+        target = resolve_shared_model_dir(directory)
+        ensure_model_downloaded(target, hf_endpoint=args.hf_endpoint)
+    except LocalRerankerError as exc:
+        _emit({"status": "error", "error": exc.code})
+        return 2
+    except TimeoutError:
+        _emit({"status": "error", "error": "local_reranker_timeout"})
+        return 2
+    except (OSError, ValueError):
+        _emit({"status": "error", "error": "local_reranker_download_failed"})
+        return 2
+    _emit({"status": "ok", "model": MODEL_ID, "model_dir": str(target)})
+    return 0
 
 
 def _tables_not_in_schema(database: Path) -> dict[str, int]:
@@ -806,6 +851,12 @@ _COMMANDS: tuple[
     ("plan-install", None, _add_install_arguments, _plan_install),
     ("apply-install", None, _add_install_arguments, _apply_install),
     ("doctor", None, _add_doctor_arguments, _doctor),
+    (
+        "warmup-reranker",
+        "download and verify the shared local reranker model",
+        _add_warmup_reranker_arguments,
+        _warmup_reranker,
+    ),
     (
         "upgrade-store",
         "bring one store forward to this release's schema now, with a snapshot first",

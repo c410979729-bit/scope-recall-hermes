@@ -138,7 +138,7 @@ def _install(row: dict, plan, backups: list[str]) -> dict:
     if row["host"] == "hermes":
         _activate_hermes(home, backups)
     elif row["host"] == "codex":
-        register_codex(home, Path(row["target"]), plan.user_root, backups)
+        register_codex(Path(row["host_home"]), Path(row["target"]), plan.user_root, backups)
     return result.to_dict()
 
 

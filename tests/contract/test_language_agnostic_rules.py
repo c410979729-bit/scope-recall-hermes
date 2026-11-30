@@ -670,7 +670,7 @@ def test_multilingual_unanchored_prompts_fail_mature_anchor_and_lexical_admissio
     assert policy.automatic_admission(candidate, prompt, term_frequencies=freqs, corpus_size=corpus_size) is False
 
 
-def test_mature_marginal_vector_requires_primary_anchor_while_strong_paraphrase_passes():
+def test_mature_vector_admission_requires_threshold_and_anchor_while_paraphrase_passes():
     policy = RecallPolicy(vector_threshold=0.70)
     corpus_size = 400_000
     query = "帮我写一个二分查找的边界测试用例"
@@ -691,23 +691,63 @@ def test_mature_marginal_vector_requires_primary_anchor_while_strong_paraphrase_
         "试用": 681,
         "用例": 1200,
     }
-    marginal_noise = CandidateRef(
+    below_threshold = CandidateRef(
         "event",
         "event-TEST-boundary",
         1,
         "vector",
         vector_id="vec-1",
         embedding_space=policy.embedding_space_id,
-        vector_score=0.747,
+        vector_score=0.25,
         matched_query_terms=("边界", "测试", "用例"),
     )
-    assert policy.automatic_admission(marginal_noise, query, term_frequencies=freqs, corpus_size=corpus_size) is False
+    assert policy.automatic_admission(below_threshold, query, term_frequencies=freqs, corpus_size=corpus_size) is False
 
-    marginal_anchored = replace(marginal_noise, matched_query_terms=("二分", "查找", "边界"))
+    marginal_anchored = replace(below_threshold, vector_score=0.747, matched_query_terms=("二分", "查找", "边界"))
     assert policy.automatic_admission(marginal_anchored, query, term_frequencies=freqs, corpus_size=corpus_size) is True
 
-    strong_paraphrase = replace(marginal_noise, vector_score=0.78, matched_query_terms=())
+    strong_paraphrase = replace(below_threshold, vector_score=0.78, matched_query_terms=())
     assert policy.automatic_admission(strong_paraphrase, query, term_frequencies=freqs, corpus_size=corpus_size) is True
+
+    ubiquitous_query = "目前什么进度了"
+    ubiquitous_freqs = {
+        "目前": 5902,
+        "前什": 11,
+        "什么": 12683,
+        "么进": 211,
+        "进度": 4318,
+        "度了": 223,
+    }
+    strong_ubiquitous_event = replace(below_threshold, kind="event", vector_score=0.84, matched_query_terms=())
+    assert (
+        policy.automatic_admission(
+            strong_ubiquitous_event,
+            ubiquitous_query,
+            term_frequencies=ubiquitous_freqs,
+            corpus_size=corpus_size,
+        )
+        is False
+    )
+    strong_ubiquitous_claim = replace(strong_ubiquitous_event, kind="claim")
+    assert (
+        policy.automatic_admission(
+            strong_ubiquitous_claim,
+            ubiquitous_query,
+            term_frequencies=ubiquitous_freqs,
+            corpus_size=corpus_size,
+        )
+        is False
+    )
+    foreign_paraphrase = replace(strong_ubiquitous_event, kind="claim", vector_score=0.78)
+    assert (
+        policy.automatic_admission(
+            foreign_paraphrase,
+            "デプロイ先はどこですか？",
+            term_frequencies={},
+            corpus_size=corpus_size,
+        )
+        is True
+    )
 
 
 def test_consolidated_ungrounded_tool_event_stays_out_of_auto_recall_while_fresh_and_explicit_pass(app):

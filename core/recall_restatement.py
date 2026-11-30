@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
@@ -13,6 +14,7 @@ from .claim_storage import parse_source_ref
 from .claims import canonical_time
 from .deadline import RequestDeadline
 from .events import lexical_terms
+from .recall_gatekeeper import is_clue_applicability
 from .recall_needs import asks_to_resume, statement_text
 from .recall_scope import asks_what_held_before
 from .retrieval import CandidateRef, RetrievedObject, SearchContext, optional_json
@@ -138,6 +140,8 @@ def host_memory_duplicate(obj: RetrievedObject, entries: frozenset[str] | tuple[
             "statement_kind",
             "evidence_spans",
             "importance",
+            "entity_names",
+            "entity_type",
         }
         if (
             payload.get("conditions")
@@ -308,8 +312,13 @@ def mark_restatement(obj: RetrievedObject, refs: tuple[str, ...], *, incomplete=
 
 def recheck_restatement(tx, context, old: RetrievedObject, fresh: RetrievedObject) -> RetrievedObject:
     """Carry attribution across the release fence only while its cited nodes remain readable."""
-    refs = optional_json(dict(old.metadata).get("restatement_of"))
-    if not isinstance(refs, list) or old.content != fresh.content:
+    old_meta = dict(old.metadata)
+    refs = optional_json(old_meta.get("restatement_of"))
+    same_body = old.content == fresh.content or (
+        is_clue_applicability(old.applicability)
+        and old_meta.get("clue_source_sha256") == hashlib.sha256(fresh.content.encode("utf-8")).hexdigest()
+    )
+    if not isinstance(refs, list) or not same_body:
         return fresh
     visible = tuple(
         ref
@@ -317,7 +326,7 @@ def recheck_restatement(tx, context, old: RetrievedObject, fresh: RetrievedObjec
         if isinstance(ref, str) and _visible_node(tx, ref, automatic=context.mode == "auto") is not None
     )
     return (
-        mark_restatement(fresh, visible, incomplete=dict(old.metadata).get("restatement_comparison") == "incomplete")
+        mark_restatement(fresh, visible, incomplete=old_meta.get("restatement_comparison") == "incomplete")
         if visible
         else fresh
     )
@@ -509,13 +518,23 @@ def _ordered(ranked, before, omitted, labelled) -> list[Pair]:
     return result
 
 
+def _supports_first_hand_priority(context) -> bool:
+    if context.mode in {"auto", "current"}:
+        return True
+    if context.mode != "history" or context.scope is not None or context.time is not None:
+        return False
+    from .recall_scope import asks_what_held_before, asks_what_was_said
+
+    return not asks_what_was_said(context.query) and not asks_what_held_before(context.query)
+
+
 def prefer_originals(tx, ranked: list[Pair], context, *, clock=None, gaps=None) -> list[Pair]:
     """Apply scoped first-hand priority, retaining uncertain or incompletely compared content.
 
     Missing owner proofs preserve the original pool. A cutoff keeps completed pairs
     and every body. Only complete body equality after whitespace normalization permits omission.
     """
-    if context.mode not in {"auto", "current"}:
+    if not _supports_first_hand_priority(context):
         return ranked
     origins = {obj.origin for _, obj in ranked if _entries(obj)}
     if not {"human_direct", "assistant_visible"} <= origins:
@@ -528,7 +547,8 @@ def prefer_originals(tx, ranked: list[Pair], context, *, clock=None, gaps=None) 
         reader = pool.owner(trusted.entry_id, None)
         if reader is None:
             return ranked
-        result = pool.select(reader)
+        pool.select(reader)
+        result = pool.result(retain_all=context.mode == "history")
         pool.check()
     except _Expired:
         if gaps is not None:
@@ -639,10 +659,14 @@ def prioritize_summary_originals(ranked: list[Pair]) -> list[Pair]:
     return _ordered(ranked, before, set(), {})
 
 
-def has_conversation_summaries(ranked: list[Pair]) -> bool:
-    """Whether final packet selection must retain conversation-summary alternatives."""
-    return any(
+def is_conversation_summary(obj: RetrievedObject) -> bool:
+    """Whether ``obj`` is a whole-session summary or inductive observation claim."""
+    return (
         dict(obj.metadata).get("qualification_reason") in CONVERSATION_SUMMARY_REASONS
         or obj.origin == "inductive_observation"
-        for _candidate, obj in ranked
     )
+
+
+def has_conversation_summaries(ranked: list[Pair]) -> bool:
+    """Whether final packet selection must retain conversation-summary alternatives."""
+    return any(is_conversation_summary(obj) for _candidate, obj in ranked)

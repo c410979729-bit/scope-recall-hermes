@@ -38,6 +38,8 @@ _log = logging.getLogger("scope_recall.adapters.hermes.provider")
 
 #: How long one capture waits for the store's writer lease.
 CAPTURE_TIMEOUT_S = 1.0
+# Openers precede inference. Core can stage them durably when the truth writer is busy.
+_OPENER_WRITE_SECONDS = 0.2
 GAP_CURRENT_SOURCE_REFS_LIMIT = "degraded:current_source_refs_limit"
 #: What the retry buffer keeps of one capture at most (its JSON, bytes).
 RETRY_EVENT_BYTES = 262144
@@ -99,7 +101,7 @@ class CaptureWriter:
         finally:
             self._capture_guard.reset(token)
 
-    def write(
+    def write(  # noqa: PLR0913 - The caller supplies the capture authority, observation and hook timing.
         self,
         context,
         event,
@@ -144,11 +146,15 @@ class CaptureWriter:
             return None
         with adapter._said_lock:
             turn_key = (context.session_id, opener_turn_id if opener_turn_id is not None else adapter._active_turn_id)
-        started = time.monotonic()
+        interactive = opener_turn_id is not None and not replay and not release
+        budget = min(remaining_seconds, _OPENER_WRITE_SECONDS) if interactive else remaining_seconds
+        deadline = time.monotonic() + budget
         snapshot = self._snapshot(context, event, identity, gaps, scope_id, bound)
         host_scope = pending.host_scope if pending is not None else bound.scope
         store_event = replace(pending, event=event) if pending is not None else event
-        receipt = self._store(context, store_event, identity, scope_id, host_scope, remaining_seconds, started, release)
+        receipt = self._store(
+            context, store_event, identity, scope_id, host_scope, deadline, release, stage_on_busy=interactive
+        )
         if isinstance(receipt, CaptureReceipt):
             adapter._diagnostics.masked_secret_count += receipt.masked_secret_count
             if context.actor_origin == "human_direct":
@@ -293,9 +299,10 @@ class CaptureWriter:
         identity,
         scope_id: str,
         host_scope,
-        remaining_seconds,
-        started,
+        deadline,
         release,
+        *,
+        stage_on_busy: bool,
     ) -> CaptureReceipt | Exception:
         """The write itself: its receipt, or the exception it raised."""
         adapter = self._adapter
@@ -312,12 +319,12 @@ class CaptureWriter:
         try:
             if identity is not None:
                 looked = time.monotonic()
-                self._keep_first_seen(context, raw_event, identity, scope_id, remaining_seconds, started)
+                self._keep_first_seen(context, raw_event, identity, scope_id, deadline)
                 # The lookup estimates the next store call's duration; a capture that cannot fit waits to retry.
-                if not fits(started + remaining_seconds, time.monotonic() - looked):
+                if not stage_on_busy and not fits(deadline, time.monotonic() - looked):
                     raise ContractError("DEADLINE_EXCEEDED", "capture_time")
             core = adapter._require_core()
-            left = remaining_seconds - (time.monotonic() - started)
+            left = deadline - time.monotonic()
             if isinstance(core, MemoryCore):
                 prepared = None
                 if pending is not None and (pending.masked_secret_count or pending.capture_gaps):
@@ -344,6 +351,7 @@ class CaptureWriter:
                     host_scope=host_scope_payload(host_scope),
                     remaining_seconds=left,
                     _prepared=prepared,
+                    stage_on_busy=stage_on_busy,
                 )
             else:
                 receipt = core.record_event(context, raw_event, scope_id=scope_id, remaining_seconds=left)
@@ -357,7 +365,7 @@ class CaptureWriter:
                 adapter._captures_done.notify_all()
         return receipt
 
-    def _keep_first_seen(self, context, event: dict, identity, scope_id: str, remaining_seconds, started) -> None:
+    def _keep_first_seen(self, context, event: dict, identity, scope_id: str, deadline: float) -> None:
         """A replay of the same message keeps the time it was first seen.
 
         The bounded host cache is only an optimization; SQLite retains first-witnessed time after an old identity
@@ -369,7 +377,7 @@ class CaptureWriter:
             context,
             identity[0],
             identity[1],
-            remaining_seconds=remaining_seconds - (time.monotonic() - started),
+            remaining_seconds=deadline - time.monotonic(),
         )
         if (
             previous is not None
@@ -444,7 +452,7 @@ class CaptureWriter:
             if replay:
                 _log.info("scope-recall: queued on retry: %s", label(identity))
         adapter._merge_gaps(gaps, receipt.gaps, ("capture_gap:durable_ingress_pending",))
-        adapter._binding.wake_worker(context=context)
+        adapter._binding.wake_worker(context=context, queued=True)
         return receipt
 
     def _refused(self, identity, receipt, snapshot, gaps, replay: bool):

@@ -200,6 +200,7 @@ def test_catalog_manifest_declares_hooks_and_pinned_core():
     for relative in ["adapters/hermes/plugin.yaml", "distribution/hermes/plugin.yaml"]:
         value = yaml.safe_load((root / relative).read_text("utf-8"))
         assert "provides_hooks" in value and "hooks" not in value
+        assert value.get("provides_middleware") == ["llm_execution", "tool_execution"]
     packaged = yaml.safe_load((root / "adapters/hermes/plugin.yaml").read_text("utf-8"))
     assert set(packaged["provides_hooks"]) == {event for event, _observer in HOSTS["hermes"].hook_observers}
     value = yaml.safe_load((root / "distribution/hermes/plugin.yaml").read_text("utf-8"))

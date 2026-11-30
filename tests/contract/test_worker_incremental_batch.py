@@ -303,7 +303,7 @@ def test_suppressing_batch_source_during_extraction_discards_result(worker_app):
 
 
 def test_deleting_batch_source_during_extraction_discards_result(worker_app):
-    core, ctx, _clock = worker_app
+    core, ctx, clock = worker_app
     subject = capture(core, ctx, "TEST-project 配色 蓝色。", key="TEST-fence/delete-subject")
     sibling = capture(core, ctx, "TEST-project 字体 宋体。", key="TEST-fence/delete-sibling")
     _mark_embed_done(core)
@@ -325,9 +325,33 @@ def test_deleting_batch_source_during_extraction_discards_result(worker_app):
 
     result = core.drain_worker(ctx, consolidation=DeletingModel(), max_items=1, remaining_seconds=30)
     assert batches == [{subject.ref, sibling.ref}]
-    assert result.obsolete == 1 and result.completed == 0 and result.retried == 0
-    assert _consolidate_row(core, subject.ref) == ("obsolete", "authority_revoked")
+    assert result.retried == 1 and result.completed == 0
+    assert _consolidate_row(core, subject.ref) == ("pending", "memory_epoch_changed")
+    assert core.source(ctx, sibling.ref, sibling.revision) is None
     assert _claim_total(core) == 0
+
+    fresh_sources = set()
+
+    class FreshModel:
+        def propose(self, sources, *, episode_ref=None, remaining_seconds=1.0, validation_feedback=None):
+            fresh_sources.update(source.ref for source in sources)
+            return json.dumps(consolidation_payload(*sources, claims=[draft(subject)]), ensure_ascii=False)
+
+    clock.advance(seconds=3, iso="2026-09-06T12:00:03Z")
+    # Keep the retry focused on the surviving subject. The authorization
+    # capture and the deletion can have separate pending background work.
+    with closing(sqlite3.connect(core.storage.path)) as conn:
+        conn.execute(
+            "UPDATE work_items SET available_at='2099-01-01T00:00:00Z' "
+            "WHERE state='pending' AND (work_type!='consolidate' OR subject_ref!=?)",
+            (subject.ref,),
+        )
+        conn.commit()
+    fresh = core.drain_worker(ctx, consolidation=FreshModel(), max_items=1, remaining_seconds=30)
+    assert subject.ref in fresh_sources and sibling.ref not in fresh_sources
+    assert fresh.completed == 1, fresh
+    assert _consolidate_row(core, subject.ref) == ("done", None)
+    assert _claim_total(core) == 1
 
 
 def test_correction_to_the_same_slot_during_extraction_discards_result(worker_app):
@@ -760,7 +784,8 @@ def test_new_source_revision_during_model_keeps_new_work_pending(worker_app):
             return json.dumps(consolidation_payload(*batch))
 
     result = core.drain_worker(ctx, consolidation=RevisingModel(), max_items=1, remaining_seconds=30)
-    assert result.obsolete == 1
+    assert result.retried == 1 and result.completed == 0
+    assert _consolidate_row(core, first.ref) == ("pending", "memory_epoch_changed")
     with sqlite3.connect(core.storage.path) as conn:
         assert (
             conn.execute(

@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 import uvicorn
 import yaml
-from scope_recall.adapters.clients import remote_client, remote_server, transcript
+from scope_recall.adapters.clients import remote_client, remote_mcp, remote_server, transcript
 from scope_recall.adapters.codex import remote_client as client_entry
 from scope_recall.adapters.hermes.installation import build_installation_manifest
 from scope_recall.adapters.hermes.shared_entries import (
@@ -371,9 +371,17 @@ def test_dsh_remote_install_and_mcp(remote, tmp_path, capsys):
     assert cfg["remoteConfig"] == client["config"].as_posix() and cfg["home"] == client["state_dir"].as_posix()
     assert "envFile" not in cfg
     mcp = rows["mcp-scope-recall"]["config"]
-    assert mcp["transport"] == "streamable-http" and mcp["url"] == client["url"] + "/mcp"
+    assert mcp["transport"] == "stdio" and "headers" not in mcp
+    assert mcp["args"] == [
+        "-I",
+        "-B",
+        "-m",
+        "scope_recall.adapters.codex.remote_client",
+        "mcp",
+        "--config",
+        client["config"].as_posix(),
+    ]
     assert install_remote.install(client, home) == {"written": [], "backups": []}
-    headers = {**mcp["headers"], "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     initialize = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -384,19 +392,19 @@ def test_dsh_remote_install_and_mcp(remote, tmp_path, capsys):
             "clientInfo": {"name": "TEST-dsh", "version": "0"},
         },
     }
-    assert _request(mcp["url"], data=json.dumps(initialize).encode(), headers=headers)["result"]["serverInfo"]
-    tools = _request(
-        mcp["url"], data=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode(), headers=headers
-    )
+    assert remote_mcp.forward(client, initialize, remote_client._post)["result"]["serverInfo"]
+    tools = remote_mcp.forward(client, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, remote_client._post)
     offered = {tool["name"] for tool in tools["result"]["tools"]}
     assert {"recall", "status"} <= offered
     assert not offered & {"propose_memory", "revise", "forget"}, "dsh names no conversation with a call (#245)"
     with pytest.raises(urllib.error.HTTPError) as denied:
-        _request(mcp["url"], data=json.dumps(initialize).encode(), headers={"Content-Type": "application/json"})
+        _request(
+            client["url"] + "/mcp", data=json.dumps(initialize).encode(), headers={"Content-Type": "application/json"}
+        )
     assert denied.value.code == 401
     client["token_file"].write_text("TEST-rotated-token", encoding="utf-8")
-    assert install_remote.install(client, home)["written"] == [str(patch)]
-    assert "TEST-rotated-token" in patch.read_text(encoding="utf-8")
+    assert install_remote.install(client, home) == {"written": [], "backups": []}
+    assert remote_mcp.forward(client, initialize, remote_client._post)["error"]["code"] == -32000
     with pytest.raises(remote_client.RemoteClientError, match="another Scope Recall entry"):
         install_remote.install({**client, "config": tmp_path / "TEST-different-client.json"}, home)
     local_plan = InstallPlan(
@@ -414,10 +422,63 @@ def test_dsh_remote_install_and_mcp(remote, tmp_path, capsys):
     assert local_rows["mcp-scope-recall"]["config"]["transport"] == "stdio"
 
 
+@pytest.mark.parametrize("remove", [False, True], ids=["migrate", "uninstall"])
+def test_dsh_legacy_http_row_never_leaves_an_auth_backup(tmp_path, remove):
+    client = {
+        "host": "dsh",
+        "url": "http://127.0.0.1:9",
+        "config": tmp_path / "TEST-client.json",
+        "token_file": tmp_path / "TEST-sealed.dpapi",
+        "state_dir": tmp_path / "TEST-state",
+    }
+    client["token_file"].write_bytes(b"opaque synthetic fixture")
+    home = tmp_path / "TEST-dsh"
+    home.mkdir()
+    patch = home / install_dsh.PATCH_FILENAME
+    foreign = {
+        "insert": [
+            {
+                "id": "mcp-TEST-other",
+                "name": install_dsh.MCP_CLIENT,
+                "config": {
+                    "serverName": "TEST-other",
+                    "transport": "streamable-http",
+                    "url": "http://127.0.0.1:9/other-mcp",
+                    "headers": {"X-Test-Header": "independent-fixture"},
+                },
+            }
+        ]
+    }
+    patch.write_text(yaml.safe_dump([foreign]), encoding="utf-8")
+    assert install_remote.install(client, home)["backups"] == []
+    text = patch.read_text(encoding="utf-8")
+    transport = text.index("        transport: stdio")
+    block_end = text.index(install_dsh.END, transport)
+    old_row = (
+        "        transport: streamable-http\n"
+        "        url: http://127.0.0.1:9/mcp\n"
+        "        headers:\n"
+        "          Authorization: Bearer TEST-legacy-fixture\n"
+    )
+    patch.write_text(text[:transport] + old_row + text[block_end:], encoding="utf-8")
+    held = patch.read_bytes()
+    different = {**client, "config": tmp_path / "TEST-other.json"}
+    assert install_remote.install(different, home, remove=True) == {"written": [], "backups": []}
+    assert patch.read_bytes() == held
+
+    report = install_remote.install(client, home, remove=remove)
+    assert report == {"written": [str(patch)], "backups": []}
+    result = patch.read_text(encoding="utf-8")
+    ops = yaml.safe_load(result)
+    assert foreign in ops and install_dsh.upload_off(ops)
+    assert "Authorization:" not in result
+    assert (install_dsh.START in result) is not remove
+    assert install_remote.install(client, home, remove=remove) == {"written": [], "backups": []}
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes; on Windows the profile's ACLs keep the files private")
 def test_a_reinstall_keeps_the_token_bearing_patch_and_its_backup_private(remote, tmp_path, monkeypatch):
-    """The patch's MCP row carries the entry's token.  Written under a umask of 022 a reinstall made it readable by
-    every local account, and the backup of the patch it replaced as well."""
+    """The patch and its backups can contain other managed services' settings and remain private."""
     _root, _home, client, _bodies, _records = remote
     home = tmp_path / "TEST-private-home"
     home.mkdir()
@@ -427,7 +488,9 @@ def test_a_reinstall_keeps_the_token_bearing_patch_and_its_backup_private(remote
     umask = os.umask(0o022)
     try:
         first = install_remote.install(client, home)
-        client["token_file"].write_text("TEST-rotated-token", encoding="utf-8")
+        patch.write_text(
+            patch.read_text(encoding="utf-8").replace("transport: stdio", "transport: stale"), encoding="utf-8"
+        )
         second = install_remote.install(client, home)
     finally:
         os.umask(umask)
@@ -446,7 +509,7 @@ def test_a_reinstall_keeps_the_token_bearing_patch_and_its_backup_private(remote
     assert install_remote.install(client, home)["written"] == []
     assert patch.stat().st_mode & 0o077 == 0 and not stale.exists()
     assert old.stat().st_mode & 0o077 == 0 and old.parent.stat().st_mode & 0o077 == 0
-    # The new token is written only into a file made for it, owner-only from its creation.
+    # The patch is owner-only from its creation.
     opened, real_open = [], os.open
 
     def recording_open(path, flags, mode=0o777, *args, **kwargs):
@@ -454,7 +517,9 @@ def test_a_reinstall_keeps_the_token_bearing_patch_and_its_backup_private(remote
         return real_open(path, flags, mode, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", recording_open)
-    client["token_file"].write_text("TEST-rotated-again", encoding="utf-8")
+    patch.write_text(
+        patch.read_text(encoding="utf-8").replace("transport: stdio", "transport: stale"), encoding="utf-8"
+    )
     assert str(patch) in install_remote.install(client, home)["written"]
     created = [(flags, mode) for name, flags, mode in opened if name == patch.name + ".tmp"]
     assert created and all(flags & os.O_EXCL and mode == 0o600 for flags, mode in created)
@@ -548,6 +613,7 @@ def test_plugin_filters_inline_private_spans_before_spooling(remote, tmp_path):
         "scope-recall resume<private>TEST hidden</private>",
         "scope-recall resume" + " TEST" * 6000,
     ],
+    ids=("inline-private", "oversized"),
 )
 def test_plugin_private_tagged_message_cannot_resume(remote, tmp_path, prompt):
     from scope_recall.adapters.clients.config import load_shared_client
@@ -571,11 +637,7 @@ def test_plugin_private_tagged_message_cannot_resume(remote, tmp_path, prompt):
     assert not result["decisionRejected"]
     assert owner.private_status(session=session)["mode"] == "full"
     assert "TEST hidden" not in "".join(result["diskSnapshots"])
-    if len(prompt) > 20000:
-        prompt_bodies = [
-            body for body in bodies if body.get("payload", {}).get("hook_event_name") == "UserPromptSubmit"
-        ]
-        assert prompt_bodies and prompt_bodies[-1]["payload"]["scope_recall_command_eligible"] is False
+    assert not any(body.get("payload", {}).get("hook_event_name") == "UserPromptSubmit" for body in bodies)
 
 
 @pytest.mark.skipif(not _node_runs(), reason="node 20.6 or later is required")

@@ -218,6 +218,7 @@ _ACK_WORDS = frozenset(
         "alright",
         "all",
         "noted",
+        "recorded",
         "please",
         "do",
         "understood",
@@ -262,6 +263,14 @@ _MAX_DAY_MENTIONS = _TIME_RULES["_MAX_DAY_MENTIONS"]
 _RELATIVE_EN = _TIME_RULES["_RELATIVE_EN"]
 _EN_PARTS_OF_DAY = _TIME_RULES["_EN_PARTS_OF_DAY"]
 _PERIODS = _TIME_RULES["_PERIODS"]
+_CONTEXTUAL_OCCASION = _TIME_RULES["_CONTEXTUAL_OCCASION"]
+
+
+def mentions_contextual_occasion(query: str) -> bool:
+    """Detect a relative occasion that acquires meaning from an event in context."""
+    return _CONTEXTUAL_OCCASION.search(unicodedata.normalize("NFKC", query)) is not None
+
+
 #: Characters an entry's name may be written with or without between its own: spaces, and "的" ("工作机的 Codex").
 _NAME_GAP = r"[\s的]*"
 

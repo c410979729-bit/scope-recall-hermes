@@ -19,11 +19,13 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from scope_recall.core.entry_control import current_account_pin
 from scope_recall.core.file_lock import advisory_file_lock
 from scope_recall.core.private import notice_for_mode, parse_recording_command
 
@@ -70,14 +72,101 @@ AWAY_SECONDS = 60.0
 #: The log of requests that did not get through is kept to about this size (one older copy is kept).
 LOG_BYTES = 256 * 1024
 _SPOOLED = frozenset({"UserPromptSubmit", "Stop", "SessionEnd", "Interrupt"})
+_ACTIVE_SPOOL: ContextVar[Path | None] = ContextVar("scope_recall_active_spool", default=None)
+
+
+@contextmanager
+def _bound_spool(spooled: Path | None):
+    token = _ACTIVE_SPOOL.set(spooled)
+    try:
+        yield
+    finally:
+        _ACTIVE_SPOOL.reset(token)
+
+
 #: The server refused the request itself (malformed, too large): sent again it is refused again, so it is
 #: dropped and said in the log rather than kept at the head of the spool, where it would stop every later flush.
 _REFUSED_FOR_GOOD = frozenset({400, 413})
 _MAX_STDIN = 65536
+_DPAPI_PREFIX = bytes.fromhex("01000000d08c9ddf0115d1118c7a00c04fc297eb")
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
 
 class RemoteClientError(ValueError):
     pass
+
+
+def _dpapi_transform(raw: bytes, entropy: str | None, *, protect: bool) -> bytes:
+    """Seal or unseal bytes under the current Windows account's DPAPI key without UI prompts."""
+    if os.name != "nt":
+        raise OSError("Windows DPAPI token files require Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class _DataBlob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+    in_buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    in_blob = _DataBlob(len(raw), in_buf)
+    out_blob = _DataBlob()
+    ent_ptr = None
+    if entropy is not None:
+        ent_bytes = entropy.encode("utf-8")
+        ent_buf = (ctypes.c_ubyte * len(ent_bytes)).from_buffer_copy(ent_bytes)
+        ent_blob = _DataBlob(len(ent_bytes), ent_buf)
+        ent_ptr = ctypes.byref(ent_blob)
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    try:
+        if protect:
+            crypt32.CryptProtectData.argtypes = [
+                ctypes.POINTER(_DataBlob),
+                wintypes.LPCWSTR,
+                ctypes.POINTER(_DataBlob),
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(_DataBlob),
+            ]
+            crypt32.CryptProtectData.restype = wintypes.BOOL
+            ok = crypt32.CryptProtectData(
+                ctypes.byref(in_blob), None, ent_ptr, None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob)
+            )
+        else:
+            crypt32.CryptUnprotectData.argtypes = [
+                ctypes.POINTER(_DataBlob),
+                ctypes.c_void_p,
+                ctypes.POINTER(_DataBlob),
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(_DataBlob),
+            ]
+            crypt32.CryptUnprotectData.restype = wintypes.BOOL
+            ok = crypt32.CryptUnprotectData(
+                ctypes.byref(in_blob), None, ent_ptr, None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob)
+            )
+        if not ok:
+            raise OSError(ctypes.get_last_error(), "Windows DPAPI token operation failed")
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData) if out_blob.cbData else b""
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
+
+
+def read_token(config: dict[str, Any]) -> str:
+    """Read a plaintext or Windows DPAPI-sealed bearer token file, raising OSError when unreadable."""
+    path: Path = config["token_file"]
+    raw = path.read_bytes()
+    entropy = config.get("token_dpapi_entropy")
+    if entropy is not None or path.suffix.lower() == ".dpapi" or raw.startswith(_DPAPI_PREFIX):
+        raw = _dpapi_transform(raw, entropy, protect=False)
+    try:
+        return raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise OSError("unreadable bearer token encoding") from exc
 
 
 def absolute_path(value: object, field: str) -> Path:
@@ -103,13 +192,19 @@ def load_client_config(path: Path) -> dict[str, Any]:
         or not urllib.parse.urlsplit(url).hostname
     ):
         raise RemoteClientError("client config needs the server's url")
-    return {
+    entropy = raw.get("token_dpapi_entropy")
+    if entropy is not None and (type(entropy) is not str or not entropy):
+        raise RemoteClientError("token_dpapi_entropy must be a non-empty string")
+    result: dict[str, Any] = {
         "url": url.rstrip("/"),
         "host": raw["host"],
         "token_file": absolute_path(raw.get("token_file"), "token_file"),
         "state_dir": absolute_path(raw.get("state_dir"), "state_dir"),
         "config": path,
     }
+    if entropy is not None:
+        result["token_dpapi_entropy"] = entropy
+    return result
 
 
 def _now() -> str:
@@ -178,47 +273,88 @@ def _refused_response(config: dict, event, status: int):
     return {"refused": status}
 
 
+def _checked_hook_body(config, body, event, *, deadline, spooled):
+    """Check the connected request before sending any eligible hook content.
+
+    The cache only decides whether to stage locally. A live verdict is required
+    on the connected path, including when no previous hook saw a private rule.
+    """
+    host = config["host"]
+    if host == "hermes":
+        return body, None
+    if direct_owner_command(body, host):
+        return body, None
+    state = _private_check(config, body, deadline - time.monotonic())
+    if state is None:
+        if spooled is not None and _private_rules(config):
+            spooled.unlink(missing_ok=True)
+        _log(config, f"{event}: private state unverified, not sent")
+        return None, None
+    body, state = eligible_body(body, state, host)
+    blocked = _private_drop(state, event)
+    if (blocked or state["capture_blocked"]) and spooled is not None:
+        spooled.unlink(missing_ok=True)
+    if blocked:
+        _log(config, f"{event}: private mode {state.get('mode')}, not sent")
+        return None, _full_private_notice(state, event)
+    return _recall_only(body, host) if state["capture_blocked"] else body, None
+
+
+def _remaining_transport_time(deadline: float) -> float:
+    """Apply one deadline to connecting, checking privacy and sending the body."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("remote request budget exhausted")
+    return left
+
+
+def _set_socket_timeout(connection: Any, deadline: float) -> None:
+    """Update the underlying socket timeout when the HTTP connection exposes a live socket."""
+    timeout = _remaining_transport_time(deadline)
+    sock = getattr(connection, "sock", None)
+    if sock is not None:
+        sock.settimeout(timeout)
+
+
 def _post(
-    config: dict[str, Any], body: dict[str, Any], timeout: float, *, endpoint: str = "/hook"
+    config: dict[str, Any],
+    body: dict[str, Any],
+    timeout: float,
+    *,
+    endpoint: str = "/hook",
+    spooled: Path | None = None,
 ) -> dict[str, Any] | None:
     """The server's answer, or None when it could not be reached in time or refused.
 
     The connection is opened to the server itself, never through a proxy: HTTP_PROXY and the system proxy
     are for the internet, and one on 127.0.0.1 would take the request away from the private network.
     """
+    until = time.monotonic() + timeout
     event = "mcp" if endpoint == "/mcp" else (body.get("payload") or {}).get("hook_event_name")
     try:
-        token = config["token_file"].read_text(encoding="utf-8").strip()
+        token = read_token(config)
     except OSError as exc:
         _log(config, f"{event}: no token to send ({type(exc).__name__})")
         return None
     url = urllib.parse.urlsplit(config["url"])
     kind = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-    timeout = max(0.2, timeout)
-    until = time.monotonic() + timeout
-    connection = kind(url.hostname, url.port, timeout=min(CONNECT_SECONDS, timeout))
+    connection = None
     try:
+        connection = kind(url.hostname, url.port, timeout=min(CONNECT_SECONDS, _remaining_transport_time(until)))
         try:
             connection.connect()
         except OSError as exc:
             _connection_failed(config, event, exc)
             return None
-        connection.sock.settimeout(max(0.2, until - time.monotonic()))
-        if (
-            endpoint == "/hook"
-            and config["host"] != "hermes"
-            and _private_rules(config)
-            and not direct_owner_command(body, config["host"])
-        ):
-            state = _private_check(config, body, until - time.monotonic())
-            if state is None:
-                return None
-            body, state = eligible_body(body, state, config.get("host"))
-            if _private_drop(state, event):
-                return None
-            if state["capture_blocked"]:
-                body = _recall_only(body, config.get("host"))
+        if endpoint == "/hook":
+            checked_body, notice = _checked_hook_body(
+                config, body, event, deadline=until, spooled=spooled or _ACTIVE_SPOOL.get()
+            )
+            if checked_body is None:
+                return notice
+            body = checked_body
         encoded, encoding_headers = _encoded_request(config, body, endpoint)
+        _set_socket_timeout(connection, until)
         connection.request(
             "POST",
             f"{url.path}{endpoint}",
@@ -230,6 +366,7 @@ def _post(
                 **encoding_headers,
             },
         )
+        _set_socket_timeout(connection, until)
         response = connection.getresponse()
         raw = response.read()
         if response.status in _REFUSED_FOR_GOOD:
@@ -250,7 +387,8 @@ def _post(
         _log(config, f"{event}: no answer in {timeout:.1f} s ({type(exc).__name__})")
         return None
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
     try:
         _away_marker(config).unlink(missing_ok=True)
     except OSError:
@@ -438,28 +576,47 @@ def direct_owner_command(body: dict[str, Any], host: str) -> bool:
 # -- private state before anything is sent -----------------------------------
 
 
-def _private_rules(config: dict[str, Any]) -> bool:
-    """Use ordinary offline queues until the server reports private history."""
+def _cached_private_rules(config: dict[str, Any]) -> bool | None:
+    """Read the cached server private-rule presence boolean, or None when absent or unreadable."""
     try:
         answer = json.loads((config["state_dir"] / "private-rules.json").read_text(encoding="utf-8"))
-        return isinstance(answer, dict) and answer.get("private_rules") is True
     except (OSError, ValueError):
-        return False
+        return None
+    value = answer.get("private_rules") if isinstance(answer, dict) else None
+    return value if type(value) is bool else None
+
+
+def _private_rules(config: dict[str, Any]) -> bool:
+    """Use ordinary offline queues until the server reports private history."""
+    return _cached_private_rules(config) is True
 
 
 def _remember_private_rules(config: dict[str, Any], answer: dict[str, Any]) -> None:
-    """Atomically retain only the latest boolean; readers must never see a partial file."""
+    """Atomically retain only a changed boolean; readers must never see a partial file or leaked temp file."""
     value = answer.get("private_rules")
-    if type(value) is not bool:
+    if type(value) is not bool or _cached_private_rules(config) == value:
         return
     folder = config["state_dir"]
+    pending = folder / f"private-rules.{os.getpid()}.{time.time_ns()}.tmp"
+    target = folder / "private-rules.json"
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        pending = folder / f"private-rules.{os.getpid()}.tmp"
         pending.write_text(json.dumps({"private_rules": value}), encoding="utf-8", newline="\n")
-        os.replace(pending, folder / "private-rules.json")
+        for attempt in range(2):
+            try:
+                os.replace(pending, target)
+                break
+            except PermissionError:
+                if attempt == 1:
+                    raise
+                time.sleep(0.01)
     except OSError as exc:
         _log(config, f"private rule metadata not kept ({type(exc).__name__})")
+    finally:
+        try:
+            pending.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _private_drop(state: dict[str, Any], event: object) -> bool:
@@ -473,11 +630,13 @@ def _private_drop(state: dict[str, Any], event: object) -> bool:
 
 def _private_check(config: dict[str, Any], body: dict[str, Any], timeout: float) -> dict[str, Any] | None:
     """Check all record instants in bounded metadata requests before sending any content."""
-    times = _private_times(body, body.get("observed_at"), config.get("host"))
+    if timeout <= 0:
+        return None
     until = time.monotonic() + timeout
+    times = _private_times(body, body.get("observed_at"), config.get("host"))
     fresh = body.get("fresh_observation") is True or body["payload"].get("fresh_observation") is True
     if fresh and not isinstance(body.get("clock"), dict):
-        calibration = _private_batch(config, body, [], timeout)
+        calibration = _private_batch(config, body, [], until - time.monotonic())
         if calibration is None:
             return None
         body["clock"] = calibration.get("clock")
@@ -583,6 +742,7 @@ def _private_batch(
     answer means the state could not be verified: the caller must not send the
     hook's content.
     """
+    until = time.monotonic() + min(1.0, timeout)
     payload = body.get("payload")
     if not isinstance(payload, dict):
         return None
@@ -594,26 +754,29 @@ def _private_batch(
         "sent_at": body.get("observed_at") or payload.get("calibration_started_at") or _now(),
     }
     try:
-        token = config["token_file"].read_text(encoding="utf-8").strip()
+        token = read_token(config)
     except OSError as exc:
         _log(config, f"{payload.get('hook_event_name')}: no token to send ({type(exc).__name__})")
         return None
     url = urllib.parse.urlsplit(config["url"])
     kind = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-    timeout = max(0.2, min(1.0, timeout))
-    connection = kind(url.hostname, url.port, timeout=timeout)
+    connection = None
     try:
+        connection = kind(url.hostname, url.port, timeout=_remaining_transport_time(until))
         try:
             connection.connect()
         except OSError as exc:
             _connection_failed(config, payload.get("hook_event_name"), exc)
             return None
+        encoded = json.dumps(request, ensure_ascii=False).encode("utf-8")
+        _set_socket_timeout(connection, until)
         connection.request(
             "POST",
             f"{url.path}/private/check",
-            body=json.dumps(request, ensure_ascii=False).encode("utf-8"),
+            body=encoded,
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
         )
+        _set_socket_timeout(connection, until)
         response = connection.getresponse()
         raw = response.read()
         if response.status != 200:
@@ -625,7 +788,8 @@ def _private_batch(
     except (OSError, http.client.HTTPException, ValueError):
         return None
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
     if (
         not isinstance(answer, dict)
         or type(answer.get("capture_blocked")) is not bool
@@ -742,7 +906,8 @@ def _flush_item(config, item: Path, left: float) -> int | None:
     compact = compaction_marker(config, session) if session is not None else None
     if compact is not None:
         kept.update(compacted_at=compact["at"], compaction_seq=compact["ordinal"], compaction_epoch=compact["epoch"])
-    if config["host"] != "hermes" and _private_rules(config):
+    require_private_check = config["host"] != "hermes" and _private_rules(config)
+    if require_private_check:
         state = _private_check(config, kept, min(left, 1.0))
         if state is None:
             return None
@@ -750,7 +915,10 @@ def _flush_item(config, item: Path, left: float) -> int | None:
             item.unlink(missing_ok=True)
             _log(config, f"flush: dropped one kept hook under private mode {state.get('mode')}")
             return 0
-    answer = _post(config, kept, min(left, 30.0))
+    with _bound_spool(item):
+        answer = _post(config, kept, min(left, 30.0))
+    if not item.exists():
+        return 0
     if answer is None or answer.get("retry"):
         return None
     _ack_compaction(config, session, compact, answer)
@@ -871,71 +1039,59 @@ def _send_ordinary(config: dict[str, Any], body: dict[str, Any], until: float, c
     if _server_away(config):
         _log(config, f"{event}: not sent, the server was away less than {AWAY_SECONDS:.0f} s ago")
         return None
-    answer = _post(config, body, until - time.monotonic())
+    with _bound_spool(spooled):
+        answer = _post(config, body, until - time.monotonic())
     if spooled is not None and answer is not None and not answer.get("retry"):
         spooled.unlink(missing_ok=True)
     return answer
 
 
 def _send_checked(config: dict[str, Any], body: dict[str, Any], until: float) -> dict[str, Any] | None:
-    """Send ordinary hooks directly; verify before keeping or sending once private history is known."""
+    """Select the local spool policy; the transport always verifies before sending."""
     with ExitStack() as claims:
         if config["host"] != "antigravity" and not _private_rules(config):
             return _send_ordinary(config, body, until, claims)
         return _send_private(config, body, until, claims)
 
 
+def _full_private_notice(state: dict[str, Any], event: object) -> dict[str, Any] | None:
+    """Return the host notice for a full private prompt without sending its content."""
+    if event == "UserPromptSubmit" and state.get("mode") == "full":
+        return {
+            "result": {
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": notice_for_mode("full") or "",
+                }
+            }
+        }
+    return None
+
+
 def _send_private(config, body, until, claims):
-    """Verify and send a hook while retaining its foreground spool claim."""
+    """Check before keeping a foreground spool copy; the transport checks again before sending."""
     payload = body["payload"]
     event = payload.get("hook_event_name")
     if _server_away(config):
         _log(config, f"{event}: not sent, the server was away less than {AWAY_SECONDS:.0f} s ago")
         return None
-    # The server answers whether these moments are private before any content
-    # leaves this machine. If it cannot answer, no content is kept or sent.
+    if config["host"] != "codex" or event not in _SPOOLED:
+        return _post(config, body, until - time.monotonic())
     state = _private_check(config, body, until - time.monotonic())
     if state is None:
         _log(config, f"{event}: private state unverified, not sent")
         return None
-    body, state = eligible_body(body, state, config.get("host"))
-    payload = body["payload"]
+    body, state = eligible_body(body, state, config["host"])
     if _private_drop(state, event):
         _log(config, f"{event}: private mode {state.get('mode')}, not sent")
-        if event == "UserPromptSubmit" and state.get("mode") == "full":
-            notice = notice_for_mode("full") or ""
-            return {
-                "result": {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": notice}}
-            }
-        return None
+        return _full_private_notice(state, event)
     if state["capture_blocked"]:
-        # Read-only prompts travel only as recall questions, without attachments or a durable spool copy.
-        body = _recall_only(body, config.get("host"))
-        spooled = None
-    else:
-        spooled = (
-            _spool(config, payload, body["observed_at"], clock=body.get("clock"), claims=claims)
-            if config["host"] == "codex" and event in _SPOOLED
-            else None
-        )
-    # Disk I/O and queue preparation can outlive the first decision. Recheck at
-    # the last boundary before content is transmitted, using the original clock.
-    fresh = _private_check(config, body, until - time.monotonic())
-    if fresh is not None:
-        body, fresh = eligible_body(body, fresh, config.get("host"))
-    if fresh is None or _private_drop(fresh, event):
-        if spooled is not None:
-            spooled.unlink(missing_ok=True)
-        return None
-    if fresh["capture_blocked"]:
-        body = _recall_only(body, config.get("host"))
-        if spooled is not None:
-            spooled.unlink(missing_ok=True)
-            spooled = None
-    answer = _post(config, body, until - time.monotonic())
-    if answer is None:
-        return None
-    if spooled is not None and not answer.get("retry"):
+        body = _recall_only(body, config["host"])
+        return _post(config, body, until - time.monotonic())
+    spooled = _spool(config, body["payload"], body["observed_at"], clock=body.get("clock"), claims=claims)
+    with _bound_spool(spooled):
+        answer = _post(config, body, until - time.monotonic())
+    if spooled is not None and answer is not None and not answer.get("retry"):
         spooled.unlink(missing_ok=True)
     return answer
 
@@ -965,19 +1121,39 @@ def make_token(config: dict[str, Any]) -> str:
     path = config["token_file"]
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        pending = path.with_name(path.name + ".tmp")
-        pending.write_text(secrets.token_urlsafe(32), encoding="utf-8")
+        with advisory_file_lock(path.with_name(path.name + ".lock"), timeout_seconds=2.0):
+            if not path.exists():
+                _publish_token(path, config.get("token_dpapi_entropy"))
+    return hashlib.sha256(read_token(config).encode("utf-8")).hexdigest()
+
+
+def _publish_token(path: Path, entropy: str | None) -> None:
+    """Set the creation ACL before a credential reaches disk."""
+    raw = secrets.token_urlsafe(32).encode("utf-8")
+    if entropy is not None or path.suffix.lower() == ".dpapi":
+        raw = _dpapi_transform(raw, entropy, protect=True)
+    pending = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    with pending.open("xb"):
+        pass
+    try:
         if os.name == "nt":
-            user = os.environ.get("USERNAME", "")
+            # The authenticated process identity survives launchers that omit
+            # environment variables or use a different display name.
+            sid = current_account_pin().removeprefix("sid:")
             subprocess.run(
-                ["icacls", str(pending), "/inheritance:r", "/grant:r", f"{user}:F", "*S-1-5-18:F"],
+                ["icacls", str(pending), "/inheritance:r", "/grant:r", f"*{sid}:F", "*S-1-5-18:F"],
                 check=True,
                 capture_output=True,
             )
         else:
             pending.chmod(0o600)
+        with pending.open("wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(pending, path)
-    return hashlib.sha256(path.read_text(encoding="utf-8").strip().encode("utf-8")).hexdigest()
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def _empty_answer(path: object) -> str:

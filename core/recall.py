@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import inspect
+import re
+import sqlite3
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from math import isfinite
+from typing import Any
 
 from ..contracts import ContractError, utc_timestamp
 from . import private
 from .adoption_storage import adopted_source
 from .auto_recall import automatic_recall_route
-from .background_context import background_candidates, current_task_candidate
+from .background_context import _conditions_apply, background_candidates, current_task_candidate
+from .capture_filters import without_private
 from .claim_storage import parse_source_ref
 from .claims import canonical_time
 from .coverage import note_truncation
@@ -16,42 +23,87 @@ from .deadline import current_request_deadline, using_request_deadline
 from .duplicate_collapse import DistinctContent, note_duplicates
 from .events import lexical_terms
 from .model_content import withhold_secret_items
-from .recall_budget import estimate_tokens, event_admission_order, release_reserve_seconds
+from .recall_budget import (
+    RerankedCandidate,
+    estimate_tokens,
+    event_admission_order,
+    release_reserve_seconds,
+    rerank_fallback,
+)
 from .recall_channels import CLAIM_CANDIDATES as CLAIM_CANDIDATES
 from .recall_channels import DATED_CANDIDATES as DATED_CANDIDATES
 from .recall_channels import SCOPED_CANDIDATES as SCOPED_CANDIDATES
 from .recall_channels import SCOPED_WEIGHT as SCOPED_WEIGHT
-from .recall_channels import ChannelBudget, RecallChannels, _corpus_term_stats
+from .recall_channels import (
+    ChannelBudget,
+    RecallChannels,
+    _corpus_term_stats,
+    _matched_statement_terms,
+    candidate_sql_cutoff,
+    candidate_sql_interrupted,
+)
 from .recall_channels import RetrievalClock as RetrievalClock
+from .recall_confirmation import (
+    MAX_AUTO_NEIGHBORS_PER_SEED,
+    apply_event_proximity_weights,
+    select_auto_expansion_seeds,
+)
 from .recall_diagnostics import RecallTimings
+from .recall_gatekeeper import (
+    GatekeeperCandidate,
+    GatekeeperPort,
+    GatekeeperRequest,
+    GatekeeperVerdict,
+    candidate_score_key,
+    gatekeeper_text_view,
+    neutral_provenance_header,
+    scrub_for_external_gatekeeper,
+    to_clue_object,
+)
 from .recall_needs import (
     CHOICE_MARKERS,
     Answers,
+    _resumes,
     answering,
+    asks_to_resume,
     directed_followup_query,
     evidence_roots,
     mentions,
     statement_text,
     unmet_needs,
 )
-from .recall_overflow import visible_query_pairs
+from .recall_overflow import query_evidence_roots, visible_evidence, visible_query_object, visible_query_pairs
 from .recall_policy import (
     BUILTIN_VECTOR_THRESHOLD,
+    MATURE_CORPUS_SIZE,
     VECTOR_SCORE_TOLERANCE,
     RecallPolicy,
+    asked_terms,
     asks_without_answering,
+    code_identifiers,
+    ends_asking,
+    hard_identifiers,
     identifiers_compatible,
+    is_deferral_stub,
+    is_memory_diagnostic_meta,
     meaningful_query_terms,
     query_has_specific_anchor,
+    query_term_information,
     rrf_score,
     same_message,
 )
-from .recall_restatement import has_conversation_summaries, prefer_originals, repeated_report_claims
+from .recall_restatement import (
+    has_conversation_summaries,
+    is_conversation_summary,
+    prefer_originals,
+    repeated_report_claims,
+)
 from .recall_scope import asks_what_held_before, asks_what_was_said, query_scope, query_time
-from .recall_trace import note_candidate, note_removed, snapshot
+from .recall_trace import note_candidate, note_gatekeeper, note_removed, snapshot
 from .retrieval import (
     CandidateRef,
     CollectionQuery,
+    NativeContextBoundary,
     RetrievalResult,
     RetrievedObject,
     SearchContext,
@@ -62,6 +114,33 @@ from .retrieval import (
 )
 from .retrieval_hydration import conflicting_record, note_superseded_evidence, replacements
 from .retrieval_storage import CollectionPage, RetrievalStorage
+from .source_qualification import AUTHORITY_QUESTION, is_transient_request
+from .vector_failure import note_gatekeeper_trace
+
+#: Maximum candidates sent into the single batch semantic gatekeeper slot.
+MAX_GATEKEEPER_CANDIDATES = 12
+# Summary review reserves time for rehydrating originals in two release snapshots.
+_SUMMARY_REVIEW_MIN = 16
+#: Maximum cross-session unexpanded clue entries retained in model-free fallback.
+MAX_FALLBACK_CLUES = 4
+# Fallback reasons where no active scoring backend is runnable by configuration or policy.
+# Transient failures (timeouts, budget exhaustion, endpoint restarts) are excluded so
+# unreranked cross-session records are never injected when a configured gatekeeper fails.
+_MODEL_FREE_FALLBACK_REASONS = frozenset(
+    {
+        "no_gatekeeper",
+        "clue_only",
+        "backend_unavailable",
+        "paid_gatekeeper_disallowed",
+        "paid_llm_disallowed",
+        "uncalibrated_reranker",
+        "no_candidates",
+    }
+)
+#: Minimum remaining budget (seconds) required before calling a model gatekeeper.
+MIN_GATEKEEPER_BUDGET_SECONDS = 0.05
+#: Maximum budget (seconds) granted to one batch gatekeeper evaluation.
+MAX_GATEKEEPER_BUDGET_SECONDS = 2.2
 
 
 def _excluded_relation_source(tx, context, seed, candidate):
@@ -109,16 +188,31 @@ def _in_context(tx, obj: RetrievedObject, context: SearchContext) -> bool:
     """Whether everything ``obj`` stands on is this session's own and was said since ``context.in_context_since``,
     so that the asking host's model still holds it word for word.  Anything else is not: an item without evidence,
     one with any evidence of another session, from before that moment, or that cannot be read."""
-    if not obj.evidence_refs or context.in_context_since is None:
+    boundary = context.in_context_since
+    if not obj.evidence_refs or boundary is None:
         return False
     session = context.trusted_context.session_id
     for ref in obj.evidence_refs:
         try:
             source = tx.source(*parse_source_ref(ref))
-            said = utc_timestamp(source.event.get("occurred_at")) if source is not None else None
+            if source is None or source.session_id != session:
+                return False
+            if isinstance(boundary, NativeContextBoundary):
+                if boundary.original is None:
+                    return False
+                native = source.event.get("native_occurred_at")
+                if native is not None:
+                    if utc_timestamp(native) < boundary.original:
+                        return False
+                else:
+                    said = utc_timestamp(source.event.get("occurred_at"))
+                    if boundary.legacy_since is None or said is None or said < boundary.legacy_since:
+                        return False
+            else:
+                said = utc_timestamp(source.event.get("occurred_at"))
+                if said is None or said < boundary:
+                    return False
         except ContractError:
-            return False
-        if source is None or source.session_id != session or said is None or said < context.in_context_since:
             return False
     return True
 
@@ -184,6 +278,33 @@ def _weighed_by_time(
 RELATION_WEIGHT = 0.5
 
 
+def _takes_now(fn) -> bool:
+    """Whether ``fn`` accepts a ``now`` keyword parameter."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "now" in params or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
+def _code_records_first(
+    pairs: list[tuple[CandidateRef, RetrievedObject]], context: SearchContext
+) -> list[tuple[CandidateRef, RetrievedObject]]:
+    """Promote automatic raw records matching all explicit code identifiers ahead of partial/other events."""
+    q_codes = code_identifiers(context.query)
+    if not (context.automatic_injection and q_codes) or len(pairs) <= 1:
+        return pairs
+    full: list[tuple[CandidateRef, RetrievedObject]] = []
+    rest: list[tuple[CandidateRef, RetrievedObject]] = []
+    for pair in pairs:
+        candidate, obj = pair
+        if candidate.source == "exact_ref" or (obj.kind == "event" and q_codes.issubset(code_identifiers(obj.content))):
+            full.append(pair)
+        else:
+            rest.append(pair)
+    return full + rest if full and rest else pairs
+
+
 @dataclass
 class _Aside:
     """What hydration sets aside rather than delivers (``RetrievalPipeline._hydrate_admit``): older copies of the
@@ -217,19 +338,18 @@ def _ephemeral_auto_event(
         and candidate.source != "exact_ref"
         and obj.kind == "event"
         and context.scope is None
-        and context.time is None
         and remaining > 0
     ):
         return False
-    base = policy.vector_threshold if policy.vector_threshold is not None else BUILTIN_VECTOR_THRESHOLD
-    vscore = candidate.vector_score if isinstance(candidate.vector_score, (int, float)) else None
+    q_codes = code_identifiers(question)
+    non_dialog = obj.origin in {"tool_observation", "host_generated", "origin_unknown", "memory_reinjection"}
+    if q_codes and q_codes.issubset(code_identifiers(obj.content)) and (not non_dialog or len(q_codes) >= 2):
+        return False
     if (
-        candidate.source == "vector"
-        and vscore is not None
-        and vscore + VECTOR_SCORE_TOLERANCE >= base + 0.10
-        and obj.origin == "assistant_visible"
-        and len(obj.content) >= 60
-    ):
+        non_dialog or (obj.origin == "assistant_visible" and is_memory_diagnostic_meta(obj.content, query=question))
+    ) and not _is_same_session_candidate(tx, candidate, obj, context):
+        return True
+    if context.time is not None:
         return False
     checker = getattr(storage_reader, "consolidated_ungrounded_event", None)
     if not callable(checker):
@@ -238,7 +358,177 @@ def _ephemeral_auto_event(
     if freqs is None:
         return False
     anchored = query_has_specific_anchor(question, freqs, corpus_size)
+    base = policy.vector_threshold if policy.vector_threshold is not None else BUILTIN_VECTOR_THRESHOLD
+    vscore = candidate.vector_score if isinstance(candidate.vector_score, (int, float)) else None
+    if (
+        anchored
+        and candidate.source == "vector"
+        and vscore is not None
+        and vscore + VECTOR_SCORE_TOLERANCE >= base + 0.10
+        and obj.origin == "assistant_visible"
+    ):
+        return False
     return bool(checker(tx, candidate, context, query_anchored=anchored, corpus_size=corpus_size))
+
+
+def _lexical_seed_focus(tx, query: str, *, remaining: float) -> set[str]:
+    """Focus terms used to confirm claims expanded out of weaker lexical event seeds."""
+    focus = set(asked_terms(query) or meaningful_query_terms(query))
+    if focus and hasattr(tx, "_cache"):
+        freqs, corpus_size = _corpus_term_stats(tx, query, remaining=remaining)
+        if freqs is not None and corpus_size >= MATURE_CORPUS_SIZE:
+            _, specific, _ = query_term_information(focus, query, freqs, corpus_size)
+            if specific:
+                return specific
+    return focus
+
+
+@dataclass(frozen=True)
+class _SelectInput:
+    """Ranked evidence and a gatekeeper batch prepared in the retrieval snapshot."""
+
+    pool: list[tuple[CandidateRef, RetrievedObject]]
+    distinct: DistinctContent
+    overflow: tuple[CandidateRef, ...]
+    fallback_full: frozenset[tuple[str, str, int]]
+    request: GatekeeperRequest | None
+    evidence_roots: frozenset[tuple[str, int]]
+    same_session: frozenset[tuple[str, str, int]] = frozenset()
+
+
+@dataclass(frozen=True)
+class _SelectOutput:
+    ranked: list[tuple[CandidateRef, RetrievedObject]]
+    query_items: tuple[RetrievedObject, ...]
+    overflow: tuple[CandidateRef, ...]
+    query_keys: frozenset[tuple[str, str, int]] = frozenset()
+    clue_keys: frozenset[tuple[str, str, int]] = frozenset()
+    gate_decided_empty: bool = False
+    gatekeeper_backend: str | None = None
+
+
+def _summary_review_window(
+    ranked: list[tuple[CandidateRef, RetrievedObject]], *, limit: int, leading: int
+) -> list[tuple[CandidateRef, RetrievedObject]]:
+    """Reserve part of the release window for cited originals of leading summaries."""
+    if len(ranked) <= limit:
+        return ranked
+    prefix = ranked[: min(limit, leading)]
+    cited = {ref for _, obj in prefix if is_conversation_summary(obj) for ref in obj.evidence_refs}
+    originals, alternatives = [], []
+    for index in range(len(prefix), len(ranked)):
+        candidate, _ = ranked[index]
+        if candidate.kind == "event" and f"{candidate.ref}@{candidate.revision}" in cited:
+            originals.append(index)
+        else:
+            alternatives.append(index)
+    retained = sorted((originals + alternatives)[: limit - len(prefix)])
+    # The compiler needs both alternatives and their input order for its own selection.
+    return [*prefix, *(ranked[index] for index in retained)]
+
+
+def _is_same_session_candidate(tx: Any, candidate: CandidateRef, obj: RetrievedObject, context: SearchContext) -> bool:
+    if candidate.source == "recent_raw":
+        return True
+    if obj.kind == "event" and hasattr(tx, "source"):
+        src = tx.source(obj.ref, obj.revision)
+        return src is not None and src.session_id == context.trusted_context.session_id
+    return False
+
+
+_BARE_ACTION_REQUEST = re.compile(
+    r"(?:^\s*(?:请|帮我|替我|给我|麻烦)(?:只读)?(?:查|看|核对|确认|检索|检查|测试|定位|找)(?:一?下|一?查|一?看)?)"
+    r"|(?:^\s*(?:测试[，,：:\s]+)?(?:请|帮我|替我|给我|麻烦)?(?:联网)?(?:搜索|搜)(?:一?下|一?搜)?)"
+    r"|(?:^\s*(?:你去|去一趟|去|先)?(?:查下|查一?下|查一?查|看下|看一?下|看一?看|核对一?下|"
+    r"定位一?下|检查一?下|确认一?下|找一?下|找下|找一?找|登进|试一?下|试下))"
+    r"|(?:^\s*(?:你去|去一趟)[^。！？!?\n]{1,48}(?:，|,)\s*(?:(?:帮我|替我|给我|先)?(?:查|看|找|定位|检查|确认|核对)|[^。！？!?\n]*(?:好像|是不是|连不通|打不开|挂了)))"
+    r"|(?:(?:帮我|替我|给我|麻烦|请你?)(?:查下|查一?下|查一?查|看下|看一?下|看一?看|核对一?下|定位一?下|"
+    r"检查一?下|确认一?下|找一?下|找下|找一?找|试一?下|试下)\s*[。！!？?~～]*$)"
+)
+
+
+def _unmatched_auto_claim_condition(obj: RetrievedObject, context: SearchContext) -> bool:
+    """Whether an ambient preference/constraint claim carries explicit conditions that do not match."""
+    if not (context.automatic_injection and obj.kind == "claim" and context.scope is None):
+        return False
+    payload = optional_json(dict(obj.metadata).get("payload_json")) or optional_json(obj.content)
+    if not isinstance(payload, dict) or payload.get("kind") not in {"preference", "constraint"}:
+        return False
+    conditions = payload.get("conditions")
+    return isinstance(conditions, list) and bool(conditions) and not _conditions_apply(conditions, context)
+
+
+def _is_bare_prompt(text: str) -> bool:
+    """Whether a short user message only asks or dispatches an action without stating durable facts."""
+    if asks_without_answering(text) or is_transient_request(text):
+        return True
+    stripped = text.strip()
+    return 0 < len(stripped) <= 120 and "。" not in stripped[:-1] and bool(_BARE_ACTION_REQUEST.search(stripped))
+
+
+def _seeks_turn_reply(text: str) -> bool:
+    """Whether a human turn asks a question or dispatches an action whose answer lives in the reply."""
+    return _is_bare_prompt(text) or ends_asking(text) or AUTHORITY_QUESTION.search(text) is not None
+
+
+_is_ack_stub = is_deferral_stub
+
+
+def _calibrated_relevance(score: float, obj: RetrievedObject, *, same_session: bool) -> float:
+    """Adjust close scores only after raw relevance establishes a potential match."""
+    if score < 0.30:
+        return score
+    current_record = (
+        obj.kind in {"claim", "procedure", "episode"}
+        and obj.temporal_status == "current"
+        and dict(obj.metadata).get("state") in {"active", None}
+    )
+    assertive_human = obj.kind == "event" and obj.origin == "human_direct" and not _is_bare_prompt(obj.content)
+    unpaired_retelling = (
+        obj.kind == "event" and obj.origin == "assistant_visible" and "turn_prompt" not in dict(obj.metadata)
+    )
+    authority = 0.03 if current_record else (0.025 if assertive_human else (-0.01 if unpaired_retelling else 0.0))
+    return score + authority + (0.02 if same_session else 0.0)
+
+
+def _inherit_turn_signals(reply: CandidateRef, prompt: CandidateRef, *, in_pool: bool) -> CandidateRef:
+    """Keep the strongest per-channel signals when an answer already has its own retrieval path."""
+    if not in_pool:
+        return replace(reply, fusion_score=prompt.fusion_score, matched_query_terms=prompt.matched_query_terms)
+    vector_scores = (score for score in (reply.vector_score, prompt.vector_score) if score is not None)
+    matched_terms = (*(reply.matched_query_terms or ()), *(prompt.matched_query_terms or ()))
+    return replace(
+        reply,
+        fusion_score=max(reply.fusion_score, prompt.fusion_score),
+        matched_query_terms=tuple(dict.fromkeys(matched_terms)),
+        vector_score=max(vector_scores, default=None),
+    )
+
+
+def _rerank_pairs(pairs, verdict, same_session, *, scored_keys):
+    """Carry raw relevance and the calibrated ranking through both budget passes."""
+    scores = {key: score for key, score in verdict.scores if type(score) in (int, float) and isfinite(score)}
+    if not scores:
+        return pairs
+    reranked = []
+    for candidate, obj in pairs:
+        score = None
+        if candidate.key in scored_keys:
+            legacy_key = f"{candidate.ref}@{candidate.revision}"
+            score = scores.get(candidate_score_key(candidate.key), scores.get(legacy_key))
+        fusion = 0.0 if score is None else _calibrated_relevance(score, obj, same_session=candidate.key in same_session)
+        reranked.append((RerankedCandidate(**{**vars(candidate), "fusion_score": fusion}, rerank_score=score), obj))
+    if all(candidate.rerank_score is None for candidate, _ in reranked):
+        return pairs
+    return sorted(
+        reranked,
+        key=lambda pair: (
+            pair[0].source != "exact_ref",
+            rerank_fallback(pair[0]),
+            pair[0].rerank_score is None,
+            -pair[0].fusion_score,
+        ),
+    )
 
 
 class RetrievalPipeline(RecallChannels):
@@ -268,9 +558,9 @@ class RetrievalPipeline(RecallChannels):
             note_candidate(candidate, rejection_reason(tx, candidate, context))
             return None
         if context.automatic_injection:
-            from .session_brief import already_injected
+            from .session_brief import recall_already_injected
 
-            if already_injected(tx, candidate.kind, candidate.ref, candidate.revision):
+            if recall_already_injected(tx, context, candidate):
                 return None
         # The current message already supplies this text. Older copies add no
         # information to automatic context and can crowd out its actual evidence.
@@ -290,7 +580,8 @@ class RetrievalPipeline(RecallChannels):
                 "identifier_mismatch"
                 if not _identifiers_match(tx, candidate, context, obj, question)
                 else "threshold"
-                if _ephemeral_auto_event(
+                if _unmatched_auto_claim_condition(obj, context)
+                or _ephemeral_auto_event(
                     self.storage_reader,
                     tx,
                     candidate,
@@ -368,7 +659,11 @@ class RetrievalPipeline(RecallChannels):
         # Echoes lead only to their turn: over repeated real questions, 42 of
         # 46 otherwise missed answers were reached only through such a copy.
         turn_bound = max(1, context.limits.relation_objects // 2)
+        visible_until = min(context.now, context.as_of) if context.as_of is not None else context.now
+        pass_now = _takes_now(turn_replies)
         echo_keys = {candidate.key for candidate in echoes}
+        strict_resolve = getattr(self.storage_reader, "turn_resolution_reply", None)
+        query_focus = set(meaningful_query_terms(context.query))
         turn_at = {}
         inspected = 0
         for seed in sorted((*seeds, *echoes), key=lambda item: (-item.fusion_score, item.key)):
@@ -377,7 +672,15 @@ class RetrievalPipeline(RecallChannels):
             # A seed without replies still costs its bounded turn lookups.
             if self._remaining(context) <= 0:
                 return inspected, True
-            for candidate in turn_replies(tx, seed):
+            replies = turn_replies(tx, seed, now=visible_until) if pass_now else turn_replies(tx, seed)
+            strict_empty = (
+                context.mode in {"auto", "current"}
+                and seed.key not in echo_keys
+                and callable(strict_resolve)
+                and bool(replies)
+                and strict_resolve(tx, seed, now=visible_until) is None
+            )
+            for candidate in replies:
                 if inspected >= turn_bound:
                     break
                 if self._remaining(context) <= 0:
@@ -394,25 +697,90 @@ class RetrievalPipeline(RecallChannels):
                     continue
                 if candidate.key in seen:
                     continue
-                seen.add(candidate.key)
                 if f"{candidate.ref}@{candidate.revision}" in context.current_source_refs:
+                    seen.add(candidate.key)
                     continue
-                if self._hydrate_admit(tx, candidate, context) is None:
+                admitted_obj = self._hydrate_admit(tx, candidate, context)
+                if admitted_obj is None:
+                    seen.add(candidate.key)
                     continue
+                if strict_empty and query_focus and not query_focus.intersection(lexical_terms(admitted_obj.content)):
+                    continue
+                seen.add(candidate.key)
                 turn_at[candidate.key] = len(candidates)
                 candidates.append(replace(candidate, fusion_score=score))
         return inspected, False
 
-    def _related_candidate(self, tx, context, seed, candidate):
+    def _related_candidate(
+        self, tx, context, seed, candidate, *, held_keys: frozenset[tuple[str, str, int]] = frozenset()
+    ):
         """Weight an accessible neighbor. Held evidence can lead to another hop without being displayed."""
         aside = _Aside()
-        visible = self._hydrate_admit(tx, candidate, context, aside=aside) is not None
+        obj = self._hydrate_admit(tx, candidate, context, aside=aside)
+        visible = obj is not None
         if not visible and not aside.held:
             return None
+        if (
+            context.automatic_injection
+            and context.scope is None
+            and context.time is None
+            and obj is not None
+            and seed.kind == "event"
+            and seed.key not in held_keys
+            and candidate.kind in {"claim", "procedure"}
+        ):
+            if is_conversation_summary(obj) and not asks_what_was_said(context.query):
+                return None
+            if seed.source == "lexical" and seed.rank > 6:
+                focus = _lexical_seed_focus(tx, context.query, remaining=self._remaining(context))
+                if focus and not focus.intersection(_matched_statement_terms(context.query, obj)):
+                    return None
         score = rrf_score((candidate.rank + 1,), k=self.policy.rrf_k)
         if seed.fusion_score > 0:
             score = min(score, seed.fusion_score)
         return replace(candidate, fusion_score=score * self.RELATION_WEIGHT), visible
+
+    def _expand_relation_seed(
+        self,
+        tx,
+        context: SearchContext,
+        seed: CandidateRef,
+        *,
+        seen: set[tuple[str, str, int]],
+        frontiers: tuple[list[CandidateRef], list[CandidateRef], list[CandidateRef]],
+        held_keys: frozenset[tuple[str, str, int]],
+        counters: dict[str, int],
+    ) -> str | None:
+        """Expand one seed up to the global object bound and per-seed auto neighbor cap."""
+        next_frontier, held_next, all_candidates = frontiers
+        neighbor_cap = MAX_AUTO_NEIGHBORS_PER_SEED if context.automatic_injection else None
+        per_seed = 0
+        limit = context.limits.relation_objects - counters["inspected"]
+        for candidate in self.storage_reader.related(tx, seed, limit=limit):
+            counters["inspected"] += 1
+            bound_reached = counters["inspected"] >= context.limits.relation_objects
+            if self._remaining(context) <= 0:
+                return "deadline_exceeded_relation"
+            if candidate.key in seen:
+                if bound_reached:
+                    return "relation_bound_reached"
+                continue
+            seen.add(candidate.key)
+            if not _excluded_relation_source(tx, context, seed, candidate):
+                related = self._related_candidate(tx, context, seed, candidate, held_keys=held_keys)
+                if related is not None:
+                    weighted, visible = related
+                    next_frontier.append(weighted)
+                    if visible:
+                        all_candidates.append(weighted)
+                    else:
+                        held_next.append(weighted)
+                    per_seed += 1
+            if bound_reached:
+                return "relation_bound_reached"
+            if neighbor_cap is not None and per_seed >= neighbor_cap:
+                break
+        return None
 
     def _expand(
         self,
@@ -422,17 +790,15 @@ class RetrievalPipeline(RecallChannels):
         gaps: list[str],
         *,
         echoes: tuple[CandidateRef, ...] = (),
+        held_keys: frozenset[tuple[str, str, int]] = frozenset(),
+        extra_seen: frozenset[tuple[str, str, int]] = frozenset(),
     ) -> tuple[CandidateRef, ...]:
-        """Bounded relation hops out of the seeds; every inspected object counts.
-
-        ``echoes`` are older copies of the current message (``_hydrate_admit``): each leads to the replies of its turn
-        like a seed, and to nothing else.  What the latest copy was told is raised once hydrated (``_raise_echo_turn``).
-        """
+        """Bounded relation hops; delivered automatic seeds stop at one hop while held seeds traverse context."""
         limits = context.limits
         if limits.relation_hops == 0 or limits.relation_objects == 0:
             return seeds
         all_candidates = list(seeds)
-        seen = {candidate.key for candidate in (*seeds, *echoes)}
+        seen = {candidate.key for candidate in (*seeds, *echoes)} | set(extra_seen)
         frontier = list(seeds)
 
         def stopped(gap: str) -> tuple[CandidateRef, ...]:
@@ -443,36 +809,28 @@ class RetrievalPipeline(RecallChannels):
         if expired:
             return stopped("deadline_exceeded_relation")
 
-        for _hop in range(limits.relation_hops):
+        counters = {"inspected": inspected}
+        for hop in range(limits.relation_hops):
             next_frontier: list[CandidateRef] = []
-            # The shared object bound is spent best seed first.  In key order it
-            # would go to whichever refs sort lowest, often a weak match's claims.
+            held_next: list[CandidateRef] = []
             for seed in sorted(frontier, key=lambda item: (-item.fusion_score, item.key)):
-                if inspected >= limits.relation_objects:
+                if counters["inspected"] >= limits.relation_objects:
                     return stopped("relation_bound_reached")
                 if self._remaining(context) <= 0:
                     return stopped("deadline_exceeded_relation")
-                for candidate in self.storage_reader.related(tx, seed, limit=limits.relation_objects - inspected):
-                    inspected += 1
-                    bound_reached = inspected >= limits.relation_objects
-                    if self._remaining(context) <= 0:
-                        return stopped("deadline_exceeded_relation")
-                    if candidate.key in seen:
-                        if bound_reached:
-                            return stopped("relation_bound_reached")
-                        continue
-                    seen.add(candidate.key)
-                    if _excluded_relation_source(tx, context, seed, candidate):
-                        continue
-                    related = self._related_candidate(tx, context, seed, candidate)
-                    if related is not None:
-                        weighted, visible = related
-                        next_frontier.append(weighted)
-                        if visible:
-                            all_candidates.append(weighted)
-                    if bound_reached:
-                        return stopped("relation_bound_reached")
-            frontier = next_frontier
+                gap = self._expand_relation_seed(
+                    tx,
+                    context,
+                    seed,
+                    seen=seen,
+                    frontiers=(next_frontier, held_next, all_candidates),
+                    held_keys=held_keys,
+                    counters=counters,
+                )
+                if gap is not None:
+                    return stopped(gap)
+            # In automatic mode, delivered items stop at hop 0; only nodes held by model context continue.
+            frontier = held_next if context.automatic_injection and hop == 0 else next_frontier
             if not frontier:
                 break
         return tuple(all_candidates)
@@ -483,17 +841,29 @@ class RetrievalPipeline(RecallChannels):
         self, hydrated: list[tuple[CandidateRef, RetrievedObject]], context: SearchContext | None = None, *, tx=None
     ) -> list[tuple[CandidateRef, RetrievedObject]]:
         context_only: set[tuple[str, str, int]] = set()
-        if context is not None and context.mode in {"auto", "current"}:
-            # A bare question, and a reply restating what a recall tool returned
-            # in its turn, are context, not evidence.  The weight goes on the
-            # candidate itself: budget admission re-sorts on fusion score, and a
-            # short question would otherwise win its place back there.
+        unscoped_history = (
+            context is not None
+            and context.mode == "history"
+            and context.scope is None
+            and context.time is None
+            and not asks_what_was_said(context.query)
+            and not asks_what_held_before(context.query)
+        )
+        if context is not None and (context.mode in {"auto", "current"} or unscoped_history):
+            # A bare question, an interim deferral stub, and a reply restating
+            # what a recall tool returned in its turn are context, not evidence.
+            # The weight goes on the candidate itself: budget admission re-sorts
+            # on fusion score, and a short question would otherwise win back.
             context_only = {
                 candidate.key
                 for candidate, obj in hydrated
                 if obj.kind == "event"
                 and candidate.source != "exact_ref"
-                and (asks_without_answering(obj.content) or dict(obj.metadata).get("recall_echo") == "true")
+                and (
+                    _is_bare_prompt(obj.content)
+                    or (obj.origin == "assistant_visible" and _is_ack_stub(obj.content))
+                    or dict(obj.metadata).get("recall_echo") == "true"
+                )
             }
             hydrated = [
                 (replace(candidate, fusion_score=candidate.fusion_score * CONTEXT_ONLY_WEIGHT), obj)
@@ -521,11 +891,16 @@ class RetrievalPipeline(RecallChannels):
         query_terms = set(meaningful_query_terms(self._admission_query(context)))
         if not query_terms:
             return ranked
-        indexed = (
-            self.storage_reader.source_term_matches(tx, ranked, tuple(sorted(query_terms)))
-            if tx is not None and isinstance(self.storage_reader, RetrievalStorage)
-            else {}
-        )
+        if tx is not None and isinstance(self.storage_reader, RetrievalStorage):
+            try:
+                with candidate_sql_cutoff(tx, lambda: self._remaining(context) <= 0):
+                    indexed = self.storage_reader.source_term_matches(tx, ranked, tuple(sorted(query_terms)))
+            except sqlite3.OperationalError as exc:
+                if not candidate_sql_interrupted(exc):
+                    raise
+                indexed = {}
+        else:
+            indexed = {}
         matched = {
             candidate.key: (
                 indexed[candidate.key]
@@ -559,10 +934,11 @@ class RetrievalPipeline(RecallChannels):
             # An earlier question or a restating reply covers the query's words
             # by construction, so its coverage bonus is weighted like its fusion.
             weight = CONTEXT_ONLY_WEIGHT if candidate.key in context_only else 1.0
+            rel_weight = 0.0 if context.automatic_injection else 0.008 * relevance
             return (
                 candidate.source == "exact_ref",
                 fusion_caps.get(candidate.key, candidate.fusion_score)
-                + weight * (0.008 * relevance + 0.008 * additional)
+                + weight * (rel_weight + 0.008 * additional)
                 - 0.006 * repeated,
             )
 
@@ -583,22 +959,26 @@ class RetrievalPipeline(RecallChannels):
         gaps: list[str] | None = None,
         *,
         context: SearchContext | None = None,
+        clues: dict[tuple[str, str, int], RetrievedObject] | None = None,
     ) -> list[tuple[CandidateRef, RetrievedObject]]:
         """Scan only candidates that can take a slot; withheld items consume no budget.
 
+        Size-aware ranking still sees the original evidence. Admission charges the delivered projection.
         Admitted ordinary hits survive a collection deadline. The optional oversized fallback uses only time left.
         """
         gaps = [] if gaps is None else gaps
         kept: list[tuple[CandidateRef, RetrievedObject]] = []
         oversized: list[tuple[CandidateRef, RetrievedObject]] = []
         total_tokens = 0
-        for candidate, item in event_admission_order(ranked, limits):
+        for candidate, original in event_admission_order(ranked, limits):
             if len(kept) >= limits.max_items:
                 break
-            tokens = estimate_tokens(getattr(item, "content", ""))
+            item = clues.get(candidate.key, original) if clues else original
+            tokens = estimate_tokens(item.content)
             if tokens > limits.budget_tokens:
                 # Never charge an undeliverable item against all later hits.
-                oversized.append((candidate, item))
+                if clues is None or candidate.key not in clues:
+                    oversized.append((candidate, item))
                 continue
             if kept and total_tokens + tokens > limits.budget_tokens:
                 # One large candidate must not starve smaller useful evidence
@@ -626,6 +1006,7 @@ class RetrievalPipeline(RecallChannels):
     # -- the search itself ----------------------------------------------------
 
     def search(self, context: SearchContext) -> RetrievalResult:
+        """Retrieve evidence within the deadline, fencing private requests before provider work."""
         if not isinstance(context, SearchContext):
             raise ContractError("INPUT_INVALID", "search_context")
         limits = effective_limits(context)
@@ -661,73 +1042,121 @@ class RetrievalPipeline(RecallChannels):
             with self.storage.read(
                 working.trusted_context, remaining_seconds=max(self._remaining(working), 0.001)
             ) as tx:
+                mode, private_marker = private.recall_state(tx, working.trusted_context, self._policy_now())
+                if mode == "full":
+                    return _empty_result(working, "private_mode:full")
                 working = replace(working, current_source_refs=current_prompt_refs(tx, working.current_source_refs))
                 snapshot(tx, working)
                 epoch = self.storage_reader.epoch(tx)
-                if working.automatic_injection and not working.focus_refs:
-                    route = automatic_recall_route(
-                        working.query,
-                        tx=tx,
-                        context=working.trusted_context,
-                        current_source_refs=working.current_source_refs,
-                        deadline=working.deadline,
-                        clock=self.clock,
+                route = self._automatic_route(tx, working)
+                if route == "current_task_only":
+                    task = current_task_candidate(tx, working, self.storage_reader, self.clock, project_only=True)
+                    if task is None:
+                        empty = _empty_result(working, "auto_recall_skipped:unanchored_followup")
+                        return replace(empty, unmet_needs=unmet_needs(working.query, ()))
+                    hydrated, seed_count = [(replace(task[0], source="relation"), task[1])], 1
+                elif route is not None:
+                    return _empty_result(working, f"auto_recall_skipped:{route}")
+                else:
+                    hydrated, seed_count, working = self._collect_hydrated(
+                        tx, working, gaps, timings=timings, release_deadline=release_deadline
                     )
-                    if route == "current_task_only":
-                        task = current_task_candidate(tx, working, self.storage_reader, self.clock, project_only=True)
-                        if task is None:
-                            # The host can ask which task to resume without sending a broad vector query.
-                            empty = _empty_result(working, "auto_recall_skipped:unanchored_followup")
-                            return replace(empty, unmet_needs=unmet_needs(working.query, ()))
-                        # A unique grounded task is the only evidence the prompt identifies.
-                        # It still passes ordinary privacy, budget and final release checks.
-                        candidate, obj = task
-                        ranked, items, _ = self._select(
-                            tx, working, [(replace(candidate, source="relation"), obj)], gaps, include_background=False
-                        )
-                        return self._result(working, epoch, ranked, items, gaps, 1, 1, working.query)
-                    if route is not None:
-                        return _empty_result(working, f"auto_recall_skipped:{route}")
-                with timings.measure("prefetch"):
-                    prefetched = self._prefetch_query(working)
-                working = self._scoped(tx, working, gaps)
-                aside = _Aside()
-                hydrated, seed_count, working = self._collect_rounds(
-                    tx,
-                    working,
-                    gaps,
-                    prefetched=prefetched,
-                    aside=aside,
-                    timings=timings,
-                    release_deadline=release_deadline,
-                )
-                if len(meaningful_query_terms(working.query)) < ECHO_TURN_MIN_TERMS or not _query_is_anchored(
-                    tx, working.query, remaining=self._remaining(working)
-                ):
-                    aside.echoes.clear()
-                with (
-                    timings.measure("relation"),
-                    using_request_deadline(self._deadline(working)),
-                ):
-                    self._hydrate_related(
-                        tx, working, hydrated, gaps, echoes=tuple(aside.echoes), held=tuple(aside.held)
-                    )
+                include_background = route != "current_task_only"
                 with timings.measure("select"):
-                    ranked, query_items, overflow = self._select(tx, working, hydrated, gaps)
-                question = self._admission_query(working)
+                    prepared = self._select(tx, working, hydrated, gaps)
+                    selection = (
+                        self._finish_selection(
+                            working, prepared, gaps, None, tx=tx, include_background=include_background
+                        )
+                        if prepared.request is None
+                        else None
+                    )
                 withheld = note_superseded_evidence(tx, gaps)
-                return replace(
-                    self._result(working, epoch, ranked, query_items, gaps, seed_count, len(hydrated), question),
-                    overflow_candidates=overflow,
-                    overflow_policy_revision=private.rule_revision(tx) if overflow else None,
-                    withheld_evidence=tuple(sorted(withheld)),
-                )
+            if selection is None:
+                with timings.measure("select"):
+                    verdict = self._evaluate_gatekeeper(working, prepared, private_marker)
+                    selection = self._finish_selection(
+                        working, prepared, gaps, verdict, include_background=include_background
+                    )
+            note_gatekeeper_trace(selection.gatekeeper_backend, decided_empty=selection.gate_decided_empty)
+            return replace(
+                self._result(
+                    working, epoch, selection, gaps, seed_count, len(hydrated), self._admission_query(working)
+                ),
+                overflow_candidates=selection.overflow,
+                overflow_policy_revision=private_marker if selection.overflow else None,
+                withheld_evidence=tuple(sorted(withheld)),
+            )
         except ContractError as exc:
+            gap = f"sqlite_unavailable:{exc.code}"
             if exc.code == "DEADLINE_EXCEEDED":
-                return _empty_result(working, "deadline_exceeded")
-            return _empty_result(working, f"sqlite_unavailable:{exc.code}")
-        except Exception as exc:
+                gap = "deadline_exceeded"
+            elif exc.code == "ACCESS_DENIED" and exc.field in {"private_mode", "gatekeeper_evidence"}:
+                gap = "private_mode:full" if exc.field == "private_mode" else "gatekeeper_evidence_withheld"
+            return _empty_result(working, gap)
+        except Exception as exc:  # noqa: BLE001 - an unavailable read port cannot release unverified evidence.
             return _empty_result(working, f"sqlite_unavailable:{type(exc).__name__}")
+
+    def _policy_now(self) -> str:
+        utc_now = getattr(self.clock, "utc_now", None)
+        return utc_timestamp(utc_now() if utc_now is not None else datetime.now(UTC).isoformat())
+
+    def _automatic_route(self, tx, working: SearchContext) -> str | None:
+        if not working.automatic_injection or working.focus_refs:
+            return None
+        return automatic_recall_route(
+            working.query,
+            tx=tx,
+            context=working.trusted_context,
+            current_source_refs=working.current_source_refs,
+            deadline=working.deadline,
+            clock=self.clock,
+        )
+
+    def _relation_context(self, working: SearchContext) -> SearchContext:
+        """Bound optional relation expansion so an active gatekeeper retains selection headroom."""
+        if self.gatekeeper is None or working.mode not in {"auto", "current"}:
+            return working
+        remaining = self._remaining(working)
+        if remaining <= 0.25:
+            return working
+        select_reserve = min(1.50, max(1.15, remaining * 0.65)) if remaining >= 1.70 else min(1.20, remaining * 0.65)
+        max_relation = 0.55 if working.automatic_injection else 1.10
+        relation_budget = min(max_relation, max(0.08, remaining - select_reserve))
+        return replace(working, deadline=min(working.deadline, self.clock.monotonic() + relation_budget))
+
+    def _collect_hydrated(self, tx, working, gaps, *, timings, release_deadline):
+        """Collect, hydrate and expand candidates in the retrieval snapshot."""
+        with timings.measure("prefetch"):
+            prefetched = self._prefetch_query(working)
+        working = self._scoped(tx, working, gaps)
+        aside = _Aside()
+        hydrated, seed_count, working = self._collect_rounds(
+            tx, working, gaps, prefetched=prefetched, aside=aside, timings=timings, release_deadline=release_deadline
+        )
+        if len(meaningful_query_terms(working.query)) < ECHO_TURN_MIN_TERMS or not _query_is_anchored(
+            tx, working.query, remaining=self._remaining(working)
+        ):
+            aside.echoes.clear()
+        relation_working = self._relation_context(working)
+        relation_gaps: list[str] = []
+        with timings.measure("relation"):
+            self._hydrate_related(
+                tx,
+                working,
+                hydrated,
+                relation_gaps,
+                echoes=tuple(aside.echoes),
+                held=tuple(aside.held),
+                expand_context=relation_working,
+            )
+        for gap in relation_gaps:
+            gaps.append(
+                "relation_bound_reached"
+                if gap.startswith("deadline_exceeded") and self._remaining(working) > 0
+                else gap
+            )
+        return hydrated, seed_count, working
 
     @staticmethod
     def _scoped(tx, working: SearchContext, gaps: list[str]) -> SearchContext:
@@ -753,7 +1182,7 @@ class RetrievalPipeline(RecallChannels):
                     scope = None
             if scope is None:
                 scope = previous_conversation_scope(tx, working.query, now=working.now)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a failed optional scope lookup leaves the original query intact.
             gaps.append(f"scope_unreadable:{type(exc).__name__}")
             scope = None
         return working if working.scope == scope else replace(working, scope=scope)
@@ -894,17 +1323,132 @@ class RetrievalPipeline(RecallChannels):
         *,
         echoes: tuple[CandidateRef, ...] = (),
         held: tuple[CandidateRef, ...] = (),
-    ) -> None:
+        expand_context: SearchContext | None = None,
+    ) -> frozenset[tuple[str, str, int]]:
         # What the asking model holds is a seed as well, and never delivered (``_hydrate_admit``).
-        seeds = (*(candidate for candidate, _obj in hydrated), *held)
-        known = {candidate.key for candidate in (*seeds, *echoes)}
-        expanded = [
-            candidate
-            for candidate in self._expand(tx, working, seeds, gaps, echoes=echoes)
-            if candidate.key not in known
-        ]
-        self._hydrate_all(tx, hydrated, expanded, working, gaps)
-        self._raise_echo_turn(tx, working, hydrated, echoes, gaps)
+        all_seeds = (*(candidate for candidate, _obj in hydrated), *held)
+        known = {candidate.key for candidate in (*all_seeds, *echoes)}
+        if working.automatic_injection:
+            seeds = select_auto_expansion_seeds(hydrated, held, working)
+        else:
+            seeds = all_seeds
+        hop_context = working if expand_context is None else expand_context
+        with using_request_deadline(self._deadline(hop_context)):
+            expanded = [
+                candidate
+                for candidate in self._expand(
+                    tx,
+                    hop_context,
+                    seeds,
+                    gaps,
+                    echoes=echoes,
+                    held_keys=frozenset(item.key for item in held),
+                    extra_seen=frozenset(known),
+                )
+                if candidate.key not in known
+            ]
+        # Neighbors discovered before hop_context expired are already cached in tx; materialize them and
+        # finish turn pairing within a short tail cap without starving selection/gatekeeper headroom.
+        tail_context = working
+        has_sub_cap = expand_context is not None and expand_context.deadline < working.deadline
+        if has_sub_cap and expand_context is not None and self._remaining(working) > 0.25:
+            tail_budget = min(0.15, max(0.04, self._remaining(working) * 0.15))
+            tail_deadline = min(working.deadline, max(expand_context.deadline, self.clock.monotonic() + tail_budget))
+            tail_context = replace(working, deadline=tail_deadline)
+        with using_request_deadline(self._deadline(tail_context)):
+            self._hydrate_all(tx, hydrated, expanded, tail_context, gaps)
+            raised = self._raise_echo_turn(tx, tail_context, hydrated, echoes, gaps)
+            self._resolve_turn_pairs(tx, tail_context, hydrated, gaps)
+        return raised
+
+    def _resolve_turn_pairs(
+        self,
+        tx,
+        working: SearchContext,
+        hydrated: list[tuple[CandidateRef, RetrievedObject]],
+        gaps: list[str],
+    ) -> None:
+        """Transfer an admitted prompt's search signals to its own turn's conclusion."""
+        resolve = getattr(self.storage_reader, "turn_resolution_reply", None)
+        if (
+            not callable(resolve)
+            or working.mode not in {"auto", "current"}
+            or working.scope is not None
+            or working.time is not None
+            or asks_what_was_said(working.query)
+        ):
+            return
+        seeds = sorted(
+            (
+                (index, candidate, obj)
+                for index, (candidate, obj) in enumerate(hydrated)
+                if candidate.kind == "event"
+                and candidate.source != "exact_ref"
+                and obj.origin == "human_direct"
+                and _seeks_turn_reply(obj.content)
+            ),
+            key=lambda seed: -seed[1].fusion_score,
+        )
+        positions = {candidate.key: index for index, (candidate, _) in enumerate(hydrated)}
+        until = min(working.now, working.as_of) if working.as_of is not None else working.now
+        policy_now = self._policy_now()
+        for index, seed, prompt in seeds:
+            if self._remaining(working) <= 0:
+                gaps.append("deadline_exceeded_relation")
+                break
+            prompt_ref = f"{seed.ref}@{seed.revision}"
+            if prompt_ref in working.current_source_refs or not visible_evidence(
+                tx, ((seed.ref, seed.revision),), now=policy_now
+            ):
+                continue
+            try:
+                with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0):
+                    reply = resolve(tx, seed, now=until)
+            except sqlite3.OperationalError as exc:
+                if not candidate_sql_interrupted(exc):
+                    raise
+                gaps.append("deadline_exceeded_relation")
+                break
+            if not isinstance(reply, CandidateRef):
+                continue
+            reply_ref = f"{reply.ref}@{reply.revision}"
+            if reply_ref in working.current_source_refs or not visible_evidence(
+                tx, ((reply.ref, reply.revision),), now=policy_now
+            ):
+                continue
+            reply_index = positions.get(reply.key)
+            existing, previous = hydrated[reply_index] if reply_index is not None else (reply, None)
+            admitted = self._hydrate_admit(tx, existing, working)
+            if admitted is None or _in_context(tx, admitted, working):
+                continue
+            answer = previous if previous is not None else admitted
+            # Same-content duplicate openers can share a conclusion. Keep the strongest
+            # prompt text and its own exact revision together in the gatekeeper view.
+            snippet = dict(answer.metadata).get("turn_prompt")
+            if snippet is None:
+                snippet = " ".join(scrub_for_external_gatekeeper(prompt.content).split())[:120].rstrip()
+                if not snippet:
+                    continue
+                answer = replace(
+                    answer,
+                    metadata=(*answer.metadata, ("turn_prompt", snippet), ("turn_prompt_ref", prompt_ref)),
+                )
+            pair = (_inherit_turn_signals(existing, seed, in_pool=reply_index is not None), answer)
+            if reply_index is None:
+                positions[reply.key] = len(hydrated)
+                hydrated.append(pair)
+            else:
+                hydrated[reply_index] = pair
+            # Only bare prompts yield their packet slot to the paired conclusion; a user's
+            # own factual assertion or correction remains an independent candidate.
+            terms = seed.matched_query_terms or lexical_terms(prompt.content)
+            if _is_bare_prompt(prompt.content) and (
+                asks_without_answering(prompt.content) or (terms and set(terms).issubset(lexical_terms(answer.content)))
+            ):
+                hydrated[index] = (
+                    replace(seed, fusion_score=seed.fusion_score * 0.35),
+                    replace(prompt, metadata=(*prompt.metadata, ("turn_resolution_ref", reply_ref))),
+                )
 
     def _raise_echo_turn(
         self,
@@ -913,7 +1457,7 @@ class RetrievalPipeline(RecallChannels):
         hydrated: list[tuple[CandidateRef, RetrievedObject]],
         echoes: tuple[CandidateRef, ...],
         gaps: list[str],
-    ) -> None:
+    ) -> frozenset[tuple[str, str, int]]:
         """What the same question was told the last time it was asked goes before the best candidate of its time.
 
         Reached as any seed's turn is, at a first rank's fixed score, it would fall below every candidate two channels
@@ -932,13 +1476,13 @@ class RetrievalPipeline(RecallChannels):
         """
         latest_turn = getattr(self.storage_reader, "latest_turn", None)
         if not echoes or not callable(latest_turn):
-            return
+            return frozenset()
         if self._remaining(working) <= 0:
             gaps.append("deadline_exceeded_relation")
-            return
+            return frozenset()
         read = latest_turn(tx, echoes, now=working.now)
         if read is None:
-            return
+            return frozenset()
         opened, replies, ended = read
         at = {candidate.key: index for index, (candidate, _obj) in enumerate(hydrated)}
         found = [reply for reply in replies if reply.key in at and hydrated[at[reply.key]][0].source != "relation"]
@@ -968,8 +1512,10 @@ class RetrievalPipeline(RecallChannels):
             elif (
                 f"{reply.ref}@{reply.revision}" not in working.current_source_refs
                 and (obj := self._hydrate_admit(tx, reply, working)) is not None
+                and not _is_ack_stub(obj.content)
             ):
                 hydrated.append((replace(reply, fusion_score=score), obj))
+        return frozenset(lifted)
 
     @staticmethod
     def _behind_replacements(
@@ -1003,113 +1549,570 @@ class RetrievalPipeline(RecallChannels):
             for pair in (kept, *behind.get(index, ()))
         ]
 
+    def _is_anchored_card(
+        self,
+        candidate: CandidateRef,
+        obj: RetrievedObject,
+        working: SearchContext,
+        *,
+        unique_episode: bool,
+        focus_terms: set[str] | None = None,
+    ) -> bool:
+        """Recognize current structured evidence and explicitly requested, identifier-matched records."""
+        if obj.temporal_status != "current":
+            return False
+        question = self._admission_query(working)
+        if obj.kind == "event":
+            # Multiple exact code identifiers can name a visible record.
+            # A single identifier may name many unrelated messages about its project.
+            codes = code_identifiers(question)
+            return (
+                obj.origin in {"human_direct", "assistant_visible"}
+                and len(codes) >= 2
+                and codes.issubset(code_identifiers(obj.content))
+                and not asks_without_answering(obj.content)
+            )
+        if obj.kind in {"claim", "procedure"}:
+            if dict(obj.metadata).get("state") != "active" or obj.origin == "inductive_observation":
+                return False
+            if obj.origin != "human_direct" and obj.basis not in {"direct_report", "observed"}:
+                return False
+            q_ids = hard_identifiers(question) | code_identifiers(question)
+            matched = set(_matched_statement_terms(question, obj))
+            if q_ids:
+                text = statement_text(obj)
+                if not identifiers_compatible(question, text, numbered_urls=not working.focus_refs):
+                    return False
+                return bool(q_ids.intersection(hard_identifiers(text) | code_identifiers(text)))
+            q_terms = (
+                focus_terms if focus_terms else (set(asked_terms(question)) or set(meaningful_query_terms(question)))
+            )
+            return bool(matched.intersection(q_terms)) if q_terms else False
+        return (
+            obj.kind == "episode"
+            and unique_episode
+            and not _says_only_its_state(obj.content)
+            and bool(obj.evidence_refs)
+            and _resumes(obj)
+            and (
+                asks_to_resume(working.query)
+                or candidate.source == "background"
+                or bool(_matched_statement_terms(question, obj))
+            )
+        )
+
+    def _clue_fallback_partition(
+        self,
+        review_pool: list[tuple[CandidateRef, RetrievedObject]],
+        working: SearchContext,
+        fallback_full: frozenset[tuple[str, str, int]],
+        same_session: frozenset[tuple[str, str, int]] = frozenset(),
+        *,
+        fallback_reason: str,
+        elapsed_ms: int = 0,
+    ) -> tuple[
+        list[tuple[CandidateRef, RetrievedObject]],
+        frozenset[tuple[str, str, int]],
+        bool,
+        str,
+    ]:
+        """Keep explicit and same-session records on transient gate failure; emit clues only in model-free modes."""
+        model_free = self.gatekeeper is None or fallback_reason in _MODEL_FREE_FALLBACK_REASONS
+        kept_full: list[tuple[CandidateRef, RetrievedObject]] = []
+        clues: list[tuple[CandidateRef, RetrievedObject]] = []
+        for cand, obj in review_pool:
+            explicit_or_local = (
+                cand.source == "exact_ref"
+                or cand.ref in working.focus_refs
+                or f"{cand.ref}@{cand.revision}" in working.focus_refs
+                or cand.key in same_session
+            )
+            if explicit_or_local or (model_free and cand.key in fallback_full):
+                kept_full.append((cand, obj))
+            elif model_free and len(clues) < MAX_FALLBACK_CLUES:
+                clues.append((cand, obj))
+            else:
+                note_candidate(cand, "clue_cap" if model_free else "gatekeeper_unavailable", obj=obj)
+        ordered = [*kept_full, *clues]
+        if not self.gatekeeper:
+            ordered = _code_records_first(ordered, working)
+        clue_keys = frozenset(cand.key for cand, _ in clues)
+        note_gatekeeper(
+            backend="clue_fallback",
+            elapsed_ms=elapsed_ms,
+            decided_empty=False,
+            fallback_reason=fallback_reason,
+            candidate_count=len(review_pool),
+            kept_keys={cand.key for cand, _ in kept_full},
+            clue_keys=clue_keys,
+            candidate_notes=((), tuple((f"{c.kind}:{c.ref}@{c.revision}", "clue_directory") for c, _ in clues)),
+        )
+        return ordered, clue_keys, False, "clue_fallback"
+
+    def _build_gatekeeper_request(
+        self,
+        pool: list[tuple[CandidateRef, RetrievedObject]],
+        working: SearchContext,
+        anchored: frozenset[tuple[str, str, int]],
+    ) -> GatekeeperRequest:
+        clean_query = without_private(working.query)[0]
+        clean_window = tuple(
+            clean for turn in working.conversation_window if (clean := without_private(turn)[0].strip())
+        )
+        fallback_entry = working.trusted_context.entry_id or working.trusted_context.binding.agent_id
+        candidates = tuple(
+            GatekeeperCandidate(
+                index=idx,
+                key=cand.key,
+                kind=obj.kind,
+                origin=obj.origin,
+                temporal_status=obj.temporal_status,
+                provenance=neutral_provenance_header(obj, fallback_entry=fallback_entry),
+                text_view=gatekeeper_text_view(
+                    obj,
+                    query=clean_query,
+                    matched_terms=cand.matched_query_terms or (),
+                ),
+                is_anchored_claim=cand.key in anchored,
+            )
+            for idx, (cand, obj) in enumerate(pool)
+        )
+        return GatekeeperRequest(
+            query=clean_query,
+            conversation_window=clean_window,
+            candidates=candidates,
+            automatic_injection=working.automatic_injection,
+            allow_paid_llm=working.actor_context not in {"cron", "flush"},
+        )
+
+    def _gatekeeper_budget(self, working: SearchContext) -> float:
+        """Keep selection and the provider's outbound fence within the retrieval deadline."""
+        remaining = self._remaining(working)
+        if remaining >= 1.2:
+            reserve_margin = min(0.40, max(0.25, remaining * 0.18))
+        elif remaining > 0.5:
+            reserve_margin = min(0.22, max(0.12, remaining * 0.20))
+        else:
+            reserve_margin = max(0.02, remaining * 0.15)
+        return min(MAX_GATEKEEPER_BUDGET_SECONDS, remaining - reserve_margin)
+
+    def _evaluate_gatekeeper(self, working, prepared, private_marker) -> GatekeeperVerdict:
+        """Fence the prepared batch in short reads around the provider boundary."""
+        gatekeeper = self.gatekeeper
+        request = prepared.request
+        assert gatekeeper is not None and request is not None
+        trusted = working.trusted_context
+        refused = None
+
+        def blocked() -> bool:
+            nonlocal refused
+            now = self._policy_now()
+            with self.storage.read(trusted, remaining_seconds=min(0.05, max(self._remaining(working), 0.001))) as tx:
+                if private.recall_state(tx, trusted, now, after=private_marker)[0] == "full":
+                    refused = "private_mode"
+                elif refused is None and (
+                    not visible_evidence(tx, prepared.evidence_roots, now=now)
+                    or any(not visible_query_object(tx, candidate.key) for candidate in request.candidates)
+                ):
+                    refused = "gatekeeper_evidence"
+            return refused is not None
+
+        if self._gatekeeper_budget(working) <= MIN_GATEKEEPER_BUDGET_SECONDS:
+            return GatekeeperVerdict("clue_fallback", (), fallback_reason="budget_exhausted")
+        started = self.clock.monotonic()
+        try:
+            with private.using_outbound_check(blocked):
+                gate_budget = self._gatekeeper_budget(working)
+                if gate_budget <= MIN_GATEKEEPER_BUDGET_SECONDS:
+                    return GatekeeperVerdict("clue_fallback", (), fallback_reason="budget_exhausted")
+                verdict = gatekeeper.evaluate(request, remaining_seconds=gate_budget)
+        except (ContractError, TimeoutError, OSError, RuntimeError, ValueError, TypeError) as exc:
+            if isinstance(exc, ContractError) and exc.code == "ACCESS_DENIED" and exc.field == "private_mode":
+                raise ContractError("ACCESS_DENIED", refused or "private_mode") from exc
+            verdict = GatekeeperVerdict("clue_fallback", (), fallback_reason=f"gatekeeper_error:{type(exc).__name__}")
+        if blocked():
+            # Providers may swallow a send refusal when falling back. It must
+            # also invalidate the evidence prepared before that refusal.
+            raise ContractError("ACCESS_DENIED", refused or "gatekeeper_evidence")
+        backend = "off" if verdict.backend == "clue_fallback" and verdict.fallback_reason == "off" else verdict.backend
+        elapsed = verdict.elapsed_ms or max(0, int((self.clock.monotonic() - started) * 1000))
+        return replace(verdict, backend=backend, elapsed_ms=elapsed)
+
+    def _apply_gatekeeper_explicit(
+        self,
+        pool: list[tuple[CandidateRef, RetrievedObject]],
+        verdict: GatekeeperVerdict,
+        same_session: frozenset[tuple[str, str, int]],
+    ) -> tuple[
+        list[tuple[CandidateRef, RetrievedObject]],
+        frozenset[tuple[str, str, int]],
+        bool,
+        str | None,
+    ]:
+        review_pool = pool[:MAX_GATEKEEPER_CANDIDATES]
+        tail = pool[MAX_GATEKEEPER_CANDIDATES:]
+        by_key = {cand.key: (cand, obj) for cand, obj in review_pool}
+        kept_list = [by_key[key] for key in verdict.kept_keys if key in by_key]
+        kept_set = {cand.key for cand, _ in kept_list}
+        reordered = [*kept_list, *(pair for pair in review_pool if pair[0].key not in kept_set), *tail]
+        reordered = _rerank_pairs(reordered, verdict, same_session, scored_keys=by_key)
+        note_gatekeeper(
+            backend=verdict.backend,
+            elapsed_ms=verdict.elapsed_ms,
+            decided_empty=False,
+            fallback_reason=verdict.fallback_reason,
+            candidate_count=len(review_pool),
+            kept_keys={cand.key for cand, _ in reordered},
+            clue_keys=frozenset(),
+            candidate_notes=(verdict.scores, verdict.rejected_reasons),
+        )
+        return reordered, frozenset(), False, verdict.backend
+
+    def _resolve_auto_verdict(
+        self,
+        review_pool: list[tuple[CandidateRef, RetrievedObject]],
+        working: SearchContext,
+        gaps: list[str],
+        verdict: GatekeeperVerdict,
+        fallback_full: frozenset[tuple[str, str, int]],
+        same_session: frozenset[tuple[str, str, int]],
+    ) -> tuple[
+        list[tuple[CandidateRef, RetrievedObject]],
+        frozenset[tuple[str, str, int]],
+        bool,
+        str | None,
+    ]:
+        if verdict.backend == "clue_fallback":
+            return self._clue_fallback_partition(
+                review_pool,
+                working,
+                fallback_full,
+                same_session,
+                fallback_reason=verdict.fallback_reason or "clue_fallback",
+                elapsed_ms=verdict.elapsed_ms,
+            )
+        off = verdict.backend == "off"
+        if verdict.decided_empty and not off:
+            note_removed(review_pool, [], "gatekeeper_empty")
+            note_gatekeeper(
+                backend=verdict.backend,
+                elapsed_ms=verdict.elapsed_ms,
+                decided_empty=True,
+                fallback_reason=verdict.fallback_reason,
+                candidate_count=len(review_pool),
+                kept_keys=frozenset(),
+                clue_keys=frozenset(),
+                candidate_notes=(verdict.scores, verdict.rejected_reasons),
+            )
+            gaps.append("gate_decided_empty")
+            return [], frozenset(), True, verdict.backend
+        by_key = {cand.key: (cand, obj) for cand, obj in review_pool}
+        kept_list = [by_key[key] for key in verdict.kept_keys if key in by_key]
+        kept_set = {cand.key for cand, _ in kept_list}
+        clue_list = (
+            []
+            if off
+            else [pair for pair in review_pool if pair[0].key in verdict.clue_keys and pair[0].key not in kept_set]
+        )
+        if not off and not kept_list and not clue_list:
+            return self._clue_fallback_partition(
+                review_pool,
+                working,
+                fallback_full,
+                same_session,
+                fallback_reason=verdict.fallback_reason or "empty_verdict_fallback",
+                elapsed_ms=verdict.elapsed_ms,
+            )
+        delivered = [
+            *_rerank_pairs(kept_list, verdict, same_session, scored_keys=by_key),
+            *_rerank_pairs(clue_list, verdict, same_session, scored_keys=by_key),
+        ]
+        note_removed(review_pool, delivered, "gatekeeper_rejected")
+        clue_keys = frozenset(cand.key for cand, _ in clue_list)
+        note_gatekeeper(
+            backend=verdict.backend,
+            elapsed_ms=verdict.elapsed_ms,
+            decided_empty=False,
+            fallback_reason=verdict.fallback_reason,
+            candidate_count=len(review_pool),
+            kept_keys=kept_set,
+            clue_keys=clue_keys,
+            candidate_notes=(verdict.scores, verdict.rejected_reasons),
+        )
+        return delivered, clue_keys, False, verdict.backend
+
+    def _apply_gatekeeper(
+        self,
+        prepared: _SelectInput,
+        working: SearchContext,
+        gaps: list[str],
+        verdict: GatekeeperVerdict | None,
+    ) -> tuple[
+        list[tuple[CandidateRef, RetrievedObject]],
+        frozenset[tuple[str, str, int]],
+        bool,
+        str | None,
+    ]:
+        pool = prepared.pool
+        if not pool:
+            return [], frozenset(), False, None
+        if not working.automatic_injection:
+            return (
+                (pool, frozenset(), False, None)
+                if verdict is None
+                else self._apply_gatekeeper_explicit(pool, verdict, prepared.same_session)
+            )
+        review_pool = pool[:MAX_GATEKEEPER_CANDIDATES]
+        note_removed(pool, review_pool, "gatekeeper_cap")
+        if verdict is None:
+            reason = "no_gatekeeper" if self.gatekeeper is None else "budget_exhausted"
+            verdict = GatekeeperVerdict("clue_fallback", (), fallback_reason=reason)
+        return self._resolve_auto_verdict(
+            review_pool, working, gaps, verdict, prepared.fallback_full, prepared.same_session
+        )
+
     def _select(
         self,
         tx,
         working: SearchContext,
         hydrated: list[tuple[CandidateRef, RetrievedObject]],
         gaps: list[str],
-        *,
-        include_background: bool = True,
-    ):
-        """Rank, fold duplicate bodies, fit the item budget, then add background."""
-        # Distinct *content*, not distinct rows: candidates are already unique
-        # by (kind, ref, revision), but a corpus where a legacy import
-        # re-delivered the same bodies under fresh identities would let one
-        # document hold four of six slots.  One filter spans both passes so
-        # background cannot repeat the evidence either.
+    ) -> _SelectInput:
+        """Rank and prepare a privacy-checked batch before the retrieval read closes."""
         distinct = DistinctContent()
-        ordered = self._behind_replacements(self._rank_hydrated(hydrated, working, tx=tx), working)
-        originals = prefer_originals(tx, ordered, working, clock=self.clock.monotonic, gaps=gaps)
-        note_removed(ordered, originals, "restatement")
-        ordered = originals
+        weighted = (
+            apply_event_proximity_weights(tx, hydrated, working)
+            if (
+                working.automatic_injection
+                and working.scope is None
+                and working.time is None
+                and self._remaining(working) > 0
+            )
+            else hydrated
+        )
+        ordered = self._behind_replacements(self._rank_hydrated(weighted, working, tx=tx), working)
+        if self._remaining(working) > 0:
+            try:
+                with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0):
+                    originals = prefer_originals(tx, ordered, working, clock=self.clock.monotonic, gaps=gaps)
+                note_removed(ordered, originals, "restatement")
+                ordered = originals
+            except sqlite3.OperationalError as exc:
+                if not candidate_sql_interrupted(exc):
+                    raise
         if self._remaining(working) <= 0:
             gaps.append("deadline_exceeded_select")
         safe = withhold_secret_items(ordered, gaps, content=lambda pair: pair[1])
         note_removed(ordered, safe, "secret")
-        visible = visible_query_pairs(
-            tx,
-            safe,
-            working,
-            now=getattr(self.clock, "utc_now", lambda: working.now)(),
-        )
+        review = self.gatekeeper is not None and working.mode in {"auto", "current"}
+        visible = visible_query_pairs(tx, safe, working, now=self._policy_now(), for_gatekeeper=review)
         note_removed(safe, visible, "private_or_muted")
-        ordered = visible
-        pool = distinct.filtered(ordered)
-        note_removed(ordered, pool, "duplicate")
-        defer_budget = working.packet_selection and has_conversation_summaries(pool)
-        # A summary cannot be discarded until the original survives the packet's
-        # full envelope and schema limits. Keep a bounded pool for that compiler,
-        # which owns final selection and can refill slots released by duplicates.
-        ranked = (
-            pool[: working.limits.candidate_pool]
-            if defer_budget
-            else self._apply_budget(pool, working.limits, gaps, context=working)
+        if working.automatic_injection and hasattr(tx, "_check"):
+            from .session_brief import recall_already_injected
+
+            unseen = [(cand, obj) for cand, obj in visible if not recall_already_injected(tx, working, cand)]
+            note_removed(visible, unseen, "already_injected")
+            visible = unseen
+        pool = distinct.filtered(visible)
+        note_removed(visible, pool, "duplicate")
+        if working.mode == "auto" and working.scope is None and not asks_what_was_said(working.query):
+            paired_replies = (
+                {f"{cand.ref}@{cand.revision}" for cand, obj in pool if "turn_prompt" in dict(obj.metadata)}
+                if working.time is None
+                else set()
+            )
+            non_bare: list[tuple[CandidateRef, RetrievedObject]] = []
+            for cand, obj in pool:
+                if dict(obj.metadata).get("turn_resolution_ref") in paired_replies:
+                    note_candidate(cand, "resolved_turn_prompt", obj=obj)
+                    continue
+                if (
+                    obj.kind == "event"
+                    and cand.source != "exact_ref"
+                    and not _is_same_session_candidate(tx, cand, obj, working)
+                    and (
+                        (working.automatic_injection and obj.origin == "human_direct" and _is_bare_prompt(obj.content))
+                        or (working.time is None and obj.origin == "assistant_visible" and _is_ack_stub(obj.content))
+                    )
+                ):
+                    note_candidate(cand, "bare_question", obj=obj)
+                    continue
+                non_bare.append((cand, obj))
+            pool = non_bare
+        # Equal bodies occupy one full slot. Each visible session still owns
+        # its original record in a current lookup's matching list.
+        overflow = (
+            tuple(
+                candidate
+                for candidate, obj in visible
+                if obj.kind in {"event", "claim"} and candidate.source not in {"background", "exact_ref"}
+            )
+            if working.mode == "current"
+            else ()
         )
-        note_removed(pool, ranked, "budget")
+        return self._prepare_gatekeeper(tx, working, pool, distinct, overflow, review=review)
+
+    def _prepare_gatekeeper(self, tx, working, pool, distinct, overflow, *, review) -> _SelectInput:
+        """Compute fallback anchors and the exact source versions behind the review payload."""
+        review_pool = pool[:MAX_GATEKEEPER_CANDIDATES]
+        same_session = frozenset(
+            candidate.key
+            for candidate, obj in review_pool
+            if (review or working.automatic_injection) and _is_same_session_candidate(tx, candidate, obj, working)
+        )
+        unique_episode = sum(obj.kind == "episode" for _, obj in review_pool) == 1
+        focus_terms = (
+            _lexical_seed_focus(tx, self._admission_query(working), remaining=max(self._remaining(working), 0.001))
+            if (review or working.automatic_injection) and review_pool
+            else None
+        )
+        anchored = (
+            frozenset(
+                candidate.key
+                for candidate, obj in review_pool
+                if self._is_anchored_card(
+                    candidate, obj, working, unique_episode=unique_episode, focus_terms=focus_terms
+                )
+            )
+            if review or working.automatic_injection
+            else frozenset()
+        )
+        fallback_full = (
+            frozenset(
+                candidate.key
+                for candidate, obj in review_pool
+                if (candidate.key in anchored and (candidate.source != "relation" or obj.kind == "episode"))
+                or candidate.source == "exact_ref"
+                or candidate.ref in working.focus_refs
+                or f"{candidate.ref}@{candidate.revision}" in working.focus_refs
+                or candidate.key in same_session
+            )
+            if working.automatic_injection
+            else frozenset()
+        )
+        request = (
+            self._build_gatekeeper_request(review_pool, working, anchored)
+            if review and review_pool and self._remaining(working) > MIN_GATEKEEPER_BUDGET_SECONDS
+            else None
+        )
+        roots = set()
+        if request is not None:
+            roots.update(root for candidate, obj in review_pool for root in query_evidence_roots(tx, candidate, obj))
+            roots.update(parse_source_ref(ref) for ref in working.conversation_window_refs)
+            # The question is gatekeeper context, outside the answer's public evidence refs.
+            roots.update(
+                parse_source_ref(ref) for _, obj in review_pool if (ref := dict(obj.metadata).get("turn_prompt_ref"))
+            )
+        return _SelectInput(pool, distinct, overflow, fallback_full, request, frozenset(roots), same_session)
+
+    def _finish_selection(self, working, prepared, gaps, verdict, *, tx=None, include_background=True) -> _SelectOutput:
+        """Apply the verdict and fit the actual delivered objects to the retrieval budget."""
+        gated, clue_keys, gate_decided_empty, gatekeeper_backend = self._apply_gatekeeper(
+            prepared, working, gaps, verdict
+        )
+        entry = working.trusted_context.entry_id or working.trusted_context.binding.agent_id
+        clues = {
+            candidate.key: to_clue_object(
+                obj, query=working.query, provenance=neutral_provenance_header(obj, fallback_entry=entry)
+            )
+            for candidate, obj in gated
+            if candidate.key in clue_keys
+        }
+        release_limit = working.limits.max_items
+        if working.packet_selection and has_conversation_summaries(gated):
+            release_limit = min(working.limits.candidate_pool, max(_SUMMARY_REVIEW_MIN, release_limit * 4))
+            window = _summary_review_window(gated, limit=release_limit, leading=working.limits.max_items * 2)
+            ranked = [(candidate, clues.get(candidate.key, obj)) for candidate, obj in window]
+        else:
+            ranked = self._apply_budget(gated, working.limits, gaps, context=working, clues=clues)
+        note_removed(gated, ranked, "budget")
+        clue_keys = frozenset(cand.key for cand, _ in ranked if cand.key in clue_keys)
         query_items = tuple(obj for _candidate, obj in ranked)
-        if include_background and working.mode == "auto" and self._remaining(working) > 0:
-            if ranked and all(estimate_tokens(obj.content) > working.limits.budget_tokens for _c, obj in ranked):
-                # Nothing that fits answered (as when the only hit that fits is a message the model still holds): one
-                # hit too large for any packet stays as an expansion hint. The
-                # compiler requires query evidence to survive before background
-                # can share the final packet.
+        query_keys = frozenset(cand.key for cand, _ in ranked)
+        if include_background and working.mode == "auto" and not gate_decided_empty and self._remaining(working) > 0:
+            if ranked and all(estimate_tokens(obj.content) > working.limits.budget_tokens for _, obj in ranked):
                 ranked = ranked[:1]
-            background = background_candidates(
-                tx, working, self.storage_reader, self.clock, gaps, query_evidence=bool(query_items)
-            )
-            background = withhold_secret_items(background, gaps, content=lambda pair: pair[1])
-            present = {candidate.key for candidate, _obj in ranked}
-            # Query evidence comes first; background shares the final byte
-            # budget and can only consume remaining packet slots.  What the
-            # asking model still holds is not background either (``_in_context``).
-            ranked.extend(
-                pair
-                for pair in background
-                if pair[0].key not in present
-                and not conflicting_record(tx, working, pair[1])
-                and distinct.admits(pair[1])
-                and not (working.in_context_since is not None and _in_context(tx, pair[1], working))
-            )
-            note_truncation(gaps, "packet_slots", considered=working.limits.max_items, available=len(ranked))
-            if not defer_budget:
-                ranked = ranked[: working.limits.max_items]
-        note_duplicates(gaps, distinct.collapsed)
-        # Content equality saves full-item slots, but cannot establish that
-        # independent sessions describe the same event. Only the proven
-        # restatement filter above removes sources from the neutral index.
-        overflow = tuple(
-            candidate
-            for candidate, obj in ordered
-            if obj.kind in {"event", "claim"} and candidate.source not in {"background", "exact_ref"}
+                query_keys = frozenset(cand.key for cand, _ in ranked)
+            bg_context: SearchContext | None = working
+            if ranked:
+                rem = self._remaining(working)
+                if rem <= 0.12:
+                    note_truncation(gaps, "background_deadline", considered=0, available=1, at_least=True)
+                    bg_context = None
+                else:
+                    bg_budget = min(0.25, max(0.05, rem - 0.06))
+                    bg_context = replace(working, deadline=min(working.deadline, self.clock.monotonic() + bg_budget))
+            if bg_context is not None:
+                if tx is None:
+                    with self.storage.read(
+                        bg_context.trusted_context, remaining_seconds=max(self._remaining(bg_context), 0.001)
+                    ) as background_tx:
+                        self._add_background(background_tx, bg_context, ranked, prepared.distinct, gaps)
+                else:
+                    self._add_background(tx, bg_context, ranked, prepared.distinct, gaps)
+                note_truncation(gaps, "packet_slots", considered=working.limits.max_items, available=len(ranked))
+                ranked = ranked[:release_limit]
+        note_duplicates(gaps, prepared.distinct.collapsed)
+        return _SelectOutput(
+            ranked=ranked,
+            query_items=query_items,
+            overflow=prepared.overflow,
+            query_keys=query_keys,
+            clue_keys=clue_keys,
+            gate_decided_empty=gate_decided_empty,
+            gatekeeper_backend=gatekeeper_backend,
         )
-        return ranked, query_items, overflow
+
+    def _add_background(self, tx, working, ranked, distinct, gaps) -> None:
+        """Append visible background that does not duplicate the selected evidence."""
+        try:
+            with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0):
+                background = background_candidates(
+                    tx, working, self.storage_reader, self.clock, gaps, query_evidence=bool(ranked)
+                )
+        except sqlite3.OperationalError as exc:
+            if not candidate_sql_interrupted(exc):
+                raise
+            note_truncation(gaps, "background_deadline", considered=0, available=1, at_least=True)
+            return
+        visible = visible_query_pairs(tx, background, working, now=self._policy_now())
+        safe = withhold_secret_items(visible, gaps, content=lambda pair: pair[1])
+        present = {candidate.key for candidate, _ in ranked}
+        ranked.extend(
+            pair
+            for pair in safe
+            if pair[0].key not in present
+            and not conflicting_record(tx, working, pair[1])
+            and distinct.admits(pair[1])
+            and not (working.in_context_since is not None and _in_context(tx, pair[1], working))
+        )
 
     @staticmethod
     def _result(
         working: SearchContext,
         epoch: int,
-        ranked,
-        query_items: tuple[RetrievedObject, ...],
+        selection: _SelectOutput,
         gaps: list[str],
         seed_count: int,
         hydrated_count: int,
         question: str,
     ) -> RetrievalResult:
-        """The search's result and its verdict on its query evidence: unknown without any, partial with a need left
-        open.  Then a question that names what answers it (``answering``) is unknown when nothing does, ambiguous when
-        what answers a question that asks to choose rests on more than one source (``evidence_roots``: a claim and the
-        message it was drawn from say one thing once), else supported.  One that names nothing is ambiguous by the same
-        rule, else partial: what matched it was never held to the question.  ``question`` is the question without the
-        owner's name, which their own words never carry.  A question about a day names its days and entries, not what
-        answers it (``recall_scope``), and is left unjudged."""
+        """The search's result and its verdict on its query evidence."""
+        ranked = selection.ranked
+        query_items = selection.query_items
+        clue_keys = selection.clue_keys
         items = tuple(obj for _candidate, obj in ranked)
-        needs = unmet_needs(working.query, query_items)
+        non_clue_items = tuple(obj for candidate, obj in ranked if candidate.key not in clue_keys)
+        full_query_items = tuple(
+            obj for candidate, obj in ranked if candidate.key in selection.query_keys and candidate.key not in clue_keys
+        )
+        all_clues = bool(query_items) and not full_query_items
+        needs = () if selection.gate_decided_empty or all_clues else unmet_needs(working.query, non_clue_items)
         if items and not query_items:
             needs = (*needs, "query_evidence_missing")
-        answers = answering(question, query_items) if working.scope is None else Answers(False, query_items)
+        answers = answering(question, non_clue_items) if working.scope is None and not all_clues else Answers(False, ())
         sources = {root for item in answers.items for root in evidence_roots(item)}
-        if not query_items:
+        if not query_items or all_clues:
             answerability = "unknown"
         elif needs:
             answerability = "partial"
@@ -1124,12 +2127,15 @@ class RetrievalPipeline(RecallChannels):
             items,
             epoch,
             tuple(dict.fromkeys(gaps)),
-            "partial" if gaps else "unknown",
+            "partial" if gaps or all_clues else "unknown",
             answerability,
             seed_count,
             hydrated_count,
             request_id=working.request_id,
             unmet_needs=needs,
+            clue_keys=clue_keys,
+            gate_decided_empty=selection.gate_decided_empty,
+            gatekeeper_backend=selection.gatekeeper_backend,
         )
 
     def collection(self, context: SearchContext, query: CollectionQuery, cursor=None) -> CollectionPage:
@@ -1143,7 +2149,15 @@ class RetrievalPipeline(RecallChannels):
 
 
 def recall(
-    context: SearchContext, *, storage, vector_port=None, policy: RecallPolicy | None = None, clock=None
+    context: SearchContext,
+    *,
+    storage,
+    vector_port=None,
+    policy: RecallPolicy | None = None,
+    clock=None,
+    gatekeeper: GatekeeperPort | None = None,
 ) -> RetrievalResult:
     """Small functional entry point for adapters that do not retain a service."""
-    return RetrievalPipeline(storage, vector_port=vector_port, policy=policy, clock=clock).search(context)
+    return RetrievalPipeline(
+        storage, vector_port=vector_port, policy=policy, clock=clock, gatekeeper=gatekeeper
+    ).search(context)

@@ -9,6 +9,7 @@ import json
 import re
 from typing import Any
 
+from ..core.duplicate_collapse import strip_trailing_oai_citations
 from ..host_registry import HOSTS as HOSTS
 from ..host_registry import HostProfile as HostProfile
 
@@ -38,12 +39,7 @@ def person_text(host: str, text: str, *, record: bool = False) -> str:
     return text
 
 
-def host_prompt(host: str, prompt: str) -> bool:
-    """Recognize host-authored requests by their envelope, never an isolated topic word."""
-    profile = HOSTS[host]
-    text = prompt.lstrip()
-    if text.startswith(profile.prompt_prefixes):
-        return True
+def _suggestion_prompt(profile: HostProfile, text: str) -> bool:
     if profile.suggestion_frame and re.match(profile.suggestion_frame, text, re.IGNORECASE):
         return True
     return bool(
@@ -60,6 +56,13 @@ def host_prompt(host: str, prompt: str) -> bool:
         )
         >= 3
     )
+
+
+def host_prompt(host: str, prompt: str) -> bool:
+    """Recognize host-authored requests by their envelope, never an isolated topic word."""
+    profile = HOSTS[host]
+    text = prompt.lstrip()
+    return text.startswith(profile.prompt_prefixes) or _suggestion_prompt(profile, text)
 
 
 def agent_run(host: str, payload: dict[str, Any]) -> bool:
@@ -99,12 +102,17 @@ def is_workbuddy_notice(text: str) -> bool:
 
 def is_codex_suggestions_prompt(text: str) -> bool:
     """Whether the complete Codex prompt is an application suggestion request."""
-    return host_prompt("codex", text)
+    return _suggestion_prompt(HOSTS["codex"], text.lstrip())
 
 
 def is_workbuddy_agent_run(payload: dict[str, Any]) -> bool:
     """Whether a WorkBuddy event belongs to a subagent."""
     return agent_run("workbuddy", payload)
+
+
+def strip_codex_citations(message: str) -> str:
+    """Remove trailing host memory-citation envelopes that Codex appends to rollout output_text."""
+    return strip_trailing_oai_citations(message)
 
 
 def is_codex_suggestions_reply(message: str) -> bool:

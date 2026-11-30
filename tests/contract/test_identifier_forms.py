@@ -79,3 +79,9 @@ def test_hex_digest_prefixes_match_same_commit_without_relaxing_named_tokens():
     assert not identifiers_compatible("Check commit c688033b", "General cache key refactoring notes.")
     assert not identifiers_compatible("ed25519 key rotation", "ed255190 test fixture")
     assert not identifiers_compatible("cafe2026 token", "cafe20260 fixture")
+
+
+def test_long_named_identifier_is_not_bypassed_by_short_generic_tool_token():
+    query = "腾讯云新加坡服务器上的 n8n 工作流 XasAiHotWecom01 能直接改吗？"
+    assert identifiers_compatible(query, "检查了 n8n 里的工作流 XasAiHotWecom01，结构兼容。")
+    assert not identifiers_compatible(query, "只读检查新加坡那台 n8n，找出每日播报写稿流程里的提示词。")

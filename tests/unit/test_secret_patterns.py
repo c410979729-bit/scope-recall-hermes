@@ -721,3 +721,35 @@ def test_unhashable_stored_metadata_still_uses_structural_scan():
         metadata=(("TEST-note", ["safe"]),),
     )
     assert withhold_secret_items([item], []) == [item]
+
+
+def test_serialized_json_windows_paths_inside_backticks_and_quotes_redact_inline_without_whole_rejection():
+    """Escaped Windows path segments (\\runtime, \\newsroom) inside JSON tool outputs must not split inline quotes."""
+    from scope_recall.core.capture_filters import redact_secret_text
+
+    for segment in ("runtime", "newsroom", "temp"):
+        doc = json.dumps(
+            {
+                "success": True,
+                "content": (
+                    f"Store notes for credential id: "
+                    f"`C:\\Projects\\shared\\vault\\{segment}\\daily-compute-newsroom-1.md`. Keep clean."
+                ),
+            }
+        )
+        redacted, count = redact_secret_text(doc)
+        assert count == 1
+        assert redacted != "[REDACTED_SECRET]", segment
+        assert "`[REDACTED_SECRET]`" in redacted
+        assert "Keep clean." in redacted
+        assert not contains_secret_like_text(redacted)
+        parsed = json.loads(redacted)
+        assert parsed["success"] is True
+
+    # Real unclosed multiline single-quoted secrets and concatenated tails with escaped breaks withhold whole text.
+    unclosed = 'header\npassword = "Synthet1c\nsecond line'
+    assert redact_secret_text(unclosed) == ("[REDACTED_SECRET]", 1)
+    concat_inline = r'password = "MyTest\nPart1" + "\nSYNTHETIC_TAIL_99!"'
+    assert redact_secret_text(concat_inline) == ("[REDACTED_SECRET]", 1)
+    concat_multiline = 'password = "MyTest\\nPart1" # note \\nhere\n  + "SYNTHETIC_TAIL_99!"'
+    assert redact_secret_text(concat_multiline) == ("[REDACTED_SECRET]", 1)

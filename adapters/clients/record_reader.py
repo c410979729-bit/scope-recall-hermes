@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 #: turns, at most ``_RECORD_READ_S`` each, so the end of a turn is not held up.
 #: dsh has no record a hook can read (its session log is compressed); its plugin sends the turn's messages with the Stop
 #: as the lines a remote client sends (``transcript.dsh_lines``).
-_RECORD_READ_S = 3.0
+_RECORD_READ_S = 4.5
 #: A capture is started only with this much of the reading time left.
 _RECORD_CAPTURE_MIN_S = 0.5
 #: A hook's copy of a message and the record's are the same message when the words match and the moments are this close.
@@ -213,6 +213,8 @@ class RecordReader:
             if key is None:
                 raise ContractError("IDENTITY_UNBOUND", "native_source_key")
             event["source_event_key"] = key
+        if entry.native_occurred_at is not None:
+            event["native_occurred_at"] = entry.native_occurred_at
         return event
 
     def _bind_entry(self, entry: transcript.Said, fallback):
@@ -284,7 +286,16 @@ class RecordReader:
         gaps = (f"private_spans_removed:{removed}", "private_content_omitted") if removed else ()
         if gaps:
             event["capture_state"] = "partial"
-        self._hook.capture(context, audience, event, deadline=deadline, via_inbox=False, gaps=gaps)
+        # Pass the remaining page window so multi-segment assistant drafts are not cut off by the 1 s prompt cap.
+        self._hook.capture(
+            context,
+            audience,
+            event,
+            deadline=deadline,
+            via_inbox=False,
+            gaps=gaps,
+            wait=max(1.0, self._hook.remaining(deadline)),
+        )
         if remote is not None:
             outcome = diagnostics.capture_disposition or diagnostics.capture_error_detail or "unavailable"
             remote.outcomes[outcome] = remote.outcomes.get(outcome, 0) + 1

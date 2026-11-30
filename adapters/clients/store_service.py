@@ -3,11 +3,77 @@
 from __future__ import annotations
 
 import json
+import stat
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
+from ...runtime.scheduling import read_control
 from ...runtime.validation import strict_int
+from ..attachment_paths import HermesIdentityError, UnverifiedAttachmentPath, local_attachment_stat, same_local_path
+from ..installation_receipt import read_receipt
 from .hermes_resident import resident_entries, shared_resident_entries
 from .local_endpoint import configured_minutes, ensure_resident, resident_alive, stop_residents
+
+_MAX_ENV_FILE_BYTES = 1048576
+
+
+def _verified_env_path(raw: object) -> Path | None:
+    """Validate a local, regular, link-free environment file on this machine."""
+    if type(raw) is not str or not raw.strip():
+        return None
+    try:
+        candidate = Path(raw.strip()).expanduser()
+        info = local_attachment_stat(candidate)
+    except (HermesIdentityError, UnverifiedAttachmentPath, OSError, RuntimeError, ValueError):
+        return None
+    if info is None or not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_ENV_FILE_BYTES:
+        return None
+    return candidate
+
+
+def _autostart_env_file(binding) -> Path | None:
+    control = read_control(SimpleNamespace(binding=binding))
+    return _verified_env_path(control.get("env_file")) if isinstance(control, dict) else None
+
+
+def _receipt_env_file(binding, config) -> Path | None:
+    home = Path(config.home)
+    receipt = read_receipt(home)
+    if not isinstance(receipt, dict):
+        return None
+    recorded_root = receipt.get("instance_root")
+    if (
+        receipt.get("installation_id") != binding.installation_id
+        or receipt.get("host") != config.host
+        or type(recorded_root) is not str
+        or not same_local_path(Path(recorded_root), home)
+    ):
+        return None
+    return _verified_env_path(receipt.get("env_file"))
+
+
+def _resident_env_file(binding, config) -> Path | None:
+    """Resolve library-scoped credentials for shared stores or verified single-entry credentials."""
+    if binding.installation_kind == "shared":
+        loaders = (
+            lambda: _autostart_env_file(binding),
+            lambda: _verified_env_path(str(Path(binding.data_directory) / ".env")),
+        )
+    else:
+        loaders = (
+            lambda: _receipt_env_file(binding, config),
+            lambda: _autostart_env_file(binding),
+            lambda: _verified_env_path(str(Path(config.home) / ".env")),
+        )
+    for load in loaders:
+        try:
+            candidate = load()
+        except (HermesIdentityError, UnverifiedAttachmentPath, OSError, RuntimeError, ValueError):
+            continue
+        if candidate is not None:
+            return candidate
+    return None
 
 
 def library_minutes(binding, *, missing: int | None = 0) -> int | None:
@@ -58,6 +124,7 @@ def manage(binding, *, minutes: int | None = None) -> str:
             return "idle"
         if not -60 <= age < allowance * 60:
             return "idle"
-        return ensure_resident(config.home, config.host, minutes=allowance, replace=True)
+        env_file = _resident_env_file(binding, config)
+        return ensure_resident(config.home, config.host, minutes=allowance, env_file=env_file, replace=True)
     except (OSError, RuntimeError, ValueError, TimeoutError):
         return "unavailable"

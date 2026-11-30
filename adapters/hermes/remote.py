@@ -78,11 +78,23 @@ class RemoteHermesProvider(_MemoryProviderBase):  # pyright: ignore[reportGenera
 
     def matches_hook(self, kwargs: dict) -> bool:
         """Match host-supplied session, platform and sender; profile filtering belongs to the common dispatcher."""
+        platform = str(self._route.get("platform") or "cli").strip().lower()
+        sender = str(kwargs.get("sender_id") or "").strip()
+        known_senders = {
+            value
+            for value in (
+                str(self._route.get("user_id") or "").strip(),
+                str(self._route.get("user_id_alt") or "").strip(),
+            )
+            if value
+        }
+        if platform == "cli" and not known_senders:
+            known_senders.add("local")
         return (
             self._initialized
             and kwargs.get("session_id") == self._session
-            and (not kwargs.get("platform") or kwargs["platform"] == self._route.get("platform", "cli"))
-            and (not kwargs.get("sender_id") or kwargs["sender_id"] == self._route.get("user_id"))
+            and (not kwargs.get("platform") or str(kwargs["platform"]).strip().lower() == platform)
+            and (not sender or sender in known_senders)
         )
 
     @property

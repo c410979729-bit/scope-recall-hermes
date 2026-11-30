@@ -36,10 +36,32 @@ def _expanded(core, ctx, seed_source, *, relation_objects):
         return [candidate.ref for candidate in core.recall_pipeline._expand(tx, context, seeds, [])]
 
 
-def _turn_replies(core, ctx, source):
+def _turn_replies(core, ctx, source, *, now=None):
     with core.storage.read(ctx) as tx:
         seed = CandidateRef("event", source.ref, source.revision, "lexical", rank=1, lexical_score=2.0)
-        return [reply.ref for reply in RetrievalStorage().turn_replies(tx, seed)]
+        return [reply.ref for reply in RetrievalStorage().turn_replies(tx, seed, now=now or core.clock.utc_now())]
+
+
+def test_weak_lexical_seed_does_not_promote_unrelated_claim_in_auto_recall(app):
+    core, ctx = app
+    event = _say(
+        core,
+        ctx,
+        "字幕字号用大号。这篇文章标题需要修改。",
+        origin="human_direct",
+        role="user",
+        when="2026-09-02T09:00:00Z",
+        key="TEST-turn/two-topics",
+    )
+    claim = accept(core, ctx, draft(event, "大号", subject="字幕", predicate="字号")).items[0]
+    request = recall_request(query="这篇文章标题叫什么好", mode="auto", max_items=6)
+    context = SearchContext.from_request(request, ctx, now=core.clock.utc_now(), deadline=time.monotonic() + 30)
+    seed = CandidateRef("event", event.ref, 1, "lexical", rank=32, lexical_score=1.0)
+    with core.storage.read(ctx) as tx:
+        weak = core.recall_pipeline._expand(tx, context, (seed,), [])
+        explicit = core.recall_pipeline._expand(tx, replace(context, background_without_evidence=False), (seed,), [])
+    assert claim.ref not in {candidate.ref for candidate in weak}
+    assert claim.ref in {candidate.ref for candidate in explicit}
 
 
 def test_a_question_reaches_its_answer_with_the_relation_bound_nearly_spent(app):
@@ -1033,8 +1055,8 @@ def test_a_turn_is_not_reopened_by_a_much_later_reply(app):
     assert _turn_replies(core, ctx, question) == []
 
 
-def test_a_long_turn_follows_only_its_first_replies(app):
-    """A turn can write many messages; the bound belongs to every seed, not to one."""
+def test_a_long_turn_prefers_its_conclusion_only_after_a_known_boundary(app):
+    """The open turn keeps its original bound; the next user message identifies a conclusion."""
     core, ctx = app
     question = _say(
         core, ctx, ASK, origin="human_direct", role="user", when="2026-09-02T09:00:00Z", key="TEST-turn/long-ask"
@@ -1051,7 +1073,21 @@ def test_a_long_turn_follows_only_its_first_replies(app):
         )
         for n in range(TURN_REPLY_LIMIT + 2)
     ]
-    assert _turn_replies(core, ctx, question) == [reply.ref for reply in replies[:TURN_REPLY_LIMIT]]
+    during_turn = _turn_replies(core, ctx, question, now="2026-09-02T09:01:00Z")
+    assert during_turn == [reply.ref for reply in replies[:TURN_REPLY_LIMIT]]
+    # With one slot reserved for replies, ordinary expansion must take the conclusion of the closed window.
+    assert _expanded(core, ctx, question, relation_objects=2)[:2] == [question.ref, replies[-1].ref]
+    _say(
+        core,
+        ctx,
+        "下一项任务",
+        origin="human_direct",
+        role="user",
+        when="2026-09-02T09:01:00Z",
+        key="TEST-turn/next-question",
+    )
+    tail = replies[-TURN_REPLY_LIMIT:]
+    assert _turn_replies(core, ctx, question) == [tail[-1].ref, *(reply.ref for reply in tail[:-1])]
 
 
 def test_memory_read_back_opens_no_turn(app):
@@ -1070,3 +1106,35 @@ def test_memory_read_back_opens_no_turn(app):
         key="TEST-turn/echo-answer",
     )
     assert _turn_replies(core, ctx, reinjected) == []
+
+
+def test_historical_turn_expansion_keeps_the_reply_available_at_the_cutoff(app):
+    """Later progress in the same turn cannot displace the answer available at the requested time."""
+    core, ctx = app
+    question = _say(
+        core, ctx, ASK, origin="human_direct", role="user", when="2026-09-02T09:00:00Z", key="TEST-asof/ask"
+    )
+    replies = [
+        _say(
+            core,
+            ctx,
+            f"Synthetic stage {index}",
+            origin="assistant_visible",
+            role="assistant",
+            when=f"2026-09-02T09:00:{10 + index:02}Z",
+            key=f"TEST-asof/reply-{index}",
+        )
+        for index in range(TURN_REPLY_LIMIT + 2)
+    ]
+    context = SearchContext.from_request(
+        recall_request(query=ASK, mode="as_of", as_of="2026-09-02T09:00:10Z"),
+        ctx,
+        now=core.clock.utc_now(),
+        deadline=time.monotonic() + 30,
+    )
+    seed = CandidateRef("event", question.ref, 1, "lexical", rank=1, lexical_score=2.0)
+    with core.storage.read(ctx) as tx:
+        found = core.recall_pipeline._expand(tx, context, (seed,), [])
+    refs = {candidate.ref for candidate in found}
+    assert replies[0].ref in refs
+    assert not refs.intersection(reply.ref for reply in replies[1:])

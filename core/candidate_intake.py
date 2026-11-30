@@ -165,9 +165,11 @@ class CandidateIntake(CandidateTables):
                 updated_at,
             ),
         )
+        # Older revisions of this claim were archived above and can never be woken again; drop all trigger terms for
+        # ``candidate_ref`` so superseded revisions do not accumulate in ``candidate_trigger_terms``.
         conn.execute(
-            "DELETE FROM candidate_trigger_terms WHERE candidate_ref=? AND candidate_revision=?",
-            (candidate.ref, candidate.revision),
+            "DELETE FROM candidate_trigger_terms WHERE candidate_ref=?",
+            (candidate.ref,),
         )
 
     def _index(self, candidate, now: str) -> None:
@@ -307,75 +309,107 @@ class CandidateIntake(CandidateTables):
         )
         return CandidateSourceTrigger(source_ref, source_revision, "processed", matched, scheduled, truncated)
 
-    def _candidates_mentioned_by(self, source, limit: int) -> list:
-        """Reachable same-audience candidate heads this source can speak to, not yet holding it.
+    def matching_candidates_for_event(
+        self,
+        *,
+        content: str,
+        effective_origin: str,
+        scope_id: str,
+        project_id: str | None,
+        branch_id: str | None,
+        limit: int,
+        exclude_source: tuple[str, int] | None = None,
+    ) -> list[dict]:
+        """Reachable same-audience candidate heads that ``content`` can speak to.
 
-        A shared term is enough for first-hand testimony, which can confirm a
-        value without repeating it and lend a promotion its authority.  Any
-        other source must restate the candidate or name its subject: a shared
-        bigram alone attached 116,000 sources to 1,215 live candidates in one store,
-        and 6% of them restated the candidate they were attached to.
+        First-hand testimony needs only `(candidate_ref, candidate_revision)` in `updated_at` order, so SQLite orders
+        and truncates to ``limit`` without reading ``claim_versions.payload_json`` overflow pages across thousands of
+        candidates. Non-first-hand sources inspect ``payload_json`` in small ordered chunks and stop once ``limit``
+        restating or subject-naming candidates are found.
         """
-        if source.event.get("origin") in ECHO_ORIGINS:
-            # Memory read back to the model is never evidence (``_add_evidence``),
-            # so it mentions no candidate.  Triggers written before reinjection
-            # was admitted source-only still name such sources.
+        if effective_origin in ECHO_ORIGINS:
             return []
-        terms = lexical_terms(source.event["content"])
+        terms = lexical_terms(content)
         if not terms:
             return []
-        first_hand = is_first_hand(evidence_text(source).origin)
+        first_hand = is_first_hand(effective_origin)
         context, params = self._context("l.")
-        # The terms go in as one parameter and the candidates come back in one row.  A parameter per term would fail a
-        # part of 63,993 distinct terms whole ("too many SQL variables", kept to retry for good), and a row per
-        # candidate would wait for the GIL in a busy Hermes gateway (``lexical_index.index_terms``).  The CROSS JOIN
-        # starts from the terms: from the candidates, SQLite looks every term up for each reachable one, 3-12 s for a
-        # tool output of 5,001 terms beside 3,000-10,000 candidates.
-        row = (
-            self._read()
-            .execute(
-                f"""SELECT json_group_array(json_array(candidate_ref,candidate_revision,payload_json,updated_at)) FROM (
-                SELECT DISTINCT l.candidate_ref,l.candidate_revision,v.payload_json,l.updated_at
-                FROM json_each(?) j CROSS JOIN candidate_trigger_terms t ON t.term=j.value
+        not_linked = ""
+        not_linked_params: tuple = ()
+        if exclude_source is not None:
+            not_linked = (
+                " AND NOT EXISTS(SELECT 1 FROM candidate_evidence e"
+                " WHERE e.candidate_ref=l.candidate_ref AND e.candidate_revision=l.candidate_revision"
+                " AND e.source_ref=? AND e.source_revision=?)"
+            )
+            not_linked_params = exclude_source
+        conn = self._read()
+        # Non-first-hand outputs never schedule evaluations; cap their candidate scan so long assistant drafts
+        # or tool transcripts do not read thousands of claim_versions overflow pages during a live capture.
+        scan_limit = limit if first_hand else max(limit * 8, 192)
+        row = conn.execute(
+            f"""SELECT json_group_array(json_array(candidate_ref,candidate_revision)) FROM (
+                SELECT l.candidate_ref,l.candidate_revision
+                FROM (
+                    SELECT DISTINCT t.candidate_ref,t.candidate_revision
+                    FROM json_each(?) j CROSS JOIN candidate_trigger_terms t ON t.term=j.value
+                ) m
                 JOIN candidate_lifecycle l USING(candidate_ref,candidate_revision)
                 JOIN claims c ON c.claim_id=l.candidate_ref
-                JOIN claim_versions v ON v.claim_id=l.candidate_ref AND v.revision=l.candidate_revision
                 WHERE {context}
                   AND l.scope_id=? AND l.project_id IS ? AND l.branch_id IS ?
                   AND c.current_revision=l.candidate_revision AND c.read_blocked=0 AND c.suppressed=0
-                  AND {reachable_sql("l.")}
-                  AND NOT EXISTS(SELECT 1 FROM candidate_evidence e
-                      WHERE e.candidate_ref=l.candidate_ref AND e.candidate_revision=l.candidate_revision
-                        AND e.source_ref=? AND e.source_revision=?))""",
-                (
-                    json.dumps(terms, ensure_ascii=False),
-                    *params,
-                    source.scope_id,
-                    source.project_id,
-                    source.branch_id,
-                    source.ref,
-                    source.revision,
-                ),
-            )
-            .fetchone()
-        )
-        # In the order the statement gave them: by when each was last updated, then by ref and revision.
-        found = [
-            {"candidate_ref": ref, "candidate_revision": revision, "payload_json": payload}
-            for _updated, ref, revision, payload in sorted(
-                (updated, ref, revision, payload) for ref, revision, payload, updated in json.loads(row[0])
-            )
-        ]
+                  AND {reachable_sql("l.")}{not_linked}
+                ORDER BY l.updated_at,l.candidate_ref,l.candidate_revision LIMIT ?)""",
+            (
+                json.dumps(terms, ensure_ascii=False),
+                *params,
+                scope_id,
+                project_id,
+                branch_id,
+                *not_linked_params,
+                scan_limit,
+            ),
+        ).fetchone()
+        pairs = [(str(ref), int(rev)) for ref, rev in json.loads(row[0])]
         if first_hand:
-            return found[:limit]
-        letters = nfkc_letters_and_digits(source.event["content"])
-        matched = []
-        for candidate in found:
-            if _speaks_to(json.loads(candidate["payload_json"]), letters):
-                matched.append(candidate)
-                if len(matched) >= limit:
-                    break
+            return [{"candidate_ref": ref, "candidate_revision": rev} for ref, rev in pairs[:limit]]
+        if not pairs:
+            return []
+        letters = nfkc_letters_and_digits(content)
+        matched: list[dict] = []
+        chunk_size = 128
+        for offset in range(0, len(pairs), chunk_size):
+            chunk = pairs[offset : offset + chunk_size]
+            placeholders = ",".join("(?,?)" for _ in chunk)
+            # Keep the bounded payload page on the SQLite side of the Python row boundary.
+            page = conn.execute(
+                "SELECT json_group_array(json_array(claim_id,revision,payload_json)) FROM claim_versions"
+                f" WHERE (claim_id,revision) IN (VALUES {placeholders})",
+                tuple(val for pair in chunk for val in pair),
+            ).fetchone()
+            payloads = {(ref, rev): payload for ref, rev, payload in json.loads(page[0])}
+            for ref, rev in chunk:
+                pjson = payloads.get((ref, rev))
+                if pjson is not None and _speaks_to(json.loads(pjson), letters):
+                    matched.append({"candidate_ref": ref, "candidate_revision": rev, "payload_json": pjson})
+                    if len(matched) >= limit:
+                        return matched
         return matched
+
+    def _candidates_mentioned_by(self, source, limit: int) -> list:
+        """Reachable same-audience candidate heads this source can speak to, not yet holding it."""
+        if source.event.get("origin") in ECHO_ORIGINS:
+            return []
+        return self.matching_candidates_for_event(
+            content=source.event["content"],
+            effective_origin=evidence_text(source).origin,
+            scope_id=source.scope_id,
+            project_id=source.project_id,
+            branch_id=source.branch_id,
+            limit=limit,
+            exclude_source=(source.ref, source.revision),
+        )
 
     def _schedule_when_settled(self, candidate, *, now: str, rule_version: str) -> tuple[int | None, bool]:
         """Schedule only once this candidate has stopped collecting evidence.

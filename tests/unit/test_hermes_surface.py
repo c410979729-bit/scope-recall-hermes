@@ -402,6 +402,8 @@ def test_an_unobserved_hook_is_not_reported_as_a_new_loss(host, repo):
     present = take(host, repo, source + 'invoke_hook("pre")\n')
     assert surface.difference_groups(absent, present)["required"] == []
     assert any("HOOK MISSING" in line for line in surface.difference_groups(present, absent)["required"])
+    safe_present = take(host, repo, source + '_invoke_hook_safely("pre", logger, turn_id=tid)\n')
+    assert [row["name"] for row in safe_present["calls"] if row["kind"] == "hook"] == ["pre"]
 
 
 def test_provider_receivers_and_paths_use_the_memory_heuristic(host, repo):

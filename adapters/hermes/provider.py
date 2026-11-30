@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import wraps
-from typing import Any, Dict, List, Optional
+from typing import Any, cast
 
+from scope_recall.contracts import ContractError
 from scope_recall.core import MemoryCore
 from scope_recall.core.deadline import fits
+from scope_recall.core.deadline import remaining_seconds as request_remaining_seconds
 
+from ..clients.hermes_resident import bounded_hermes_host_memory, bounded_hermes_prompt
+from . import prefetch as prefetch_flow
 from .backpressure import HostBackpressure
 from .boundary import (
     SourceObservationLedger,
@@ -22,7 +30,6 @@ from .capture import CAPTURE_TIMEOUT_S, CaptureWriter
 from .capture_retry import SHUTDOWN_RETRY_SECONDS, CaptureRetry
 from .identity import HermesIdentity, HermesIdentityError
 from .outcomes import TurnOutcomeTracker
-from .prefetch import Prefetch
 from .protocol import PublicMemoryProvider
 from .request_binding import NativeRequests
 from .runtime_wiring import TrustedHostRuntime
@@ -38,19 +45,172 @@ _INPUT_OBSERVATION_CEILING_S = 20.0
 #: What a shutdown waits for captures whose store I/O runs without the adapter lock.  A tool result's write took
 #: 1.4-4.4 s on a busy shared store, past its own ``CAPTURE_TIMEOUT_S`` budget; 10 s covers that.
 _CAPTURE_DRAIN_WAIT_S = 10.0
+_DELIVERY_RESERVE_S = 0.02
+
+
+@dataclass(frozen=True)
+class _PrefetchWindow:
+    """The host clock deadline for one prefetch invocation."""
+
+    deadline: float
+
+    def remaining(self) -> float:
+        """Cap delivery by both the prefetch ceiling and any transport deadline."""
+        remaining = self.deadline - prefetch_flow.time.monotonic()
+        request_left = request_remaining_seconds()
+        return remaining if request_left is None else min(remaining, request_left)
+
+
+class _DeliveryStorage:
+    """Check the host deadline inside the confirmation transaction, before commit."""
+
+    def __init__(self, storage, window: _PrefetchWindow) -> None:
+        self._storage = storage
+        self._window = window
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._storage, name)
+
+    @contextmanager
+    def write(self, context, *, remaining_seconds=None):
+        """Roll back confirmation if validation and accounting consume the delivery reserve."""
+        with self._storage.write(context, remaining_seconds=remaining_seconds) as tx:
+            yield tx
+            if self._window.remaining() <= _DELIVERY_RESERVE_S:
+                raise ContractError("DEADLINE_EXCEEDED", "hermes_delivery")
+
+
+class _TimedDelivery:
+    """Supply Prefetch's final preparation and confirmation with one wall-clock budget."""
+
+    def __init__(self, core, window: _PrefetchWindow) -> None:
+        self._core = core
+        self._window = window
+        self.clock = core.clock
+
+    def prepare_session_injection(self, context, text, *, remaining_seconds, **options):
+        """Leave room for confirmation after fitting the actual response."""
+        left = self._window.remaining() - _DELIVERY_RESERVE_S
+        if left <= 0:
+            raise ContractError("DEADLINE_EXCEEDED", "hermes_delivery")
+        return self._core.prepare_session_injection(
+            context, text, remaining_seconds=min(left, remaining_seconds), **options
+        )
+
+    def confirm_session_brief(self, context, brief, *, remaining_seconds):
+        """Confirm only while the host still has time to receive the selected text."""
+        left = self._window.remaining() - _DELIVERY_RESERVE_S
+        if left <= 0:
+            return "brief_safety_unconfirmed"
+        core = self._core
+        if isinstance(core, MemoryCore):
+            # Share the prepared fences and diagnostics, with a request-local view of the writer.
+            core = copy(core)
+            cast(Any, core).storage = _DeliveryStorage(core.storage, self._window)
+        return core.confirm_session_brief(context, brief, remaining_seconds=min(left, remaining_seconds))
+
+
+class _HermesPrefetch(prefetch_flow.Prefetch):
+    """Bind native briefing and confirmation to the ordinary Prefetch flow."""
+
+    def __init__(self, adapter: ScopeRecallHermesAdapter) -> None:
+        super().__init__(adapter)
+        self._window: ContextVar[_PrefetchWindow | None] = ContextVar("hermes_prefetch_window", default=None)
+
+    def recall(self, query: str, *, session_id: str = "", hook_started_at: float | None = None) -> str:
+        """Bound long queries before constructing the request and keep the host's original deadline."""
+        started = prefetch_flow.time.monotonic() if hook_started_at is None else hook_started_at
+        window = _PrefetchWindow(started + prefetch_flow._PREFETCH_BUDGET_S)
+        if window.remaining() <= _DELIVERY_RESERVE_S:
+            return ""
+        token = self._window.set(window)
+        try:
+            query = bounded_hermes_prompt(query) if type(query) is str else query
+            return super().recall(query, session_id=session_id, hook_started_at=hook_started_at)
+        finally:
+            self._window.reset(token)
+
+    def _brief(self, core, context, generation):
+        """Prepare the session brief against the verified native memory present at session start."""
+        window = self._window.get()
+        if window is None:
+            return super()._brief(core, context, generation)
+        identity = self._adapter._require_identity()
+        session_id = context.session_id
+        if context.entry_id is not None:
+            session_id = session_id.removeprefix(f"{context.entry_id}:")
+        try:
+            entries = prefetch_flow.read_host_memory(
+                "hermes",
+                identity.hermes_home,
+                project=identity.hermes_home,
+                session_started=None,
+                session_id=session_id,
+                deadline=time.monotonic() + window.remaining() - _DELIVERY_RESERVE_S,
+            )
+        except Exception:  # noqa: BLE001 - the native snapshot is optional.
+            entries = frozenset()
+        left = min(0.2, window.remaining() - _DELIVERY_RESERVE_S)
+        empty = {"text": "", "tokens": 0, "elapsed_ms": 0}
+        if left <= 0 or not self._adapter._brief_lock.acquire(timeout=left):
+            return empty
+        try:
+            left = min(0.2, window.remaining() - _DELIVERY_RESERVE_S)
+            if left <= 0:
+                return empty
+            brief = core.session_brief(
+                context,
+                deliver=True,
+                compact=bool(generation),
+                remaining_seconds=left,
+                defer_confirmation=True,
+                host_memory_entries=bounded_hermes_host_memory(entries),
+            )
+            if brief.get("delivery_reason") == "entry_state:paused":
+                diagnostics = self._adapter._diagnostics
+                diagnostics.capability_gaps = (*diagnostics.capability_gaps, "entry_state:paused")
+            brief["_generation"] = generation
+            return brief
+        except (ContractError, sqlite3.Error, OSError, ValueError):
+            return empty
+        finally:
+            self._adapter._brief_lock.release()
+
+    def _confirm(self, core, context, session, turn, briefing, text, started, *, request_id=None):
+        """Preserve the selected response once confirmed, within the host's release window."""
+        window = self._window.get()
+        if window is None:
+            return super()._confirm(core, context, session, turn, briefing, text, started, request_id=request_id)
+        left = window.remaining() - _DELIVERY_RESERVE_S
+        if left <= 0 or not self._adapter._lock.acquire(timeout=left):
+            return ""
+        try:
+            delivery = _TimedDelivery(core, window)
+            return super()._confirm(delivery, context, session, turn, briefing, text, started, request_id=request_id)
+        finally:
+            self._adapter._lock.release()
+
+    def _local_recall(self, core, context, request, *, current_refs, turn_context, deadlines):
+        """Apply the same host snapshot bounds as the resident ingress."""
+        host_options, *rest = turn_context
+        if entries := host_options.get("host_memory_entries"):
+            host_options = {**host_options, "host_memory_entries": bounded_hermes_host_memory(entries)}
+        return super()._local_recall(
+            core, context, request, current_refs=current_refs, turn_context=(host_options, *rest), deadlines=deadlines
+        )
 
 
 def _participating_session(*, empty=None):
-    """Skip hooks only for an explicitly unbound session, preserving each hook's empty return value.
+    """Skip lifecycle hooks for unbound or uninitialized sessions, preserving each hook's empty return value.
 
-    Other initialization failures still reach the normal identity checks. A hook
-    cannot borrow an earlier session's identity or replay its captures here.
+    Initialization itself still raises so misconfigurations are reported; subsequent turn callbacks
+    cannot borrow an earlier session's identity or fail every turn after ``initialize`` was refused.
     """
 
     def decorate(method):
         @wraps(method)
         def guarded(self, *args, **kwargs):
-            if self._unbound_session:
+            if self._unbound_session or not self._initialized:
                 return empty
             return method(self, *args, **kwargs)
 
@@ -168,7 +328,7 @@ class ScopeRecallHermesAdapter(HermesToolSurface, _MemoryProviderBase):  # pyrig
         self._writer = CaptureWriter(self)
         self._turns = TurnCapture(self)
         self._native_requests = NativeRequests()
-        self._prefetch = Prefetch(self)
+        self._prefetch = _HermesPrefetch(self)
         self._binding = SessionBinding(self)
         self._calls = HostBackpressure(self)
         self._diagnostics = AdapterDiagnostics()
@@ -259,9 +419,7 @@ class ScopeRecallHermesAdapter(HermesToolSurface, _MemoryProviderBase):  # pyrig
     def _utc_now(self) -> str:
         if self._clock is not None and hasattr(self._clock, "utc_now"):
             return self._clock.utc_now()
-        from datetime import datetime, timezone
-
-        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
     def _recording_command(self, context, command: str, turn_id: str) -> None:
         """Apply an attested CLI recording command; remote replay supplies a durable command fence."""
@@ -285,9 +443,9 @@ class ScopeRecallHermesAdapter(HermesToolSurface, _MemoryProviderBase):  # pyrig
         self._diagnostics.pending_outcome_gaps = merged
 
     @_participating_session(empty="")
-    def prefetch(self, query: str, *, session_id: str = "") -> str:
-        """The turn's automatic recall (``Prefetch.recall``)."""
-        return self._prefetch.recall(query, session_id=session_id)
+    def prefetch(self, query: str, *, session_id: str = "", hook_started_at: float | None = None) -> str:
+        """Recall for this turn, using the server request's clock origin when forwarded."""
+        return self._prefetch.recall(query, session_id=session_id, hook_started_at=hook_started_at)
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         return None
@@ -295,6 +453,12 @@ class ScopeRecallHermesAdapter(HermesToolSurface, _MemoryProviderBase):  # pyrig
     @_serialized_host_event
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
         self._turns.start(turn_number, message, **kwargs)
+        self._keep_long_task_message(message)
+
+    def _keep_long_task_message(self, message: object) -> None:
+        """Retain the bounded recall view while capture and turn binding use the original message."""
+        if type(message) is str and len(message) > 8192:
+            self._current_task_message = bounded_hermes_prompt(message)
 
     @_participating_session()
     def observe_pre_llm(self, **kwargs) -> None:
@@ -315,7 +479,7 @@ class ScopeRecallHermesAdapter(HermesToolSurface, _MemoryProviderBase):  # pyrig
         callback timeout. Unfinished opener writes degrade to the durable retry buffer, and skipped steers remain in
         conversation history for ``post_llm_call``, ``on_pre_compress``, ``sync_turn`` and ``on_session_end``.
         """
-        if self._unbound_session:
+        if self._unbound_session or not self._initialized:
             return
         effective_deadline = time.monotonic() + _INPUT_OBSERVATION_CEILING_S if deadline is None else deadline
         remaining_wait = max(0.0, effective_deadline - time.monotonic())
@@ -324,12 +488,14 @@ class ScopeRecallHermesAdapter(HermesToolSurface, _MemoryProviderBase):  # pyrig
             self._calls.busy(event, kwargs)
             return
         try:
-            if self._unbound_session or (selected is not None and not selected()):
+            if self._unbound_session or not self._initialized or (selected is not None and not selected()):
                 return
             holder = "observe_pre_llm" if event == "pre_llm_call" else "observe_pre_api_request"
             with self._calls.holding(holder):
                 observer = self._turns.pre_llm if event == "pre_llm_call" else self._turns.pre_api
                 current = observer(deadline=effective_deadline, **kwargs)
+                if current and event == "pre_llm_call":
+                    self._keep_long_task_message(kwargs.get("user_message"))
                 identity = self._require_identity()
         finally:
             self._lock.release()
@@ -370,7 +536,7 @@ class ScopeRecallHermesAdapter(HermesToolSurface, _MemoryProviderBase):  # pyrig
         assistant_content: str,
         *,
         session_id: str = "",
-        messages: Optional[List[Dict[str, Any]]] = None,
+        messages: list[dict[str, Any]] | None = None,
     ) -> None:
         """Write the finished turn (``TurnCapture.sync``); one turn at a time, and a shutdown waits for it."""
         if not self._initialized:
@@ -386,7 +552,7 @@ class ScopeRecallHermesAdapter(HermesToolSurface, _MemoryProviderBase):  # pyrig
         record_memory_write(self, action, target, content, metadata)
 
     @_participating_session()
-    def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
+    def on_session_end(self, messages: list[dict[str, Any]]) -> None:
         if not self._initialized:
             return
         # One capture pass (``steer_deadline``) for the steers and the retry inside ``end``. The steers' store
@@ -413,7 +579,7 @@ class ScopeRecallHermesAdapter(HermesToolSurface, _MemoryProviderBase):  # pyrig
         )
 
     @_participating_session(empty="")
-    def on_pre_compress(self, messages: List[Dict[str, Any]], **kwargs) -> str:
+    def on_pre_compress(self, messages: list[dict[str, Any]], **kwargs) -> str:
         # One budget for the hook's captures: what the retry pass leaves of it is the steers'.
         deadline = steer_deadline()
         with self._lock, self._calls.holding("on_pre_compress"):
@@ -443,12 +609,15 @@ class ScopeRecallHermesAdapter(HermesToolSurface, _MemoryProviderBase):  # pyrig
         return ""
 
     def shutdown(self) -> None:
+        from .hooks import unregister_adapter
+
+        # Drop global hook routing immediately so an evicted speaker's background drain cannot
+        # compete with a newly bound speaker on the same session while ``sync_turn`` finishes.
+        unregister_adapter(self)
         # A turn being written is finished first (``sync_turn``), as if it held the adapter lock throughout, and so
         # is a tool hook's capture whose store I/O runs without the lock, for at most ``_CAPTURE_DRAIN_WAIT_S``: its
         # bookkeeping needs the session it was said in.  One still writing after that is counted, not waited out.
         with self._sync_lock, self._lock:
-            from .hooks import unregister_adapter
-
             unregister_adapter(self)
             deadline = time.monotonic() + _CAPTURE_DRAIN_WAIT_S
             while self._captures_in_flight and time.monotonic() < deadline:
@@ -457,6 +626,7 @@ class ScopeRecallHermesAdapter(HermesToolSurface, _MemoryProviderBase):  # pyrig
             # What the buffer still holds is written once more, in the time the drain left and at least a capture's.
             # What that pass cannot store is kept on disk for replay at the next start.
             # An evicted agent keeps its adapter without a shutdown; the retry thread writes its buffer.
+            self._binding.stop_ingress_replay()
             self._retry.wake.set()
             seconds = min(SHUTDOWN_RETRY_SECONDS, max(CAPTURE_TIMEOUT_S, deadline - time.monotonic()))
             pass_deadline = time.monotonic() + seconds

@@ -20,7 +20,12 @@ from typing import Any
 
 import scope_recall
 from scope_recall._version import __version__
-from scope_recall.adapters.clients.config import CodexConfigError, load_codex_config, load_shared_client
+from scope_recall.adapters.clients.config import (
+    CodexConfigError,
+    load_codex_config,
+    load_shared_client,
+    parse_remote_project_roots,
+)
 from scope_recall.adapters.hermes.audiences import LOCAL_PLATFORMS, LOCAL_USER_ID
 from scope_recall.adapters.hermes.identity import unbound_session_hint
 from scope_recall.adapters.hermes.shared_entries import read_attachment, read_shared_payload, shared_entry_manifest
@@ -622,13 +627,38 @@ def _entry_account_state(pin: object, audiences: object) -> str:
     return _local_account_state(pin)
 
 
+def _check_remote_entry(report: DoctorReport, path: Path) -> bool:
+    """Report missing project grants and return the entry's owner attestation."""
+    try:
+        raw = _read_control_file(path)
+    except (OSError, ValueError):
+        return False
+    if raw is None:
+        return False
+    try:
+        roots = parse_remote_project_roots(raw.get("project_roots", []))
+    except CodexConfigError:
+        roots = ()
+    if not roots:
+        record_check(
+            report,
+            "remote_project_roots",
+            "unconfigured",
+            "No valid project_roots in remote-server.json. "
+            "Configure --project-root to verify remote working directories.",
+        )
+    return raw.get("owner_attested") is True
+
+
 def _check_local_account(
     report: DoctorReport, instance: Path, binding, data_directory: Path
 ) -> tuple[dict[str, str], str | None]:
     """Read per-entry local OS account states and grade only the inspected local installation or entry."""
     entry_accounts: dict[str, str] = {}
     active_state: str | None = None
-    remote_forwarded = (_hermes_data_dir(instance) / "remote-server.json").is_file()
+    remote_config = _hermes_data_dir(instance) / "remote-server.json"
+    remote_forwarded = remote_config.is_file()
+    remote_owner_attested = remote_forwarded and _check_remote_entry(report, remote_config)
     try:
         if binding.installation_kind == "shared":
             payload = read_shared_payload(data_directory)
@@ -637,7 +667,7 @@ def _check_local_account(
                     record.get("local_account_id"), record.get("audiences")
                 )
             active_id = report.shared_store.get("entry_id")
-            if active_id in entry_accounts and not remote_forwarded:
+            if active_id in entry_accounts and (not remote_forwarded or remote_owner_attested):
                 active_state = entry_accounts[active_id]
         elif HOSTS[report.host].integration == "provider":
             from scope_recall.adapters.hermes.shared_entries import load_binding_for_home
@@ -1059,6 +1089,23 @@ def _check_capture_authorization(report: DoctorReport, instance: Path, binding) 
         )
 
 
+def _check_local_reranker(report: DoctorReport, data_directory: Path) -> None:
+    """Report optional reranker availability without changing the store's health classification."""
+    from scope_recall.runtime.local_reranker import (
+        LocalRerankerError,
+        local_reranker_status,
+        resolve_shared_model_dir,
+    )
+
+    try:
+        status = local_reranker_status(resolve_shared_model_dir(data_directory))
+    except LocalRerankerError as exc:
+        status = exc.code
+    except OSError:
+        status = "local_reranker_cache_unreadable"
+    record_check(report, "local_reranker", "ok" if status == "ready" else "skipped", status)
+
+
 def run_doctor(
     *,
     host: str,
@@ -1101,6 +1148,7 @@ def run_doctor(
     package_health.apply_package_health(report, instance, probe)
     check_runtime_config_present(report, data_directory)
     _check_vector_threshold(report, binding, data_directory, instance=instance)
+    _check_local_reranker(report, data_directory)
 
     readable = check_storage(report, binding, data_directory)
     if entry_accounts:

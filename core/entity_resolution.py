@@ -9,8 +9,15 @@ from copy import deepcopy
 
 from ..contracts import Alias, ClaimProposal, ContractError, validate_payload
 from . import private
-from .aliases import ENTITY_KINDS, entity_alias_proof, validate_alias_target
-from .claims import Qualification, evidence_refs, valid_at
+from .aliases import (
+    ENTITY_KINDS,
+    affirmative_self_alias_in_text,
+    entity_alias_proof,
+    entity_identifiers_conflict,
+    entity_relation_conflicts_in_text,
+    validate_alias_target,
+)
+from .claims import Qualification, effective_origin, evidence_refs, valid_at
 from .entity_names import checked, eligible_entity_name
 from .evidence_support import SupportVerdict
 from .language_resources import prompt_text
@@ -19,10 +26,11 @@ from .semantic_proposals import support_messages
 from .source_qualification import bound_literal
 from .subject_binding import quote_neighbourhood
 
+_ENTITY_ROOT_ORIGINS = frozenset({"human_direct", "tool_observation", "external_document", "assistant_visible"})
+
 
 def live_entity(tx, ref: str, revision: int, now: str):
-    """Read a current, unconditional, human-sourced fact in the exact audience."""
-    from .claims import effective_origin
+    """Read a current, unconditional entity with complete, admissible roots in the exact audience."""
     from .visibility import allowed
 
     version = tx.claims.version(ref, revision)
@@ -41,22 +49,42 @@ def live_entity(tx, ref: str, revision: int, now: str):
         raise ContractError("ACCESS_DENIED", "entity_identity")
     if version.payload.get("conditions") or not allowed(tx, "claim", ref, automatic=False):
         raise ContractError("ACCESS_DENIED", "entity")
-    sources = tx.claims.live_sources(evidence_refs(version.payload), version.scope_id)
-    roots = tx.claims.roots(evidence_refs(version.payload))
-    if not roots or any(
-        effective_origin(root) != "human_direct" or root.capture_state != "complete" or root.capture_gaps
-        for root in roots
-    ):
-        raise ContractError("ACCESS_DENIED", "entity_source")
+    refs = evidence_refs(version.payload)
+    sources = tx.claims.live_sources(refs, version.scope_id)
+    principals = _entity_source_principals(tx.claims.roots(refs), sources)
     if any(
-        root.source_principal is not None and root.source_principal.get("principal_ref") == version.payload["subject"]
-        for root in roots
+        principal is not None and principal.get("principal_ref") == version.payload["subject"]
+        for principal in principals
     ):
         raise ContractError("ACCESS_DENIED", "entity_identity")
     rules = private.active_intervals(tx, now)
     if any(private.source_blocked(rules, source) for source in sources):
         raise ContractError("ACCESS_DENIED", "private_mode")
     return version, tuple(sources)
+
+
+def _entity_source_principals(roots, sources):
+    """Check evidence authority and completeness for an active entity endpoint."""
+    if roots and all(
+        effective_origin(root) in _ENTITY_ROOT_ORIGINS and root.capture_state == "complete" and not root.capture_gaps
+        for root in roots
+    ):
+        return tuple(root.source_principal for root in roots)
+    # An already active endpoint may cite a standalone assistant message directly
+    # for identity judging. Linked messages follow the ordinary root chain.
+    if (
+        not roots
+        and sources
+        and all(
+            source.event["origin"] == "assistant_visible"
+            and not source.event["evidence_refs"]
+            and source.event["capture_state"] == "complete"
+            and not source.capture_gaps
+            for source in sources
+        )
+    ):
+        return tuple(source.event.get("source_principal") for source in sources)
+    raise ContractError("ACCESS_DENIED", "entity_source")
 
 
 def entity_messages(source, sources, candidates, *, names=None):
@@ -101,6 +129,45 @@ def entity_name_evidenced(source, name, *, sources=()):
     return False
 
 
+def self_alias_eligible(source, name: str, *, sources=()) -> bool:
+    """Return True when cited evidence affirmatively binds a non-subject surface name as an alias of subject."""
+    subject = source.payload["subject"]
+    if name == subject:
+        return eligible_entity_name(subject)
+    if not eligible_entity_name(name) or not entity_name_evidenced(source, name, sources=sources):
+        return False
+    by_ref = {(item.ref, item.revision): _source_text(item) for item in sources}
+    for span in source.payload["evidence_spans"]:
+        quote = span["quote"]
+        if affirmative_self_alias_in_text(quote, subject, name):
+            return True
+        content = by_ref.get((span["source_ref"], span["source_revision"]), "")
+        if content and affirmative_self_alias_in_text(quote_neighbourhood(content, quote), subject, name):
+            return True
+    return False
+
+
+def entity_merge_conflicts(source, target, name: str, *, sources=()) -> bool:
+    """Reject merges whose cited evidence states non-equivalence, containment, or a non-identity role."""
+    source_subject = source.payload["subject"]
+    target_subject = target.payload["subject"]
+    by_ref = {(item.ref, item.revision): _source_text(item) for item in sources}
+    for span in (*source.payload.get("evidence_spans", ()), *target.payload.get("evidence_spans", ())):
+        quote = span.get("quote", "")
+        window = quote
+        content = by_ref.get((span.get("source_ref"), span.get("source_revision")), "")
+        if content:
+            window = quote_neighbourhood(content, quote)
+        for text in (quote, window):
+            if (
+                entity_relation_conflicts_in_text(text, name, target_subject)
+                or entity_relation_conflicts_in_text(text, source_subject, target_subject)
+                or entity_relation_conflicts_in_text(text, source_subject, name)
+            ):
+                return True
+    return False
+
+
 def publish_entity_merge(tx, source, target, decision: SupportVerdict, *, now: str, name=None, only_unmerged=False):
     """Publish a prepared same-entity decision under the caller's writer lease.
 
@@ -119,15 +186,26 @@ def publish_entity_merge(tx, source, target, decision: SupportVerdict, *, now: s
     if len(kinds) > 1:
         raise ContractError("DERIVATION_INVALID", "entity_type")
     current, source_records = live_entity(tx, source.ref, source.revision, now)
-    destination, _ = live_entity(tx, target.ref, target.revision, now)
+    destination, target_records = live_entity(tx, target.ref, target.revision, now)
     if current.payload != source.payload or destination.payload != target.payload:
         raise ContractError("VERSION_CONFLICT", "entity")
-    name = source.payload["subject"] if name is None else name
-    if not eligible_entity_name(target.payload["subject"]) or not entity_name_evidenced(
-        source, name, sources=source_records
+    source_subject = source.payload["subject"]
+    target_subject = target.payload["subject"]
+    name = source_subject if name is None else name
+    if entity_identifiers_conflict(source_subject, name, target_subject):
+        raise ContractError("DERIVATION_INVALID", "entity_conflicting_identifier")
+    if (
+        not eligible_entity_name(target_subject)
+        or not eligible_entity_name(name)
+        or not entity_name_evidenced(source, name, sources=source_records)
     ):
         raise ContractError("DERIVATION_INVALID", "entity_name")
-    if name == target.payload["subject"]:
+    all_records = (*source_records, *target_records)
+    if entity_merge_conflicts(source, target, name, sources=all_records) or (
+        name != source_subject and not self_alias_eligible(source, name, sources=source_records)
+    ):
+        raise ContractError("DERIVATION_INVALID", "entity_conflicting_relation")
+    if name == target_subject:
         checked(tx, source, name, target)
         return None
     proposal = _alias_proposal(source, target, name)

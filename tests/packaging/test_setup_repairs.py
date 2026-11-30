@@ -852,3 +852,49 @@ def test_uninstall_preserves_the_host_configuration_access_boundary(fake_user):
     acl = win32security.GetFileSecurity(str(path), 4).GetSecurityDescriptorDacl()
     assert acl.GetAceCount() == 1
     assert win32security.ConvertSidToStringSid(acl.GetAce(0)[2]) == "S-1-3-4"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_setup_refreshes_only_an_enabled_local_codex_launcher(fake_user, monkeypatch, enabled):
+    """An existing cache is owned by Codex; refresh it through the same personal marketplace."""
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+
+    from scope_recall.maintenance.setup_activation import register_codex
+    from scope_recall.maintenance.setup_existing import _catalog_target
+
+    home = fake_user / ".codex"
+    target = fake_user / "plugins" / "scope-recall-codex"
+    cache = home / "plugins/cache/personal/scope-recall-codex/4.0.7"
+    selector = "scope-recall-codex@personal"
+    for directory in (target, cache):
+        (directory / ".codex-plugin").mkdir(parents=True)
+        (directory / ".codex-plugin/plugin.json").write_text(
+            json.dumps({"name": target.name, "version": "4.0.7"}), encoding="utf-8"
+        )
+    (target / ".mcp.json").write_text('{"mcpServers":{"scope-recall":{"command":"new"}}}', encoding="utf-8")
+    (cache / ".mcp.json").write_text('{"mcpServers":{"scope-recall":{"command":"old"}}}', encoding="utf-8")
+    catalog = fake_user / ".agents/plugins/marketplace.json"
+    catalog.parent.mkdir(parents=True)
+    source = {"source": "local", "path": "./plugins/scope-recall-codex"}
+    catalog.write_text(json.dumps({"name": "personal", "plugins": [{"name": target.name, "source": source}]}))
+    policy = f'[plugins."{selector}"]\nenabled = {str(enabled).lower()}\n'
+    (home / "config.toml").write_text(policy, encoding="utf-8")
+    calls = []
+
+    def native_add(argv, **options):
+        assert argv[1:4] == ["plugin", "add", selector]
+        assert Path(options["env"]["CODEX_HOME"]) == home
+        calls.append(selector)
+        shutil.copyfile(target / ".mcp.json", cache / ".mcp.json")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(shutil, "which", lambda _: "codex")
+    monkeypatch.setattr(subprocess, "run", native_add)
+    assert _catalog_target(home / "skills/scope-recall", fake_user) == target.resolve()
+    register_codex(home, target, fake_user, [])
+    register_codex(home, target, fake_user, [])
+    assert calls == ([selector] if enabled else [])
+    assert len(json.loads(catalog.read_text())["plugins"]) == 1
+    assert (home / "config.toml").read_text() == policy

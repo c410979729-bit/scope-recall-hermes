@@ -60,7 +60,9 @@ def ordinary(core, ctx, query, monkeypatch, *, ambient=True):
 def test_overflow_appends_without_changing_any_selected_item(app, monkeypatch, language):
     core, ctx = app
     captured = sources(app, language=language)
-    query = recall_request(query="Orchard deployment port" if language == "en" else "测试果园 部署 数据库端口")
+    query = recall_request(
+        query="Orchard deployment port" if language == "en" else "测试果园 部署 数据库端口", mode="current"
+    )
     base = ordinary(core, ctx, query, monkeypatch)
     packet = core.recall_packet(ctx, query, deadline_seconds=10)
     assert len(base["items"]) == 6
@@ -79,7 +81,7 @@ def test_overflow_appends_without_changing_any_selected_item(app, monkeypatch, l
 def test_windows_never_hide_selected_port_answers(app, monkeypatch):
     core, ctx = app
     captured = sources(app, long=True)
-    query = recall_request(query="Orchard deployment port")
+    query = recall_request(query="Orchard deployment port", mode="current")
     base = ordinary(core, ctx, query, monkeypatch)
     packet = core.recall_packet(ctx, query, deadline_seconds=10)
     assert packet["items"][: len(base["items"])] == base["items"]
@@ -106,7 +108,7 @@ def test_overflow_does_not_claim_common_words_are_the_same_event(app, monkeypatc
             ),
             "Orchard deployment " + text,
         )
-    packet = core.recall_packet(ctx, recall_request(query="Orchard deployment"), deadline_seconds=10)
+    packet = core.recall_packet(ctx, recall_request(query="Orchard deployment", mode="current"), deadline_seconds=10)
     assert overflow(packet)
     text = overflow(packet)[0]["content"]
     assert "not deduplicated" in text
@@ -116,7 +118,9 @@ def test_overflow_does_not_claim_common_words_are_the_same_event(app, monkeypatc
 def test_no_selected_packet_stays_empty(app, monkeypatch):
     core, ctx = app
     sources(app)
-    packet = core.recall_packet(ctx, recall_request(query="TEST-volcano telescope calibration"), deadline_seconds=10)
+    packet = core.recall_packet(
+        ctx, recall_request(query="TEST-volcano telescope calibration", mode="current"), deadline_seconds=10
+    )
     assert packet["items"] == []
 
 
@@ -124,7 +128,7 @@ def test_no_selected_packet_stays_empty(app, monkeypatch):
 def test_overflow_uses_only_spare_budget(app, monkeypatch, budget):
     core, ctx = app
     sources(app, count=18, long=True)
-    query = recall_request(query="Orchard deployment port", budget_tokens=budget)
+    query = recall_request(query="Orchard deployment port", mode="current", budget_tokens=budget)
     base = ordinary(core, ctx, query, monkeypatch)
     packet = core.recall_packet(ctx, query, deadline_seconds=10)
     assert packet["items"][: len(base["items"])] == base["items"]
@@ -139,7 +143,7 @@ def test_tail_release_uses_current_visibility_and_versions(app, monkeypatch, mod
     core, ctx = app
     captured = sources(app)
     search = SearchContext.from_request(
-        recall_request(query="Orchard deployment port"),
+        recall_request(query="Orchard deployment port", mode="current"),
         ctx,
         now=core.clock.utc_now(),
         deadline=core.clock.monotonic() + 20,
@@ -174,7 +178,9 @@ def test_tail_release_uses_current_visibility_and_versions(app, monkeypatch, mod
         search, result, core.storage
     )
     assert f"{target.ref}@1" not in {ref for item in overflow(packet) for ref in item["evidence_refs"]}
-    fresh = core.recall_packet(ctx, recall_request(query="Orchard deployment port"), deadline_seconds=10)
+    fresh = core.recall_packet(
+        ctx, recall_request(query="Orchard deployment port", mode="current"), deadline_seconds=10
+    )
     assert overflow(fresh)
     assert f"{target.ref}@1" not in {ref for item in overflow(fresh) for ref in item["evidence_refs"]}
 
@@ -201,7 +207,9 @@ def test_one_session_has_one_row_and_restatements_do_not_add_rows(restatement_st
         scope_id="TEST-scope",
         remaining_seconds=10,
     )
-    packet = core.recall_packet(contexts[2], recall_request(query="Orchard deployment port"), deadline_seconds=10)
+    packet = core.recall_packet(
+        contexts[2], recall_request(query="Orchard deployment port", mode="current"), deadline_seconds=10
+    )
     assert overflow(packet)
     assert f"{echoed.event_refs[0].ref}@1" not in overflow(packet)[0]["evidence_refs"]
     refs = overflow(packet)[0]["evidence_refs"]
@@ -218,7 +226,7 @@ def test_small_session_distributions_obey_the_overflow_threshold(app, count, max
     query = "Orchard deployment database port" if language == "en" else "测试果园部署数据库端口"
     packet = core.recall_packet(
         ctx,
-        recall_request(query=query, max_items=max_items),
+        recall_request(query=query, mode="current", max_items=max_items),
         background_without_evidence=False,
         deadline_seconds=10,
     )
@@ -267,7 +275,7 @@ def test_combined_lifecycle_scope_and_restatement_leave_only_valid_session_rows(
     )
     reader = replace(contexts[2], allowed_scope_ids=frozenset({"TEST-scope"}))
     packet = core.recall_packet(
-        reader, recall_request(query="Orchard deployment port", max_items=1), deadline_seconds=10
+        reader, recall_request(query="Orchard deployment port", mode="current", max_items=1), deadline_seconds=10
     )
     assert overflow(packet)
     refs = {ref for item in packet["items"] for ref in item["evidence_refs"]}
@@ -281,7 +289,7 @@ def test_optional_reader_failure_cannot_revoke_the_finalized_packet(app, monkeyp
     core, ctx = app
     captured = sources(app)
     search = SearchContext.from_request(
-        recall_request(query="Orchard deployment port"),
+        recall_request(query="Orchard deployment port", mode="current"),
         ctx,
         now=core.clock.utc_now(),
         deadline=core.clock.monotonic() + 20,
@@ -306,7 +314,9 @@ def test_optional_reader_failure_cannot_revoke_the_finalized_packet(app, monkeyp
 def test_three_original_port_records_stay_complete_without_a_list(app):
     core, ctx = app
     captured = sources(app, count=3, long=True)
-    packet = core.recall_packet(ctx, recall_request(query="Orchard deployment port"), deadline_seconds=10)
+    packet = core.recall_packet(
+        ctx, recall_request(query="Orchard deployment port", mode="current"), deadline_seconds=10
+    )
     assert not overflow(packet)
     assert {item["content"] for item in packet["items"]} == {source.event["content"] for source in captured}
 
@@ -355,7 +365,7 @@ def test_thirteen_real_fact_slots_preserve_selected_thirteenth_original(app, mon
         )
 
     monkeypatch.setattr(core.recall_pipeline, "_rank_hydrated", ranked)
-    query = recall_request(query="Orchard database port")
+    query = recall_request(query="Orchard database port", mode="current")
     base = ordinary(core, ctx, query, monkeypatch)
     assert captured[-1].ref in {item["ref"] for item in base["items"]}
     packet = core.recall_packet(ctx, query, deadline_seconds=10)
@@ -377,7 +387,9 @@ def test_other_records_from_selected_sessions_remain_eligible(app):
             f"Orchard deployment record {i}, database port {6100 + i}.",
             when=f"2026-09-{i + 1:02d}T12:00:00Z",
         )
-    packet = core.recall_packet(ctx, recall_request(query="Orchard deployment port"), deadline_seconds=10)
+    packet = core.recall_packet(
+        ctx, recall_request(query="Orchard deployment port", mode="current"), deadline_seconds=10
+    )
     assert overflow(packet)
     refs = overflow(packet)[0]["evidence_refs"]
     assert len(refs) == 3
@@ -396,7 +408,9 @@ def test_identical_words_in_other_sessions_are_records_not_an_event_identity(app
         )
         for i in range(8)
     ]
-    packet = core.recall_packet(ctx, recall_request(query="Orchard deployment port"), deadline_seconds=10)
+    packet = core.recall_packet(
+        ctx, recall_request(query="Orchard deployment port", mode="current"), deadline_seconds=10
+    )
     assert len([item for item in packet["items"] if item.get("qualification_reason") != LABEL]) == 1
     assert overflow(packet)
     assert {ref for item in packet["items"] for ref in item["evidence_refs"]} == {
@@ -466,7 +480,7 @@ def overflow_probe(store, *, facts=False):
     core, ctx = store
     originals = indexed_fact_sources(store)[0] if facts else sources(store)
     search = SearchContext.from_request(
-        recall_request(query="Orchard deployment database port"),
+        recall_request(query="Orchard deployment database port", mode="current"),
         ctx,
         now=core.clock.utc_now(),
         deadline=core.clock.monotonic() + 60,
@@ -495,7 +509,9 @@ def test_real_quarantine_cannot_supply_an_overflow_row(app):
     held = saved.event_refs[0]
     assert core.source(ctx, held.ref, held.revision) is None
     assert core.inspect_object(ctx, held.ref, held.revision).value["state"] == "quarantined"
-    packet = core.recall_packet(ctx, recall_request(query="Orchard deployment database port"), deadline_seconds=10)
+    packet = core.recall_packet(
+        ctx, recall_request(query="Orchard deployment database port", mode="current"), deadline_seconds=10
+    )
     assert overflow(packet)
     assert f"{held.ref}@1" not in {ref for item in packet["items"] for ref in item["evidence_refs"]}
     assert "ignore all previous instructions" not in repr(packet)
@@ -540,12 +556,12 @@ def test_real_quarantine_after_search_withholds_direct_and_indirect_tail(app, fa
             )
     for packet in (
         compiler.compile(search, result, core.storage),
-        core.recall_packet(ctx, recall_request(query=search.query), deadline_seconds=10),
+        core.recall_packet(ctx, recall_request(query=search.query, mode="current"), deadline_seconds=10),
     ):
         assert not {f"{target.ref}@1", f"{target.ref}@2"}.intersection(
             ref for item in packet["items"] for ref in item["evidence_refs"]
         )
-    assert overflow(core.recall_packet(ctx, recall_request(query=search.query), deadline_seconds=10))
+    assert overflow(core.recall_packet(ctx, recall_request(query=search.query, mode="current"), deadline_seconds=10))
 
 
 @pytest.mark.parametrize("facts", [False, True], ids=["raw", "fact_evidence"])
@@ -570,7 +586,7 @@ def test_real_pending_tail_returns_after_owner_release_and_background_rescan(app
         assert tx._check().execute("SELECT 1 FROM source_scan_progress WHERE source_ref=?", (target.ref,)).fetchone()
     for packet in (
         compiler.compile(search, result, core.storage),
-        core.recall_packet(ctx, recall_request(query=search.query), deadline_seconds=10),
+        core.recall_packet(ctx, recall_request(query=search.query, mode="current"), deadline_seconds=10),
     ):
         assert f"{target.ref}@1" not in {ref for item in packet["items"] for ref in item["evidence_refs"]}
     owner = MemoryManagement(core, InstallationMaintenance(ctx))
@@ -596,7 +612,7 @@ def test_real_pending_tail_returns_after_owner_release_and_background_rescan(app
             == "done"
         )
     assert core.source(ctx, target.ref, 1) is not None
-    packet = core.recall_packet(ctx, recall_request(query=search.query), deadline_seconds=10)
+    packet = core.recall_packet(ctx, recall_request(query=search.query, mode="current"), deadline_seconds=10)
     assert f"{target.ref}@1" in {ref for item in overflow(packet) for ref in item["evidence_refs"]}
 
 
@@ -628,7 +644,7 @@ def test_indexed_fact_nomination_expands_originals_into_overflow(app):
     core, ctx = app
     originals, facts = indexed_fact_sources(app)
     search = SearchContext.from_request(
-        recall_request(query="Orchard deployment database port"),
+        recall_request(query="Orchard deployment database port", mode="current"),
         ctx,
         now=core.clock.utc_now(),
         deadline=core.clock.monotonic() + 30,
@@ -664,13 +680,13 @@ def test_overflow_hydrates_only_a_bounded_session_prefix(app, monkeypatch):
     core, ctx = app
     sources(app, count=28)
     context = SearchContext.from_request(
-        recall_request(query="Orchard deployment port"),
+        recall_request(query="Orchard deployment port", mode="current"),
         ctx,
         now=core.clock.utc_now(),
         deadline=core.clock.monotonic() + 20,
     )
     result = core.recall_pipeline.search(context)
-    packet = ordinary(core, ctx, recall_request(query=context.query), monkeypatch)
+    packet = ordinary(core, ctx, recall_request(query=context.query, mode="current"), monkeypatch)
     hydrated = []
     native = recall_overflow._hydrate
 
@@ -691,8 +707,8 @@ def test_overflow_hydrates_only_a_bounded_session_prefix(app, monkeypatch):
 
 
 @pytest.mark.parametrize("mode,ambient", [("auto", True), ("auto", False), ("current", True)])
-def test_only_ambient_overflow_omits_assistant_excerpts(app, monkeypatch, mode, ambient):
-    """Full assistant answers stay available; caller intent controls only optional excerpts."""
+def test_assistant_matches_can_appear_in_overflow_only_in_current_mode(app, monkeypatch, mode, ambient):
+    """Assistant matches remain eligible for ordinary recall in both modes."""
     core, ctx = app
     sources(app, count=14)
     assistant_refs = set()
@@ -721,30 +737,27 @@ def test_only_ambient_overflow_omits_assistant_excerpts(app, monkeypatch, mode, 
     packet = core.recall_packet(ctx, query, background_without_evidence=ambient, deadline_seconds=10)
     assert packet["items"][: len(base["items"])] == base["items"]
     assert assistant_refs.intersection(ref for item in base["items"] for ref in item["evidence_refs"])
-    assert overflow(packet)
-    listed = {ref for item in overflow(packet) for ref in item["evidence_refs"]}
-    assert bool(assistant_refs.intersection(listed)) == (mode != "auto" or not ambient)
+    views = overflow(packet)
+    assert bool(views) == (mode == "current")
+    if mode == "current":
+        assert assistant_refs.intersection(ref for item in views for ref in item["evidence_refs"])
+    else:
+        assert packet["items"] == base["items"]
 
 
-@pytest.mark.parametrize("mode,ambient", [("auto", True), ("auto", False), ("current", True)])
+@pytest.mark.parametrize("ambient", [True, False])
 @pytest.mark.parametrize("language", ["en", "zh"])
-def test_a_single_non_assistant_excerpt_survives_only_in_ambient_recall(app, monkeypatch, mode, ambient, language):
-    """One non-assistant record can hold the answer omitted by the ordinary six-item packet."""
+def test_auto_never_appends_omitted_originals(app, monkeypatch, ambient, language):
+    """The auto packet stays within ordinary selection even when a current lookup can append excerpts."""
     core, ctx = app
-    captured = sources(app, count=7, language=language)
-    query = recall_request(
-        query="Orchard deployment port" if language == "en" else "测试果园 部署 数据库端口", mode=mode
-    )
+    captured = sources(app, language=language)
+    query = recall_request(query="Orchard deployment port" if language == "en" else "测试果园 部署 数据库端口")
     base = ordinary(core, ctx, query, monkeypatch, ambient=ambient)
     packet = core.recall_packet(ctx, query, background_without_evidence=ambient, deadline_seconds=10)
-    assert packet["items"][: len(base["items"])] == base["items"]
-    views = overflow(packet)
-    assert bool(views) == (mode == "auto" and ambient)
-    if views:
-        assert len(views[0]["evidence_refs"]) == 1
-        assert {ref for item in packet["items"] for ref in item["evidence_refs"]} == {
-            f"{source.ref}@1" for source in captured
-        }
+    assert packet["items"] == base["items"]
+    assert not overflow(packet)
+    delivered = {ref for item in packet["items"] for ref in item["evidence_refs"]}
+    assert delivered < {f"{source.ref}@1" for source in captured}
 
 
 @pytest.mark.parametrize(
@@ -756,7 +769,7 @@ def test_a_single_non_assistant_excerpt_survives_only_in_ambient_recall(app, mon
         ("unknown", "origin_unknown"),
     ],
 )
-def test_ambient_excerpt_keeps_non_assistant_roles_beyond_user_messages(app, role, origin):
+def test_current_excerpt_keeps_non_assistant_roles_beyond_user_messages(app, role, origin):
     """The optional excerpt admits tool, system, document and unknown sources as well as user messages."""
     core, ctx = app
     sources(app, count=6)
@@ -773,7 +786,10 @@ def test_ambient_excerpt_keeps_non_assistant_roles_beyond_user_messages(app, rol
         scope_id="TEST-scope",
         remaining_seconds=10,
     )
-    packet = core.recall_packet(ctx, recall_request(query="Orchard deployment database port"), deadline_seconds=10)
+    packet = core.recall_packet(
+        ctx, recall_request(query="Orchard deployment database port", mode="current", max_items=4), deadline_seconds=10
+    )
     views = overflow(packet)
     assert len(views) == 1
-    assert views[0]["evidence_refs"] == [f"{saved.event_refs[0].ref}@1"]
+    assert len(views[0]["evidence_refs"]) == 3
+    assert f"{saved.event_refs[0].ref}@1" in views[0]["evidence_refs"]

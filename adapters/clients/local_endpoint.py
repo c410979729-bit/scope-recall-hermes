@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 import secrets
 import sys
@@ -26,24 +27,49 @@ from typing import Any
 from ..._version import __version__
 from ...host_registry import RESIDENT_HOSTS
 from ...runtime.instance_config import RESIDENT_RECALL_MINUTES_BOUNDS
+from ...runtime.local_reranker import (
+    NONCE_HEADER as _NONCE,
+)
+from ...runtime.local_reranker import (
+    PROOF_HEADER as _PROOF,
+)
+from ...runtime.local_reranker import (
+    PROOF_SECONDS,
+    RERANK_MAX_SECONDS,
+    model_status_paths,
+    resolve_shared_model_dir,
+    validate_rerank_max_length,
+    warm_local_reranker,
+)
+from ...runtime.local_reranker import (
+    loopback_hello as _hello,
+)
+from ...runtime.local_reranker import (
+    loopback_proof as _proof,
+)
+from ...runtime.local_reranker import (
+    matches_loopback_proof as _proven,
+)
 from ...runtime.validation import strict_int
 from ...runtime.worker_launch import detached_creationflags
 from ..installation import MANIFEST_FILENAME
 from ..shared_entries import attachment_path, read_attachment
-from .config import CodexConfigError, load_shared_client
+from .config import CodexConfigError, file_stamp, load_shared_client
 from .handler import CodexHookHandler
 from .hermes_resident import HermesResidentHandler, load_hermes_resident_target, resident_entries
 
 #: What a hook may send: its payload (a hook's own stdin is at most 64 KiB, and written as ASCII JSON a character
 #: of it takes up to six bytes) and the refs and gaps of its capture.
 MAX_REQUEST_BYTES = 7 * 65536
+RERANK_MAX_BYTES = 262144
+MAX_RERANK_CONCURRENT = 4
+RERANK_READ_TIMEOUT_SECONDS = 5.0
+_RERANK_STATUS_CACHE_SECONDS = 30.0
+_RERANK_PROOF_DIGEST_HEX = frozenset("0123456789abcdef")
 #: Seconds a hook waits to connect, and then for the server's proof.  A live server on this machine takes the
 #: connection at once; one that does not prove itself in time loses its name, with time left to try the next: a hung
 #: first name would take all of ``FIND_SECONDS``, and kept, it would cost every later prompt its wait.
 CONNECT_SECONDS = 0.3
-#: A server serving several recalls at once proves itself in 0.15-0.3 s (each hand-over of Python's lock waits for a
-#: timer tick on Windows): at 0.3 s such a server would lose its name.
-PROOF_SECONDS = 0.5
 #: Wall-clock allowance for a server's self-check before it registers its endpoint again.  A check inside the
 #: serving process also waits for Python's lock, so it allows additional time for contention.
 SELF_CHECK_SECONDS = 1.5 * PROOF_SECONDS
@@ -74,8 +100,6 @@ ADVERTISE_SECONDS = 2.0
 RESIDENT_DEFAULT_MINUTES: dict[str, int] = dict.fromkeys(RESIDENT_HOSTS, 120)
 #: Minimum interval between two worker attempts to launch or replace the library service.
 RESIDENT_START_EVERY_SECONDS = 60.0
-_NONCE = "X-Scope-Recall-Nonce"
-_PROOF = "X-Scope-Recall-Proof"
 
 
 def endpoints(home: Path | str) -> Path:
@@ -104,15 +128,6 @@ def _other_resident(folder: Path, paths: list[Path], info: dict[str, Any]) -> bo
     return info.get("version") != __version__ or all(path.parent != folder for path in paths)
 
 
-def _proof(token: str, *parts: str) -> str:
-    """What proves the token without sending it; the first part keeps a hello, a recall and an answer apart."""
-    return hmac.new(token.encode("utf-8"), "\x00".join(parts).encode("utf-8"), hashlib.sha256).hexdigest()
-
-
-def _proven(given: str | None, token: str, *parts: str) -> bool:
-    return hmac.compare_digest((given or "").encode("ascii", "replace"), _proof(token, *parts).encode("ascii"))
-
-
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     #: Prompts from several sessions at once wait to be accepted rather than being refused.
@@ -127,6 +142,7 @@ class _Server(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     server_version = "scope-recall-recall"
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     #: A connection that sends nothing is let go rather than holding a thread.
     timeout = 30
 
@@ -135,6 +151,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - the base class's name
         endpoint: HookEndpoint = self.server.endpoint  # type: ignore[attr-defined]
+        if self.path == "/rerank":
+            self._handle_rerank(endpoint)
+            return
         nonce = self.headers.get(_NONCE, "")
         size = self.headers.get("Content-Length", "")
         if not (16 <= len(nonce) <= 64 and nonce.isalnum() and size.isdigit() and int(size) <= MAX_REQUEST_BYTES):
@@ -190,6 +209,142 @@ class _Handler(BaseHTTPRequestHandler):
             if close is not None:
                 close()
 
+    def _authenticate_rerank_headers(self, endpoint: HookEndpoint) -> tuple[bool, str | None, str | None]:
+        nonce = self.headers.get(_NONCE)
+        proof_hdr = self.headers.get(_PROOF)
+        if nonce is not None or proof_hdr is not None:
+            valid = (
+                isinstance(nonce, str)
+                and 16 <= len(nonce) <= 64
+                and nonce.isalnum()
+                and isinstance(proof_hdr, str)
+                and len(proof_hdr) == 64
+                and all(ch in _RERANK_PROOF_DIGEST_HEX for ch in proof_hdr)
+            )
+            return valid, nonce, proof_hdr
+        token = _bearer_token(self.headers.get("Authorization"))
+        valid = token is not None and hmac.compare_digest(token.encode("utf-8"), endpoint.token.encode("utf-8"))
+        return valid, None, None
+
+    def _read_rerank_body(self, content_length: int) -> bytes | None:
+        """Bound the entire upload, including a peer sending one fragment at a time."""
+        deadline = time.monotonic() + RERANK_READ_TIMEOUT_SECONDS
+        body = bytearray()
+        try:
+            while len(body) < content_length:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(remaining)
+                # read1 makes at most one raw read, so a trickle cannot renew the deadline inside the buffer.
+                chunk = self.rfile.read1(min(65536, content_length - len(body)))
+                if not chunk:
+                    break
+                body.extend(chunk)
+        except (TimeoutError, OSError):
+            self._json_response(408, {"error": "request_timeout"})
+            return None
+        if len(body) != content_length:
+            self._json_response(400, {"error": "invalid_content_length"})
+            return None
+        return bytes(body)
+
+    def _handle_rerank(self, endpoint: HookEndpoint) -> None:
+        """Authenticate signed or bearer request, check bounds before read, and run bounded /rerank."""
+        authorized, nonce, proof_hdr = self._authenticate_rerank_headers(endpoint)
+        if not authorized:
+            self._json_response(401, {"error": "unauthorized"})
+            return
+        size = self.headers.get("Content-Length", "")
+        length = size.lstrip("0") or "0"
+        if not (
+            size.isascii()
+            and size.isdecimal()
+            and len(length) <= len(str(RERANK_MAX_BYTES))
+            and int(length) <= RERANK_MAX_BYTES
+        ):
+            self._json_response(400, {"error": "invalid_content_length"})
+            return
+        if not endpoint.rerank_slots.acquire(blocking=False):
+            self._json_response(503, {"error": "rerank_busy"})
+            return
+        try:
+            self._rerank_with_slot(endpoint, int(length), nonce, proof_hdr)
+        finally:
+            endpoint.rerank_slots.release()
+
+    def _rerank_with_slot(self, endpoint: HookEndpoint, length: int, nonce: str | None, proof: str | None) -> None:
+        """Hold the upload slot until the authenticated request has finished."""
+        body = self._read_rerank_body(length)
+        if body is None:
+            return
+        if nonce is not None and not _proven(proof, endpoint.token, "rerank", nonce, hashlib.sha256(body).hexdigest()):
+            self._json_response(401, {"error": "unauthorized"})
+            return
+        if endpoint._stuck():
+            self._json_response(503, {"error": "resident_busy"})
+            return
+        try:
+            request = _rerank_request(body)
+        except (ValueError, KeyError, TypeError, UnicodeError, RecursionError):
+            self._json_response(400, {"error": "invalid_request"})
+            return
+        self._dispatch_rerank(endpoint, request, nonce=nonce)
+
+    def _dispatch_rerank(self, endpoint: HookEndpoint, request: dict[str, Any], *, nonce: str | None = None) -> None:
+        from importlib import import_module
+
+        if not endpoint.resident:
+            self._json_response(503, {"error": "local_reranker_not_resident"})
+            return
+        try:
+            local_reranker = import_module("scope_recall.runtime.local_reranker")
+        except ImportError:
+            self._json_response(503, {"error": "local_reranker_unavailable"})
+            return
+        handle_fn = getattr(local_reranker, "handle_rerank_payload", None)
+        if not callable(handle_fn):
+            self._json_response(503, {"error": "local_reranker_unavailable"})
+            return
+        endpoint.last_used = max(endpoint.last_used, time.monotonic())
+        resolve_dir = getattr(local_reranker, "resolve_shared_model_dir", None)
+        data_dir = endpoint._data_directory()
+        try:
+            if callable(resolve_dir) and data_dir is not None:
+                answer = handle_fn(request, model_dir=resolve_dir(data_dir))
+            else:
+                answer = handle_fn(request)
+        except Exception as exc:  # noqa: BLE001 - isolate rerank failures behind structured 503 JSON
+            code = getattr(exc, "code", None)
+            error_name = code if isinstance(code, str) and code else "rerank_failed"
+            self._json_response(503, {"error": error_name, "detail": type(exc).__name__})
+            return
+        if not isinstance(answer, dict):
+            self._json_response(503, {"error": "invalid_rerank_response"})
+            return
+        self._json_response(200, answer, token=endpoint.token, nonce=nonce)
+
+    def _json_response(
+        self,
+        status: int,
+        body: dict[str, Any],
+        *,
+        token: str | None = None,
+        nonce: str | None = None,
+    ) -> None:
+        data = json.dumps(body, ensure_ascii=True).encode("ascii")
+        if status >= 400:
+            self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        if status == 200 and token is not None and nonce is not None:
+            self.send_header(_PROOF, _proof(token, "rerank", nonce, hashlib.sha256(data).hexdigest()))
+        if status >= 400:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
     def _answer(self, data: bytes, token: str, *parts: str) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -204,6 +359,34 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
         self.end_headers()
+
+
+def _bearer_token(header: object) -> str | None:
+    if type(header) is not str or not header.startswith("Bearer "):
+        return None
+    token = header[len("Bearer ") :].strip()
+    return token or None
+
+
+def _rerank_request(body: bytes) -> dict[str, Any]:
+    request = json.loads(body.decode("utf-8"))
+    if not isinstance(request, dict):
+        raise ValueError("rerank_request")
+    query, documents, remaining = request.get("query"), request.get("documents"), request.get("remaining")
+    if (
+        type(query) is not str
+        or not isinstance(documents, list)
+        or len(documents) > 128
+        or any(type(doc) is not str for doc in documents)
+        or not isinstance(remaining, (int, float))
+        or isinstance(remaining, bool)
+        or not 0.0 < remaining < math.inf
+    ):
+        raise ValueError("rerank_request")
+    validated = {"query": query, "documents": documents, "remaining": float(min(remaining, RERANK_MAX_SECONDS))}
+    if "max_length" in request:
+        validated["max_length"] = validate_rerank_max_length(request["max_length"])
+    return validated
 
 
 def _request(body: bytes) -> dict[str, Any]:
@@ -236,22 +419,6 @@ def _request(body: bytes) -> dict[str, Any]:
         "remaining": float(remaining),
         **route,
     }
-
-
-def _hello(connection: http.client.HTTPConnection, token: str) -> str:
-    """Whether the server on this open connection holds ``token``: ``ok`` once it proves it (the token is not sent),
-    ``busy`` when it says so, ``unproven`` when it does not answer in time or answers otherwise."""
-    nonce = secrets.token_hex(16)
-    try:
-        connection.sock.settimeout(PROOF_SECONDS)
-        connection.request("POST", "/hello", body=b"", headers={_NONCE: nonce})
-        hello = connection.getresponse()
-        hello.read()
-    except (TimeoutError, OSError, http.client.HTTPException):
-        return "unproven"
-    if hello.status == 503:
-        return "busy"
-    return "ok" if hello.status == 200 and _proven(hello.getheader(_PROOF), token, "hello", nonce) else "unproven"
 
 
 def remove_quietly(path: Path) -> None:
@@ -293,26 +460,15 @@ class Recaller:
         self.host = host
         self.outcome: str | None = None
 
-    def __call__(
-        self, payload: dict[str, Any], current_refs: tuple[str, ...], gaps: tuple[str, ...], budget: float
-    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    def _live_endpoints(self) -> list[tuple[Path, dict[str, Any], int, str]]:
+        """Discover live endpoints matching this home, host, and version, resident servers first."""
         from ...runtime.process_probe import probe_process
 
-        started = time.monotonic()
-        self.outcome = "none"
-        request = {
-            "home": str(self.home.resolve()),
-            "host": self.host,
-            "payload": payload,
-            "current_refs": list(current_refs),
-            "gaps": list(gaps),
-        }
-        tried = 0
-        named = []
         try:
             folder = endpoints(self.home)
         except RuntimeError:
-            return None  # no home directory to look in: the hook recalls by itself
+            return []
+        named = []
         for path in _named(folder):
             try:
                 info = json.loads(path.read_text(encoding="utf-8"))
@@ -323,12 +479,8 @@ class Recaller:
         # A resident server first, newest first within each kind (the sort keeps the order): it stays warm, while a
         # server the client just started with a conversation may still be opening its vector store.
         named.sort(key=lambda item: item[1].get("resident") is not True)
-        until = started + budget
+        live: list[tuple[Path, dict[str, Any], int, str]] = []
         for path, info, port, token, pid in named:
-            if tried >= MAX_TRIED or (tried > 0 and time.monotonic() - started > FIND_SECONDS):
-                break
-            if time.monotonic() >= until - ANSWER_MARGIN_SECONDS - 0.5:
-                break
             try:
                 state = probe_process(pid)
             except (OSError, ValueError):
@@ -341,6 +493,28 @@ class Recaller:
             # A server started before an upgrade runs the code it was started with, until its client restarts.
             if info.get("host") not in (self.host, "*") or info.get("version") != __version__:
                 continue
+            live.append((path, info, port, token))
+        return live
+
+    def __call__(
+        self, payload: dict[str, Any], current_refs: tuple[str, ...], gaps: tuple[str, ...], budget: float
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        started = time.monotonic()
+        self.outcome = "none"
+        request = {
+            "home": str(self.home.resolve()),
+            "host": self.host,
+            "payload": payload,
+            "current_refs": list(current_refs),
+            "gaps": list(gaps),
+        }
+        tried = 0
+        until = started + budget
+        for path, _info, port, token in self._live_endpoints():
+            if tried >= MAX_TRIED or (tried > 0 and time.monotonic() - started > FIND_SECONDS):
+                break
+            if time.monotonic() >= until - ANSWER_MARGIN_SECONDS - 0.5:
+                break
             tried += 1
             outcome, answer = self._exchange(port, token, request, until=until)
             if outcome == "answered":
@@ -353,6 +527,82 @@ class Recaller:
                 return None  # the next would take this request no differently
         return None
 
+    def rerank(self, query: str, documents: list[str], budget: float) -> dict[str, Any] | None:
+        """Score candidate documents via a live resident endpoint's proof-authenticated ``/rerank`` route."""
+        if (
+            type(query) is not str
+            or not isinstance(documents, list)
+            or not documents
+            or type(budget) not in (int, float)
+            or not math.isfinite(budget)
+            or budget <= 0
+        ):
+            return None
+        started = time.monotonic()
+        until = started + float(budget)
+        tried = 0
+        for path, info, port, token in self._live_endpoints():
+            if info.get("rerank") is not True:
+                continue
+            if tried >= MAX_TRIED or (tried > 0 and time.monotonic() - started > FIND_SECONDS):
+                break
+            wait = until - time.monotonic()
+            if wait <= 0.05:
+                break
+            tried += 1
+            answer, proven = self._post_rerank(
+                port,
+                token,
+                {"query": query, "documents": list(documents), "remaining": min(RERANK_MAX_SECONDS, wait)},
+                until=until,
+            )
+            if not proven:
+                remove_quietly(path)
+                continue
+            if answer is not None:
+                return answer
+        return None
+
+    def _post_rerank(
+        self, port: int, token: str, payload: dict[str, Any], *, until: float
+    ) -> tuple[dict[str, Any] | None, bool]:
+        initial_wait = max(0.05, until - time.monotonic())
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=min(CONNECT_SECONDS, initial_wait))
+        try:
+            body = json.dumps(payload, ensure_ascii=True).encode("ascii")
+            if len(body) > RERANK_MAX_BYTES:
+                return None, True
+            connection.connect()
+            stream = connection.sock
+            proof = _hello(connection, token, until - time.monotonic())
+            if proof != "ok" or stream is None or connection.sock is not stream:
+                return None, proof == "busy" or time.monotonic() >= until
+            wait = until - time.monotonic()
+            if wait <= 0.05:
+                return None, True
+            nonce = secrets.token_hex(16)
+            headers = {
+                _NONCE: nonce,
+                "Content-Type": "application/json",
+                _PROOF: _proof(token, "rerank", nonce, hashlib.sha256(body).hexdigest()),
+            }
+            stream.settimeout(wait)
+            connection.request("POST", "/rerank", body=body, headers=headers)
+            response = connection.getresponse()
+            data = response.read()
+            if response.status != 200:
+                return None, response.status in (400, 503)
+            if not _proven(response.getheader(_PROOF), token, "rerank", nonce, hashlib.sha256(data).hexdigest()):
+                return None, False
+            parsed = json.loads(data.decode("utf-8"))
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("scores"), list):
+                return None, False
+            return parsed, True
+        except (TimeoutError, OSError, http.client.HTTPException, ValueError, UnicodeError):
+            return None, True
+        finally:
+            connection.close()
+
     def _exchange(self, port: int, token: str, request: dict[str, Any], *, until: float) -> tuple[str, Any]:
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=CONNECT_SECONDS)
         try:
@@ -360,7 +610,7 @@ class Recaller:
                 connection.connect()
             except OSError:
                 return "none", None  # busy or gone; the name stays for its process's own check above
-            proof = _hello(connection, token)
+            proof = _hello(connection, token, until - time.monotonic())
             if proof != "ok":
                 return proof, None
             # The server's time is what is left now, after finding and checking it, less the answer's way back.
@@ -403,37 +653,23 @@ class Recaller:
             connection.close()
 
 
-def file_stamp(*paths: Path | None) -> tuple:
-    """When each file last changed, and its size; None for one that cannot be read (``KeptRecaller``)."""
-    stamps = []
-    for path in paths:
-        if path is None:
-            continue
-        try:
-            status = path.stat()
-        except OSError:
-            stamps.append(None)
-        else:
-            stamps.append((status.st_mtime_ns, status.st_size))
-    return tuple(stamps)
-
-
 def entry_files(home: Path | str) -> tuple[Path, ...]:
     """What an entry's handler is made from besides its credentials and runtime config: its pointer to a shared
     store, its local installation manifest path, and the shared store's record of the entry's grants and binding."""
     root = Path(home)
-    files = [
-        attachment_path(root),
-        root / "scope-recall" / MANIFEST_FILENAME,
-        root / ".scope-recall-install-receipt.json",
-        root / ".env",
-    ]
+    pointer = attachment_path(root)
     try:
         attachment = read_attachment(root)
     except Exception:  # noqa: BLE001 - an unreadable pointer is one more reason the stamp changed
         attachment = None
     if attachment is not None:
-        files.append(Path(attachment.root) / MANIFEST_FILENAME)
+        files = [pointer, Path(attachment.root) / MANIFEST_FILENAME]
+    else:
+        local_manifest = root / "scope-recall" / MANIFEST_FILENAME
+        files = [local_manifest] if local_manifest.is_file() and not pointer.exists() else [pointer, local_manifest]
+    for extra in (root / ".scope-recall-install-receipt.json", root / ".env"):
+        if extra.is_file():
+            files.append(extra)
     return tuple(files)
 
 
@@ -672,8 +908,12 @@ class HookEndpoint:
         self.path = endpoints(home) / f"{os.getpid()}.json"
         self.port = 0
         self.slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+        self.rerank_slots = threading.BoundedSemaphore(MAX_RERANK_CONCURRENT)
         self.lock = threading.Lock()
         self.inflight: dict[int, float] = {}
+        self._rerank_cache_lock = threading.Lock()
+        self._rerank_cache: tuple[Any, float, bool] | None = None
+        self._advertised_rerank = False
         self._server: _Server | None = None
         self._stopped = threading.Event()
         # A key rotated in the env file is taken up at the next prompt, as a hook of its own would read it, and one
@@ -781,6 +1021,18 @@ class HookEndpoint:
             for config, _attached in resident_entries(self.binding):
                 if resident_minutes(config.home, config.host) > 0:
                     self._route(config).warm()
+        if self.resident:
+            threading.Thread(target=self._warm_reranker, name="scope-recall-onnx-warmup", daemon=True).start()
+
+    def _warm_reranker(self) -> None:
+        """Keep model verification and native session creation off the vector warmup path."""
+        if not self._rerank_ready() or self._stopped.is_set():
+            return
+        try:
+            model_dir = resolve_shared_model_dir(self._data_directory())
+        except (OSError, ValueError, RuntimeError):
+            return
+        warm_local_reranker(model_dir)
 
     def _stuck(self) -> bool:
         with self.lock:
@@ -791,6 +1043,49 @@ class HookEndpoint:
         with self.lock:
             now = time.monotonic()
             return max((now - due for due in self.inflight.values() if now > due), default=0.0)
+
+    def _data_directory(self) -> Path | None:
+        if self.binding is not None:
+            return self.binding.data_directory
+        try:
+            return load_resident_target(self.home, self._initial_host).data_directory
+        except Exception:  # noqa: BLE001 - unattached or synthetic endpoint falls back to default cache dir
+            return None
+
+    def _rerank_ready(self) -> bool:
+        """Advertise /rerank only when resident and the local ONNX reranker and model files are ready."""
+        if self.resident is not True:
+            return False
+        from importlib import import_module
+
+        try:
+            local_reranker = import_module("scope_recall.runtime.local_reranker")
+        except ImportError:
+            return False
+        resolve_dir = getattr(local_reranker, "resolve_shared_model_dir", None)
+        status_fn = getattr(local_reranker, "local_reranker_status", None)
+        if not callable(resolve_dir) or not callable(status_fn):
+            return False
+        try:
+            model_dir = resolve_dir(self._data_directory())
+            if not isinstance(model_dir, Path):
+                return False
+            stamp = file_stamp(*model_status_paths(model_dir))
+            cache_key = (id(local_reranker), id(status_fn), str(model_dir), stamp)
+        except (OSError, ValueError, RuntimeError):
+            return False
+        now = time.monotonic()
+        with self._rerank_cache_lock:
+            cached = self._rerank_cache
+            if cached is not None and cached[0] == cache_key and now < cached[1]:
+                return cached[2]
+        try:
+            ready = status_fn(model_dir) == "ready"
+        except (ImportError, OSError, ValueError, RuntimeError):
+            ready = False
+        with self._rerank_cache_lock:
+            self._rerank_cache = (cache_key, time.monotonic() + _RERANK_STATUS_CACHE_SECONDS, ready)
+        return ready
 
     def _advertise(self) -> None:
         from ...runtime.process_probe import probe_process
@@ -808,35 +1103,39 @@ class HookEndpoint:
             "start": probe_process(os.getpid()).start_token,
             "version": __version__,
             "resident": self.resident,
+            "rerank": self._rerank_ready(),
+            "credentials": self._credentials is not None,
         }
         pending = self.path.with_suffix(".tmp")
         handle = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             stream.write(json.dumps(record))
         os.replace(pending, self.path)
+        self._advertised_rerank = record["rerank"]
 
     def _keep_named(self) -> None:
         while not self._stopped.wait(ADVERTISE_SECONDS):
-            # A hook removed the name of a server that did not prove itself in time.  It names itself again once
-            # none of its recalls is stuck and its own check comes back within ``SELF_CHECK_SECONDS``, counted by the
-            # clock: from inside the server, the time its own busy threads hold Python's lock would not count against
-            # the socket's, and a server hooks could not reach in time would name itself again.
-            if self.path.exists() or self._stuck():
-                continue
-            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=CONNECT_SECONDS)
-            started = time.monotonic()
-            try:
-                connection.connect()
-                answers = _hello(connection, self.token) == "ok"
-            except OSError:
-                answers = False
-            finally:
-                connection.close()
-            if answers and time.monotonic() - started <= SELF_CHECK_SECONDS and not self._stopped.is_set():
+            named = self.path.exists()
+            refresh = self._rerank_ready() != self._advertised_rerank if named else self._answers_hello()
+            if refresh and not self._stopped.is_set():
                 try:
                     self._advertise()
                 except OSError:
                     pass
+
+    def _answers_hello(self) -> bool:
+        """Restore a removed name only if another hook can reach the server in time."""
+        if self._stuck():
+            return False
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=CONNECT_SECONDS)
+        started = time.monotonic()
+        try:
+            connection.connect()
+            return _hello(connection, self.token) == "ok" and time.monotonic() - started <= SELF_CHECK_SECONDS
+        except OSError:
+            return False
+        finally:
+            connection.close()
 
     def start(self) -> None:
         server = _Server(("127.0.0.1", 0), _Handler)
@@ -1063,6 +1362,7 @@ def ensure_resident(
             (info, proven)
             for paths, info, proven in live_residents(home, host, any_version=True)
             if _other_resident(folder, paths, info)
+            or (replace and env_file is not None and info.get("credentials") is False)
         ]
         if not others:
             return "running"
@@ -1084,7 +1384,7 @@ def ensure_resident(
                     return f"running:{other}"
                 # A stop that failed (a server this account may not end) would say ``replaced`` at every prompt, and
                 # start one that gives way each time.
-                if not stop_residents(home, host, other_versions=True):
+                if not stop_residents(home, host, other_versions=True, uncredentialed=env_file is not None):
                     return f"unstoppable:{other}"
                 switched.write_text(str(os.getpid()), encoding="ascii")
             elif _recent(stamp):
@@ -1177,10 +1477,13 @@ def start_detached(command: list[str], *, cwd: Path) -> bool:
     return False
 
 
-def stop_residents(home: Path | str, host: str, *, other_versions: bool = False) -> list[int]:
+def stop_residents(
+    home: Path | str, host: str, *, other_versions: bool = False, uncredentialed: bool = False
+) -> list[int]:
     """Stop this entry's resident servers for ``host``, for an upgrade or an uninstall: a server runs from the package
     that would be replaced.  With ``other_versions``, only those of another version than this package's (a starting
-    server's, ``resident_entry``).  A server writes nothing, so it is ended rather than asked (on Windows ``os.kill``
+    server's, ``resident_entry``), or an uncredentialed server when ``uncredentialed`` is requested under the starter
+    lock.  A server writes nothing, so it is ended rather than asked (on Windows ``os.kill``
     terminates the process); its vector and embedding helpers read their requests from it and end when it is gone.
     One whose identity is not proven (``live_residents``) is never signalled: it ends itself once its package is
     replaced or its minutes are 0.  Returns the process ids stopped."""
@@ -1188,7 +1491,11 @@ def stop_residents(home: Path | str, host: str, *, other_versions: bool = False)
 
     stopped = []
     for paths, info, proven in live_residents(home, host, any_version=True):
-        if not proven or (other_versions and not _other_resident(endpoints(home), paths, info)):
+        if not proven or (
+            other_versions
+            and not _other_resident(endpoints(home), paths, info)
+            and not (uncredentialed and info.get("credentials") is False)
+        ):
             continue
         pid = int(info["pid"])
         try:

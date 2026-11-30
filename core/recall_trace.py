@@ -23,6 +23,15 @@ if TYPE_CHECKING:
 
 RECALL_DIAGNOSTIC_PREFIX = "recall-diag:"
 CURRENT_TRACE: ContextVar[RecallTrace | None] = ContextVar("recall_trace", default=None)
+GATEKEEPER_SUMMARY_FIELDS = (
+    "backend",
+    "elapsed_ms",
+    "decided_empty",
+    "fallback_reason",
+    "candidate_count",
+    "kept_count",
+    "clue_count",
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +56,7 @@ class RecallTrace:
     metrics: dict = field(default_factory=dict)
     candidates: dict = field(default_factory=dict)
     background: dict = field(default_factory=dict)
+    gatekeeper: dict = field(default_factory=dict)
     capture: dict = field(default_factory=lambda: {"state": "not_captured", "refs": []})
 
 
@@ -92,6 +102,55 @@ def note_removed(before, after, reason):
     for candidate, _obj in before:
         if candidate.key not in retained:
             note_candidate(candidate, reason)
+
+
+def _safe_diag_code(value: object) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "unknown"
+    filtered = "".join(ch for ch in text[:80] if ch.isalnum() or ch in "_.:@-")
+    return filtered or "unknown"
+
+
+def note_gatekeeper(
+    *,
+    backend: str | None,
+    elapsed_ms: int,
+    decided_empty: bool,
+    fallback_reason: str | None,
+    candidate_count: int,
+    kept_keys: frozenset[tuple[str, str, int]] | set[tuple[str, str, int]],
+    clue_keys: frozenset[tuple[str, str, int]] | set[tuple[str, str, int]],
+    candidate_notes: tuple[tuple[tuple[str, float], ...], tuple[tuple[str, str], ...]] = ((), ()),
+) -> None:
+    """Record content-free gatekeeper verdict, timings, scores, and rejections in the trace."""
+    trace = CURRENT_TRACE.get()
+    if trace is None or not trace.enabled:
+        return
+    scores, rejected_reasons = candidate_notes
+    trace.gatekeeper = {
+        "backend": _safe_diag_code(backend) if backend is not None else None,
+        "elapsed_ms": max(0, int(elapsed_ms)),
+        "decided_empty": bool(decided_empty),
+        "fallback_reason": _safe_diag_code(fallback_reason) if fallback_reason else None,
+        "candidate_count": int(candidate_count),
+        "kept_count": len(kept_keys),
+        "clue_count": len(clue_keys),
+    }
+    score_map = {ref: round(float(val), 6) for ref, val in scores if isinstance(val, (int, float))}
+    reason_map = {ref: _safe_diag_code(reason) for ref, reason in rejected_reasons}
+    for key, item in trace.candidates.items():
+        ref_rev = f"{key[1]}@{key[2]}"
+        full_ref = f"{key[0]}:{ref_rev}"
+        score = score_map.get(full_ref, score_map.get(ref_rev, score_map.get(key[1])))
+        if score is not None:
+            item["gatekeeper_score"] = score
+        if key in clue_keys:
+            item["gatekeeper_delivery"] = "clue"
+        elif key in kept_keys:
+            item["gatekeeper_delivery"] = "full"
+        if (reason := reason_map.get(full_ref) or reason_map.get(ref_rev) or reason_map.get(key[1])) is not None:
+            item["gatekeeper_reason"] = reason
 
 
 def snapshot(_tx, context):
@@ -305,4 +364,24 @@ def record_injection(core, context: TrustedContext, brief: dict, reason: str) ->
             trace, dict(items=delivered, gaps=[], status="ok", memory_epoch=brief["_epoch"]), injection=True
         )
     except Exception:  # noqa: BLE001 - lossy diagnostic metadata cannot change a confirmed response.
+        return
+
+
+def record_delivery_failure(core, context: TrustedContext, request_id: str | None, stage: str, reason: str) -> None:
+    """Queue a content-free annotation for an already logged compile, without reading the truth store."""
+    if request_id is None:
+        return
+    try:
+        core.recall_diagnostics.writer.submit(
+            dict(
+                installation_id=context.binding.installation_id,
+                session_id=context.session_id,
+                request_id=request_id,
+                entry_id=context.entry_id or context.binding.agent_id,
+                timestamp=utc_timestamp(core.clock.utc_now()),
+                delivery_failure=dict(stage=stage, reason=reason),
+                background={},
+            )
+        )
+    except Exception:  # noqa: BLE001 - delivery diagnostics must remain best effort.
         return

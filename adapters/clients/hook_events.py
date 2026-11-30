@@ -6,26 +6,33 @@ The hook's state stays the handler's, reached through ``self._hook``; reading th
 from __future__ import annotations
 
 import logging
+import sqlite3
 from typing import TYPE_CHECKING, Any, cast
 
-from scope_recall.contracts import Origin
+from scope_recall.contracts import ContractError, Origin
 from scope_recall.core import private
 from scope_recall.core.capture_filters import without_private
+from scope_recall.core.deadline import RequestDeadline, using_request_deadline
 from scope_recall.core.secret_patterns import contains_secret_like_text
+from scope_recall.host_registry import HOSTS
 
 from . import transcript
 from .boundary import (
+    CURRENT_OCCURRED_AT_FIELD,
     IN_CONTEXT_FIELD,
+    NATIVE_OCCURRED_AT_FIELD,
     TURN_FIELD,
     assistant_stop_source_event,
     authorized_attachment_refs,
     claude_code_person_text,
     in_context_since,
+    is_codex_question_reply,
     is_codex_suggestions_prompt,
     is_codex_suggestions_reply,
     is_task_notification,
     is_workbuddy_notice,
     lifecycle_source_event,
+    normalized_turn_time,
     tool_use_source_event,
     turn_id_from_payload,
     user_prompt_source_event,
@@ -53,6 +60,8 @@ CAPTURE_TIMEOUT_S = 1.0
 #: less than the one second every other capture waits, so a 6 s budget waits 2 s and a 2 s one still 1 s.  The
 #: core a hook writes through lets a write wait this long (``handler``).
 PROMPT_CAPTURE_TIMEOUT_S = 2.0
+#: Durable staging and transcript recovery let prompt capture leave more of the host's time for recall.
+BACKGROUND_PROMPT_CAPTURE_WAIT_S = 0.6
 #: Attaching the trusted runtime after a capture needs this much budget left; the hook waits for it no longer than what
 #: it has left (``CodexHookHandler.ensure_runtime``).
 RUNTIME_ATTACH_MIN_S = 0.3
@@ -80,6 +89,10 @@ class HookEvents:
     def __init__(self, hook: CodexHookHandler) -> None:
         self._hook = hook
 
+    def _end_capture_wait(self, deadline: float) -> float:
+        """Non-recall hooks have no retrieval phase after capture, so let them wait past a transient worker commit."""
+        return min(3.5, max(CAPTURE_TIMEOUT_S, self._hook.remaining(deadline) - 0.25))
+
     def session_end(self, session_id: str, audience, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
         reason = payload.get("reason")
         label = reason if type(reason) is str and reason.strip() else "unknown"
@@ -93,7 +106,11 @@ class HookEvents:
             recorded_at=self._hook.clock.utc_now(),
         )
         self._hook.capture(
-            self._hook.context(audience, session_id, "host_generated"), audience, event, deadline=deadline
+            self._hook.context(audience, session_id, "host_generated"),
+            audience,
+            event,
+            deadline=deadline,
+            wait=self._end_capture_wait(deadline),
         )
         return {}
 
@@ -112,7 +129,12 @@ class HookEvents:
             gaps=gaps,
         )
         self._hook.capture(
-            self._hook.context(audience, session_id, "host_generated"), audience, event, deadline=deadline, gaps=gaps
+            self._hook.context(audience, session_id, "host_generated"),
+            audience,
+            event,
+            deadline=deadline,
+            gaps=gaps,
+            wait=self._end_capture_wait(deadline),
         )
         return {}
 
@@ -187,12 +209,39 @@ class HookEvents:
             gaps=gaps,
         )
         if event is not None and self._hook.host == "antigravity":
-            event["occurred_at"] = payload.get("occurred_at", event["occurred_at"])
+            if normalized_turn_time(payload.get("occurred_at")) is not None:
+                event["occurred_at"] = payload["occurred_at"]
+            if self._hook.remote_paths and (native_time := payload.get(NATIVE_OCCURRED_AT_FIELD)) is not None:
+                event["native_occurred_at"] = native_time
         if event is not None and attachment_refs:
             event["artifact_refs"] = attachment_refs
         return event
 
+    def _prepare_prompt_vectors(self, audience, *, vectors: bool, deadline: float) -> None:
+        # Defer cold vector-store and embedding-worker startup whenever a resident recall service is configured
+        # (either in-process on a remote server or over loopback from a short-lived CLI hook); PromptRecall attaches
+        # lazily only if the resident server is absent, busy, or reports a local vector fault.
+        defer_for_resident = bool(vectors and self._hook.resident_recall is not None)
+        self._hook._deferred_attach_audience = audience if defer_for_resident else None
+        if not vectors:
+            return
+        if not defer_for_resident:
+            self._hook.ensure_runtime(audience, deadline=deadline)
+
     def prompt(self, session_id: str, audience, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
+        """Process a prompt with monotonic headroom for its final read-only and confirmation checks."""
+        remaining = self._hook.remaining(deadline)
+        if remaining <= 0.6:
+            reserve = 0.0
+        elif remaining <= 2.5:
+            reserve = (remaining - 0.6) * (0.25 / 1.9)
+        else:
+            reserve = min(0.40, 0.25 + (remaining - 2.5) * 0.10)
+        processing = deadline - reserve
+        with using_request_deadline(RequestDeadline.from_absolute(processing, clock=self._hook.clock.monotonic)):
+            return self._prompt(session_id, audience, payload, processing)
+
+    def _prompt(self, session_id: str, audience, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
         taken = self._prompt_turn(session_id, payload)
         if taken is None:
             return {}
@@ -203,8 +252,13 @@ class HookEvents:
         if attachment_gaps:
             self._hook.note("attachment_gap", gaps=attachment_gaps)
         event = self._prompt_event(session_id, turn_id, prompt, gaps, payload, attachment_refs)
+        self._hook._prompt_occurred_at = normalized_turn_time(event["occurred_at"] if event else None)
         context = self._hook.context(audience, session_id, "human_direct")
         wait = min(PROMPT_CAPTURE_TIMEOUT_S, max(CAPTURE_TIMEOUT_S, self._hook.remaining(deadline) / 2))
+        if self._hook.background_prompt_capture or (
+            self._hook.resident_recall is not None and self._hook.record_reader.reads("Stop")
+        ):
+            wait = min(wait, BACKGROUND_PROMPT_CAPTURE_WAIT_S)
         if context.compaction_seq is not None:
             # A pending compaction can coincide with the writer that blocked its confirmation; leave the
             # read-only recall enough time to use the watermark while capture follows its ordinary retry path.
@@ -216,6 +270,9 @@ class HookEvents:
             # A concurrent commit can become visible during recall. Its deterministic
             # references fence the current prompt even before its write has finished.
             current_refs = self._hook.pending_capture.current_refs
+        if self._hook.host == "codex" and is_codex_question_reply(prompt):
+            self._hook.note("auto_recall_skipped:codex_question_reply", gaps=capture_gaps)
+            return {}
         # The vector search comes with the runtime.  A prompt the store was too busy to take is recalled by meaning as
         # well: without it, six on one machine's two entries in one night were recalled by words alone.  One the
         # capture refused, or that holds a credential however the capture ended, goes without it, so that nothing of it
@@ -223,7 +280,17 @@ class HookEvents:
         # refuses capture but keeps the ordinary recall, including its query embedding.
         prompt, _removed = without_private(prompt)
         read_mode = getattr(self._hook.core, "private_mode", None)
-        mode = read_mode(context) if callable(read_mode) else None
+        if self._hook.remaining(deadline) <= 0:
+            self._hook.note("deadline_exceeded")
+            return {}
+        try:
+            mode = read_mode(context) if callable(read_mode) else None
+        except (ContractError, sqlite3.Error, OSError) as exc:
+            # Capture already has its own outcome. An unreadable privacy state cannot start recall.
+            code = exc.code if isinstance(exc, ContractError) else type(exc).__name__
+            self._hook.diagnostics.recall_error_detail = code
+            self._hook.note("deadline_exceeded" if code == "DEADLINE_EXCEEDED" else "recall_exception")
+            return {}
         vectors = (
             (
                 self._hook.call.captured
@@ -239,10 +306,7 @@ class HookEvents:
             and not contains_secret_like_text(prompt)
             and self._hook.remaining(deadline) >= RUNTIME_ATTACH_MIN_S
         )
-        if vectors:
-            self._hook.ensure_runtime(audience, deadline=deadline)
-            if self._hook.call.queued and not self._hook.background_prompt_capture:
-                self._hook.launch_worker(session_id, audience, deadline=deadline)
+        self._prepare_prompt_vectors(audience, vectors=vectors, deadline=deadline)
         if not prompt.strip():
             return {}
         if event is not None and not current_refs and not self._hook.call.queued:
@@ -261,31 +325,48 @@ class HookEvents:
         # nothing of it goes to an embedding provider.
         request_id = f"{self._hook.host}-auto:{session_id}:{turn_id}"
         self._hook._injection_request_id = request_id[:100]
-        since = None
         if self._hook.host == "claude-code":
             payload = self._with_context_since(session_id, payload)
-            since = in_context_since(payload)
-        if vectors and self._hook.resident_recall is not None:
-            result = self._hook.prompt_recall.answer(
-                payload, context, prompt, request_id, current_refs, deadline, capture_gaps, since=since
-            )
-        else:
-            result = self._hook.prompt_recall.own(
-                context, prompt, request_id, current_refs, deadline, capture_gaps, since=since, session_id=session_id
-            )
-        if brief and self._hook._pending_brief is not None:
-            prepared = self._hook._pending_brief[1]
-            question_text = result.get("hookSpecificOutput", {}).get("additionalContext", "")
-            self._hook.core.remove_question_overlaps(prepared, question_text)
-            brief = prepared["text"]
-            self._hook.diagnostics.brief_tokens = prepared["tokens"]
-            self._hook.diagnostics.brief_items = tuple((item["ref"], item["revision"]) for item in prepared["items"])
-        if brief:
-            output = result.get("hookSpecificOutput", {})
-            prior = output.get("additionalContext", "")
-            text = f"{brief}\n\n{prior}" if prior else brief
-            return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}
-        return result
+        since = (
+            in_context_since(payload)
+            if HOSTS[self._hook.host].record_format in transcript.CONTEXT_SINCE_FORMATS
+            else None
+        )
+        try:
+            if vectors and self._hook.resident_recall is not None:
+                result = self._hook.prompt_recall.answer(
+                    {**payload, CURRENT_OCCURRED_AT_FIELD: self._hook._prompt_occurred_at},
+                    context,
+                    prompt,
+                    request_id,
+                    current_refs,
+                    deadline,
+                    capture_gaps,
+                    since=since,
+                )
+            else:
+                result = self._hook.prompt_recall.own(
+                    context,
+                    prompt,
+                    request_id,
+                    current_refs,
+                    deadline,
+                    capture_gaps,
+                    since=since,
+                    session_id=session_id,
+                )
+        finally:
+            self._hook._deferred_attach_audience = None
+        return self._combine_prompt_context(result, brief)
+
+    def _combine_prompt_context(self, result, brief):
+        """Place the session brief before the disjoint question evidence."""
+        if not brief or not (brief := self._distinct_brief(result, brief)):
+            return result
+        output = result.get("hookSpecificOutput", {})
+        prior = output.get("additionalContext", "")
+        text = f"{brief}\n\n{prior}" if prior else brief
+        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}
 
     def _with_context_since(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """The payload with since when Claude Code's model still holds this session's own turns
@@ -297,6 +378,17 @@ class HookEvents:
         since = transcript.context_since(record) if record is not None else None
         kept = {key: value for key, value in payload.items() if key != IN_CONTEXT_FIELD}
         return kept if since is None else {**kept, IN_CONTEXT_FIELD: since}
+
+    def _distinct_brief(self, result, text: str) -> str:
+        """Count and render only briefing material absent from the question's packet."""
+        if self._hook._pending_brief is None:
+            return text
+        prepared = self._hook._pending_brief[1]
+        question_text = result.get("hookSpecificOutput", {}).get("additionalContext", "")
+        self._hook.core.remove_question_overlaps(prepared, question_text)
+        self._hook.diagnostics.brief_tokens = prepared["tokens"]
+        self._hook.diagnostics.brief_items = tuple((item["ref"], item["revision"]) for item in prepared["items"])
+        return prepared["text"]
 
     def _prompt_turn(self, session_id: str, payload: dict[str, Any]) -> tuple[str, str, tuple[str, ...]] | None:
         """The turn and the words of a prompt this hook stores and recalls for, with its gaps; or None, said why: a
@@ -411,13 +503,22 @@ class HookEvents:
         if event is not None and _inline_gaps(payload):
             event["capture_state"] = "partial"
         context = self._hook.context(audience, session_id, "assistant_visible")
-        self._hook.capture(context, audience, event, deadline=deadline, gaps=(*gaps, *outcome_gaps))
+        self._hook.capture(
+            context,
+            audience,
+            event,
+            deadline=deadline,
+            gaps=(*gaps, *outcome_gaps),
+            wait=self._end_capture_wait(deadline),
+        )
         return {}
 
     def _workbuddy_error_reply(self, session_id: str, payload: dict[str, Any], reply: str) -> bool:
-        """Whether a WorkBuddy Stop's reply is an error its record marks (``transcript.workbuddy_error_reply``).  A client
-        on another machine judges it from its own record and says so (this side never opens a record for a request); a
-        record that cannot be found or read says no, and the reply is stored."""
+        """Check whether WorkBuddy's record marks the Stop reply as an error.
+
+        A remote client reports its own check because this side cannot open its record. If the local record is
+        unreadable, store the reply.
+        """
         if not self._hook.call.local_record:
             return self._hook.call.client_error_reply
         try:
@@ -458,5 +559,12 @@ class HookEvents:
         if tool_gaps:
             self._hook.note("tool_payload_gap", gaps=tool_gaps)
         context = self._hook.context(audience, session_id, cast(Origin, origin))
-        self._hook.capture(context, audience, event, deadline=deadline, gaps=(*gaps, *tool_gaps))
+        self._hook.capture(
+            context,
+            audience,
+            event,
+            deadline=deadline,
+            gaps=(*gaps, *tool_gaps),
+            wait=self._end_capture_wait(deadline),
+        )
         return {}

@@ -160,16 +160,28 @@ class RecallLogStore:
         """Atomically expire and append; busy writers never wait or restore old dates."""
         record = dict(record)
         annotation = record.pop("_injection_usage", False)
+        delivery_failure = record.get("delivery_failure")
         observed_at = record["timestamp"]
         with self._transaction(writing=True) as (conn, days, watermark, page_size, limit):
-            if annotation:
-                # Usage completes the same attempt without replacing its retrieval
-                # explanation or publishing a second history row for one prompt.
+            if annotation or delivery_failure:
+                # Delivery metadata belongs to the same attempt as its retrieval explanation.
                 row = conn.execute(
                     "SELECT payload FROM attempts WHERE installation_id=? AND session_id=? AND request_id=? "
                     "AND json_extract(payload,'$.entry_id') IS ? ORDER BY sequence DESC LIMIT 1",
                     (record["installation_id"], record["session_id"], record["request_id"], record.get("entry_id")),
                 ).fetchone()
+                if delivery_failure:
+                    # A refusal may belong to a private or unlogged attempt.
+                    # Amend only a compile that already published usable items.
+                    if row:
+                        saved = json.loads(row[0])
+                        if saved.get("phase") == "compile" and saved.get("items_delivered"):
+                            conn.execute(
+                                "UPDATE attempts SET payload=json_set(payload,'$.delivery_failure',json(?)) "
+                                "WHERE ref=?",
+                                (json.dumps(delivery_failure, separators=(",", ":")), saved["ref"]),
+                            )
+                    return
                 if row:
                     record = dict(json.loads(row[0]), injection=record["injection"])
                 elif not record["injection"]["injection_tokens"]:

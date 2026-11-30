@@ -26,6 +26,7 @@ from ..core.backup_primitives import (
     sha256,
 )
 from ..core.capture_filters import sanitize_source_capture_value
+from ..core.delete_storage import canonical
 from ..core.file_lock import advisory_file_lock
 from .auxiliary import DEFAULT_LEDGER_NAME
 from .backup_archive import ArchiveLayoutError, canonical_member_name
@@ -34,6 +35,8 @@ from .validation import validate_worker_day
 
 #: Directory of Hermes kept captures beside the store (``kept_captures.DIRECTORY``).
 KEPT_CAPTURES_DIRECTORY = "kept-captures"
+#: Directory of core disk-staged captures beside the store (``capture_staging.STAGING_DIRECTORY``).
+CAPTURE_STAGING_DIRECTORY = "capture-staging"
 #: One restored ledger for both the default and an explicit source path.
 BUDGET_DIRECTORY = "budgets"
 BUDGET_ARCHIVE_PATH = "budgets/budget1.sqlite3"
@@ -273,6 +276,26 @@ def real_files(root: Path) -> list[Path]:
     return sorted(found)
 
 
+def _write_staged_resource(
+    stage_dir: Path,
+    files: list[dict[str, Any]],
+    resources: list[dict[str, Any]],
+    *,
+    role: str,
+    relative: str,
+    payload: bytes,
+) -> None:
+    try:
+        canonical_member_name(relative)
+    except ArchiveLayoutError as exc:
+        raise BackupError(str(exc)) from exc
+    destination = stage_dir / relative
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(payload)
+    files.append(_file_entry(relative, destination))
+    resources.append(_resource(role, relative, relative, field=None))
+
+
 def _stage_kept_captures(
     data_directory: Path,
     stage_dir: Path,
@@ -296,15 +319,48 @@ def _stage_kept_captures(
         except (OSError, ValueError, TypeError, RecursionError):
             continue
         relative = f"{KEPT_CAPTURES_DIRECTORY}/{item.relative_to(checked).as_posix()}"
+        payload = raw if value == cleaned else json.dumps(cleaned, ensure_ascii=False).encode("utf-8")
+        _write_staged_resource(stage_dir, files, resources, role="kept_captures", relative=relative, payload=payload)
+
+
+def _stage_capture_staging(
+    data_directory: Path,
+    stage_dir: Path,
+    files: list[dict[str, Any]],
+    resources: list[dict[str, Any]],
+    privacy: BackupPrivacy | None = None,
+) -> None:
+    root = data_directory / CAPTURE_STAGING_DIRECTORY
+    if not root.exists():
+        return
+    checked = safe_path(root, must_exist=True)
+    if not checked.is_dir():
+        return
+    for item in real_files(checked):
+        if item.suffix != ".json":
+            continue
         try:
-            canonical_member_name(relative)
-        except ArchiveLayoutError as exc:
-            raise BackupError(str(exc)) from exc
-        destination = stage_dir / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(raw if value == cleaned else json.dumps(cleaned, ensure_ascii=False).encode("utf-8"))
-        files.append(_file_entry(relative, destination))
-        resources.append(_resource("kept_captures", relative, relative, field=None))
+            raw = item.read_bytes()
+            envelope = json.loads(raw)
+            if (
+                not isinstance(envelope, dict)
+                or type(envelope.get("scope_id")) is not str
+                or not isinstance(envelope.get("body"), dict)
+            ):
+                continue
+            body = envelope["body"]
+            if privacy is not None and not privacy.permits_kept(body):
+                continue
+            cleaned_body = sanitize_source_capture_value(body)
+        except (OSError, ValueError, TypeError, RecursionError):
+            continue
+        relative = f"{CAPTURE_STAGING_DIRECTORY}/{item.relative_to(checked).as_posix()}"
+        payload = (
+            raw
+            if cleaned_body == body
+            else canonical({"scope_id": envelope["scope_id"], "body": cleaned_body}).encode("utf-8")
+        )
+        _write_staged_resource(stage_dir, files, resources, role="capture_staging", relative=relative, payload=payload)
 
 
 def _stage_budget(
@@ -346,6 +402,7 @@ def stage_instance_resources(
     resources: list[dict[str, Any]] = []
     with advisory_file_lock(data_directory / "runtime-worker.lock", timeout_seconds=0):
         _stage_kept_captures(data_directory, stage_dir, files, resources, privacy)
+        _stage_capture_staging(data_directory, stage_dir, files, resources, privacy)
         _stage_budget(data_directory, stage_dir, files, resources)
         _stage_worker_day(data_directory, stage_dir, files, resources)
     resources.sort(key=lambda item: (item["role"], item["archive_path"], item["field"] or ""))
@@ -416,6 +473,7 @@ def rewrite_budget_fields(
 __all__ = [
     "BUDGET_ARCHIVE_PATH",
     "BUDGET_DIRECTORY",
+    "CAPTURE_STAGING_DIRECTORY",
     "INSTALLATION_DIR_FIELD",
     "KEPT_CAPTURES_DIRECTORY",
     "LEDGER_FIELD",

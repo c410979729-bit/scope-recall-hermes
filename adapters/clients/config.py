@@ -11,7 +11,7 @@ import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -35,6 +35,7 @@ from scope_recall.adapters.shared_entries import (
 from scope_recall.contracts import HOOK_CLIENT_HOSTS, ContractError, InstanceBinding
 from scope_recall.core import CoreConfig, MemoryCore
 from scope_recall.core.entry_control import account_pin, current_account_pin
+from scope_recall.core.private import normalize_project_path
 from scope_recall.host_registry import HOSTS, REMOTE_HOSTS
 from scope_recall.runtime.worker_launch import RUNTIME_CONFIG_FILENAME
 
@@ -183,8 +184,10 @@ class SharedClientConfig:
     audience: RuntimeAudience
     #: The route every capture records, re-checked against the entry's grants when it is replayed.
     scope: HermesRuntimeScope
-    #: Remote tokens authorize an entry's grants, never the client's OS account or person.
+    #: Remote tokens authorize an entry's grants, never the client's local witness files or OS account.
     local_account_attested: bool = True
+    #: Whether human_direct turns on this entry are attested to the approved owner principal.
+    owner_attested: bool = True
 
     @property
     def installation_id(self) -> str:
@@ -228,20 +231,86 @@ def remote_server_config_path(home: Path) -> Path:
     return attachment_path(home).with_name(REMOTE_SERVER_CONFIG_FILENAME)
 
 
+def file_stamp(*paths: Path | None) -> tuple:
+    """Return a stable fingerprint for watching files replaced or edited in place."""
+    stamps = []
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            status = path.stat()
+        except OSError:
+            stamps.append(None)
+        else:
+            stamps.append((status.st_ino, status.st_mtime_ns, status.st_size))
+    return tuple(stamps)
+
+
+def parse_remote_project_roots(value: object) -> tuple[str, ...]:
+    """Validate a configured JSON array of absolute project roots as a whole."""
+    if type(value) is not list or any(type(item) is not str for item in value):
+        raise CodexConfigError("project_roots must be a list of absolute paths")
+    try:
+        return tuple(dict.fromkeys(normalize_project_path(item, resolve_links=False) for item in value))
+    except ContractError:
+        raise CodexConfigError("project_roots must contain bounded absolute paths") from None
+
+
+@lru_cache(maxsize=128)
+def _remote_roots_at_stamp(path: Path, host: str, _stamp: tuple) -> tuple[str, ...]:
+    """Cache only normalized roots for a specific on-disk revision."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and raw.get("schema") == "scope-recall.remote-server/1" and raw.get("host") == host:
+        return parse_remote_project_roots(raw.get("project_roots", []))
+    return ()
+
+
+def configured_remote_project_roots(home: Path, host: str, *, fallback: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Read the current on-disk allowlist, with an absent-file default for in-memory servers."""
+    path = remote_server_config_path(home)
+    stamp = file_stamp(path)
+    try:
+        return _remote_roots_at_stamp(path, host, stamp)
+    except FileNotFoundError:
+        return fallback if stamp == (None,) else ()
+    except (OSError, ValueError, CodexConfigError):
+        return ()
+
+
 def load_shared_client(home: Path | str, host: str, *, expected_store: Path | None = None) -> SharedClientConfig:
     """Bind a local client, optionally confining discovery to one already verified store path."""
     return _load_shared_client(home, host, local=True, expected_store=expected_store)
 
 
-def load_remote_client(home: Path | str, host: str) -> SharedClientConfig:
-    """Bind a token-authorized entry without pretending the server is the remote person."""
+def _remote_owner_attested(home: Path, host: str) -> bool:
+    """Read explicit server-side owner speaker attestation for a remote entry."""
+    try:
+        raw = json.loads(remote_server_config_path(home).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(raw, dict)
+        and raw.get("schema") == "scope-recall.remote-server/1"
+        and raw.get("host") == host
+        and raw.get("owner_attested") is True
+    )
+
+
+def load_remote_client(home: Path | str, host: str, *, owner_attested: bool | None = None) -> SharedClientConfig:
+    """Bind a token-authorized entry, attesting owner speech only when explicitly configured on the server."""
     if host not in REMOTE_HOSTS or HOSTS[host].integration != "hook":
         raise CodexConfigError("this host does not support a remote hook entry")
-    return _load_shared_client(home, host, local=False)
+    attested = _remote_owner_attested(Path(home).expanduser(), host) if owner_attested is None else owner_attested
+    return _load_shared_client(home, host, local=False, owner_attested=attested)
 
 
 def _load_shared_client(
-    home: Path | str, host: str, *, local: bool, expected_store: Path | None = None
+    home: Path | str,
+    host: str,
+    *,
+    local: bool,
+    expected_store: Path | None = None,
+    owner_attested: bool | None = None,
 ) -> SharedClientConfig:
     """The entry ``home`` is of a shared store, for the client ``host``."""
     if host not in CLIENT_HOSTS:
@@ -278,13 +347,18 @@ def _load_shared_client(
         raise CodexConfigError("the entry's grants give this client nothing to read or no scope to capture into")
     if not (manifest.data_directory / "memory.sqlite3").is_file():
         raise CodexConfigError("verified core database is required")
-    return SharedClientConfig(host, path, manifest, audience, scope, local_account_attested=local)
+    attested_owner = local if owner_attested is None else bool(owner_attested and audience.includes_owner_private)
+    return SharedClientConfig(
+        host, path, manifest, audience, scope, local_account_attested=local, owner_attested=attested_owner
+    )
 
 
-def load_server_entry(home: Path | str, host: str) -> SharedClientConfig | InstallationManifest:
+def load_server_entry(
+    home: Path | str, host: str, *, owner_attested: bool = False
+) -> SharedClientConfig | InstallationManifest:
     """Verify the server-local entry without treating a Hermes gateway as a fixed local-owner client."""
     if host not in REMOTE_HOSTS or HOSTS[host].integration != "provider":
-        return load_remote_client(home, host)
+        return load_remote_client(home, host, owner_attested=owner_attested)
     path = Path(home).expanduser()
     if not path.is_absolute():
         raise CodexConfigError("home must be absolute")

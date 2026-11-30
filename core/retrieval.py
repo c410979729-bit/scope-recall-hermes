@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import tzinfo
-from typing import Literal
+from typing import Any, Literal
 
 from ..contracts import ContractError, RecallRequest, TrustedContext, utc_timestamp, validate_model_request
 from .events import capture_content_digests
@@ -30,6 +30,8 @@ CandidateChannel = Literal[
 RecallMode = Literal["auto", "current", "history", "as_of", "method"]
 Coverage = Literal["complete_for_query", "partial", "unknown"]
 Answerability = Literal["supported", "partial", "ambiguous", "unknown"]
+_ACTOR_CONTEXTS = frozenset({"primary", "subagent", "cron", "flush"})
+_FROM_REQUEST_EXTRA_KEYS = frozenset({"conversation_window", "conversation_window_refs", "actor_context"})
 
 # Character-calibrated whole-packet units from recall_budget.estimate_tokens.
 # This is not a measured provider tokenizer count; bytes are diagnostic only.
@@ -137,6 +139,20 @@ def validate_host_memory_entries(entries: tuple[str, ...] | frozenset[str]) -> N
 
 
 @dataclass(frozen=True)
+class NativeContextBoundary:
+    """Native transcript boundary, with None when the host could not read it."""
+
+    original: str | None
+    legacy_since: str | None
+
+    def __post_init__(self) -> None:
+        if self.original is not None:
+            object.__setattr__(self, "original", utc_timestamp(self.original))
+        if self.legacy_since is not None:
+            object.__setattr__(self, "legacy_since", utc_timestamp(self.legacy_since))
+
+
+@dataclass(frozen=True)
 class SearchContext:
     """Trusted, immutable snapshot used by all stages of one retrieval."""
 
@@ -166,7 +182,7 @@ class SearchContext:
     #: Since when the asking host's model still holds this session's own turns word for word: its last compaction,
     #: or the session's start when it has had none.  An automatic recall leaves out what stands only on those turns
     #: (``RetrievalPipeline._in_context``).  A trusted caller's word, never a request field; None when unknown.
-    in_context_since: str | None = None
+    in_context_since: str | NativeContextBoundary | None = None
     #: Versioned name proofs rechecked by the final read-only release fence.
     entity_fence: tuple[tuple[str, int], ...] = ()
     #: A literal miss is frozen too: downstream stages must use this entry snapshot.
@@ -179,6 +195,12 @@ class SearchContext:
     #: The full sanitized prompt when an ambient search uses just its topic.
     #: A previous copy of either wording must still be recognized as an echo.
     original_prompt: str | None = None
+    #: Read-only prior visible same-session turns (0..2 turns, scrubbed) for gatekeeping.
+    conversation_window: tuple[str, ...] = ()
+    #: Source versions behind adapter-supplied turns, for the outbound release check.
+    conversation_window_refs: tuple[str, ...] = ()
+    #: Execution context controlling paid LLM gatekeeper eligibility.
+    actor_context: str = "primary"
 
     @property
     def automatic_injection(self) -> bool:
@@ -204,7 +226,7 @@ class SearchContext:
             raise ContractError("INPUT_INVALID", "time")
         validate_host_memory_entries(self.host_memory_entries)
 
-        if self.in_context_since is not None:
+        if self.in_context_since is not None and not isinstance(self.in_context_since, NativeContextBoundary):
             object.__setattr__(self, "in_context_since", utc_timestamp(self.in_context_since))
         if self.mode not in {"auto", "current", "history", "as_of", "method"}:
             raise ContractError("INPUT_INVALID", "mode")
@@ -221,6 +243,20 @@ class SearchContext:
             raise ContractError("IDENTITY_UNBOUND")
         _require_distinct_refs(self.focus_refs, 4, 240, "focus_refs")
         _require_distinct_refs(self.current_source_refs, MAX_CURRENT_SOURCE_REFS, 300, "current_source_refs")
+        self._validate_gatekeeper_fields()
+
+    def _validate_gatekeeper_fields(self) -> None:
+        if (
+            type(self.conversation_window) is not tuple
+            or len(self.conversation_window) > 16
+            or any(type(turn) is not str or len(turn) > 16384 for turn in self.conversation_window)
+        ):
+            raise ContractError("INPUT_INVALID", "conversation_window")
+        _require_distinct_refs(
+            self.conversation_window_refs, len(self.conversation_window), 300, "conversation_window_refs"
+        )
+        if self.actor_context not in _ACTOR_CONTEXTS:
+            raise ContractError("INPUT_INVALID", "actor_context")
 
     @classmethod
     def from_request(
@@ -233,8 +269,12 @@ class SearchContext:
         current_source_refs: tuple[str, ...] = (),
         background_without_evidence: bool = True,
         zone: tzinfo | None = None,
-        in_context_since: str | None = None,
+        in_context_since: str | NativeContextBoundary | None = None,
+        **extra: Any,
     ) -> "SearchContext":
+        unexpected = set(extra) - _FROM_REQUEST_EXTRA_KEYS
+        if unexpected:
+            raise TypeError(f"SearchContext.from_request() got unexpected keyword argument {sorted(unexpected)[0]!r}")
         payload = validate_model_request(
             "recall_request", dict(request) if isinstance(request, dict) else request, trusted_context
         )
@@ -253,6 +293,9 @@ class SearchContext:
             background_without_evidence=background_without_evidence,
             zone=zone,
             in_context_since=in_context_since,
+            conversation_window=extra.get("conversation_window", ()),
+            conversation_window_refs=extra.get("conversation_window_refs", ()),
+            actor_context=extra.get("actor_context", "primary"),
         )
 
 
@@ -285,6 +328,8 @@ class CandidateRef:
     embedding_space: str | None = None
     fusion_score: float = 0.0
     matched_query_terms: tuple[str, ...] | None = None
+    #: A passing semantic signal for this object, even when another channel owns its rank.
+    semantic_score: float | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in {"event", "claim", "episode", "artifact", "reference"}:
@@ -307,7 +352,11 @@ class CandidateRef:
             raise ContractError("INPUT_INVALID", "candidate_source")
         if type(self.rank) is not int or self.rank < 1:
             raise ContractError("INPUT_INVALID", "candidate_rank")
-        for name, value in (("lexical_score", self.lexical_score), ("vector_score", self.vector_score)):
+        for name, value in (
+            ("lexical_score", self.lexical_score),
+            ("vector_score", self.vector_score),
+            ("semantic_score", self.semantic_score),
+        ):
             if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
                 raise ContractError("INPUT_INVALID", name)
         if type(self.fusion_score) not in (int, float) or not math.isfinite(float(self.fusion_score)):
@@ -375,6 +424,9 @@ class RetrievalResult:
     # Private identities deduplicate content-free withholding diagnostics across
     # fresh release snapshots. They are never rendered into the public packet.
     withheld_evidence: tuple[tuple[str, int], ...] = field(default=(), compare=False, repr=False)
+    clue_keys: frozenset[tuple[str, str, int]] = field(default=frozenset(), compare=False)
+    gate_decided_empty: bool = field(default=False, compare=False)
+    gatekeeper_backend: str | None = field(default=None, compare=False)
 
     def release_context(self, context: SearchContext) -> SearchContext:
         """Carry the effective total cutoff into every compiler entry point."""

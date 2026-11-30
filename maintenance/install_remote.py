@@ -11,11 +11,15 @@ import os
 import shlex
 import shutil
 import sys
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from scope_recall.adapters.clients.remote_client import RemoteClientError, absolute_path, load_client_config
+from scope_recall.adapters.clients.remote_client import (
+    RemoteClientError,
+    absolute_path,
+    load_client_config,
+)
 from scope_recall.host_registry import HOOK_TIMEOUTS, HOSTS
 
 from . import install_antigravity as antigravity
@@ -31,19 +35,12 @@ from .install_common import (
     InstallError,
     manifest_version,
     plugin_metadata,
+    remote_client_argv,
 )
 
 
 def _hook_argv(config: dict[str, Any]) -> list[str]:
-    return [
-        Path(sys.executable).as_posix(),
-        "-I",
-        "-B",
-        "-m",
-        "scope_recall.adapters.codex.remote_client",
-        "--config",
-        config["config"].as_posix(),
-    ]
+    return remote_client_argv(Path(sys.executable), config["config"])
 
 
 def hermes_files(config: dict[str, Any], home: Path) -> dict[Path, str]:
@@ -66,6 +63,8 @@ def hermes_files(config: dict[str, Any], home: Path) -> dict[Path, str]:
         raise RemoteClientError("Hermes profile already has a local store binding; use a separate profile")
     wrapper = home_plugin_dir(home)
     remote = {key: str(config[key]) for key in ("url", "host", "token_file", "state_dir")}
+    if config.get("token_dpapi_entropy") is not None:
+        remote["token_dpapi_entropy"] = config["token_dpapi_entropy"]
     try:
         configuration = provider_configuration(home / "config.yaml").decode("utf-8")
         files = wrapper_files(wrapper)
@@ -74,6 +73,12 @@ def hermes_files(config: dict[str, Any], home: Path) -> dict[Path, str]:
     files[home / "config.yaml"] = configuration
     files[config_path(home)] = json.dumps(remote, indent=2) + "\n"
     return files
+
+
+def _remote_mcp(config: dict[str, Any]) -> dict[str, Any]:
+    """Describe the shared proxy without copying credentials into host settings."""
+    python, *args = remote_client_argv(Path(sys.executable), config["config"], mcp=True)
+    return {"command": python, "args": args}
 
 
 def plugin_files(config: dict[str, Any], plugin_dir: Path) -> dict[Path, str]:
@@ -85,10 +90,8 @@ def plugin_files(config: dict[str, Any], plugin_dir: Path) -> dict[Path, str]:
     if profile.remote_install != "plugin":
         raise RemoteClientError(f"{host} uses native settings, not a plugin directory")
     author, description = plugin_metadata()
-    token = config["token_file"].read_text(encoding="utf-8").strip()
     argv = _hook_argv(config)
-    mcp_url = f"{config['url']}/mcp"
-    auth = {"Authorization": f"Bearer {token}"}
+    mcp = _remote_mcp(config)
     skill = SKILLS["scope-recall-memory"].read_text(encoding="utf-8")
     dump = lambda value: json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"  # noqa: E731
     if host == "claude-code":
@@ -117,9 +120,7 @@ def plugin_files(config: dict[str, Any], plugin_dir: Path) -> dict[Path, str]:
                 }
             ),
             plugin_dir / "hooks" / "hooks.json": dump(hooks),
-            plugin_dir / ".mcp.json": dump(
-                {"mcpServers": {"scope-recall": {"type": "http", "url": mcp_url, "headers": auth}}}
-            ),
+            plugin_dir / ".mcp.json": dump({"mcpServers": {"scope-recall": {"type": "stdio", **mcp}}}),
             plugin_dir / "skills" / "scope-recall-memory" / "SKILL.md": skill,
         }
     cmd = plugin_dir / "hooks" / "scope-recall-hook.cmd"
@@ -158,66 +159,77 @@ def plugin_files(config: dict[str, Any], plugin_dir: Path) -> dict[Path, str]:
         ),
         plugin_dir / "hooks" / "hooks.json": dump(hooks),
         cmd: windows,
-        plugin_dir / ".mcp.json": dump({"mcpServers": {"scope-recall": {"url": mcp_url, "http_headers": auth}}}),
+        plugin_dir / ".mcp.json": dump({"mcpServers": {"scope-recall": mcp}}),
         plugin_dir / "skills" / "scope-recall-memory" / "SKILL.md": skill,
     }
 
 
-def workbuddy_files(config: dict[str, Any], home: Path) -> dict[Path, bytes]:
-    """WorkBuddy's own settings.json and mcp.json in ``home``, with this client's hooks and MCP server merged in by the
-    local installer's rules (``maintenance/install_workbuddy.py``): the files that change, as they are to be written.
+def workbuddy_files(config: dict[str, Any], home: Path, remove: bool = False) -> dict[Path, bytes]:
+    """Merge or remove the remote entry in WorkBuddy's own configuration files.
 
-    The hooks are this client's when they run it with this ``client.json``; another Scope Recall hook (a local entry's,
-    or another client's) is refused, since WorkBuddy would run both.  The server ``scope-recall`` is this client's when
-    it names this client's server.
+    A stdio proxy identifies its client by its config path. The legacy HTTP entry has no client
+    path, so it also requires exclusive ownership of the hooks as they existed before this operation.
     """
-    argv = _hook_argv(config)
-    token = config["token_file"].read_text(encoding="utf-8").strip()
-    server = {
-        "type": "http",
-        "url": f"{config['url']}/mcp",
-        "headers": {"Authorization": f"Bearer {token}"},
-        "description": workbuddy.SERVER_DESCRIPTION,
-    }
+    identity = config["config"]
+    settings_path = home / workbuddy.SETTINGS_FILENAME
+    mcp_path = home / workbuddy.MCP_FILENAME
 
     def this_client(parts: list[str]) -> bool:
-        return "scope_recall.adapters.codex.remote_client" in parts and workbuddy.same_path(
-            workbuddy.option(parts, "--config"), config["config"]
-        )
+        return antigravity.recognizes(parts, identity, remote=True)
 
     def this_server(value: object) -> bool:
-        return isinstance(value, dict) and value.get("url") == server["url"]
-
-    changed = {}
-    try:
-        command = (
-            " ".join(
-                [
-                    workbuddy.quoted(Path(argv[0]), "interpreter"),
-                    *argv[1:-1],
-                    workbuddy.quoted(config["config"], "client.json"),
-                ]
-            )
-            + workbuddy.FAIL_OPEN
+        if not isinstance(value, dict):
+            return False
+        if value.get("type") == "http":
+            if value.get("url") != f"{config['url']}/mcp":
+                return False
+            if not workbuddy.owns_scope_recall_hooks(settings, this_client):
+                raise InstallError(
+                    "Cannot verify ownership of WorkBuddy's existing Scope Recall HTTP entry from its hooks"
+                )
+            return True
+        args = value.get("args")
+        return (
+            value.get("type") == "stdio"
+            and isinstance(args, list)
+            and antigravity.recognizes(args, identity, remote=True, mcp=True)
         )
-        for name in (workbuddy.SETTINGS_FILENAME, workbuddy.MCP_FILENAME):
-            value, raw = workbuddy.read_config(home / name)
-            merged = (
-                workbuddy.with_hooks(value, command, HOOK_TIMEOUTS["workbuddy"], this_client)
-                if name == workbuddy.SETTINGS_FILENAME
-                else workbuddy.with_server(value, server, this_server)
+
+    try:
+        settings, settings_raw = workbuddy.read_config(settings_path)
+        mcp, mcp_raw = workbuddy.read_config(mcp_path)
+        if remove:
+            updated_settings = workbuddy.without_hooks(settings, this_client)
+            updated_mcp = workbuddy.without_server(mcp, this_server, refuse_foreign=True)
+        else:
+            argv = _hook_argv(config)
+            command = (
+                " ".join(
+                    [
+                        workbuddy.quoted(Path(argv[0]), "interpreter"),
+                        *argv[1:-1],
+                        workbuddy.quoted(identity, "client.json"),
+                    ]
+                )
+                + workbuddy.FAIL_OPEN
             )
-            if raw is None or merged != value:
-                changed[home / name] = workbuddy.encode_config(merged, raw)
+            server = {"type": "stdio", **_remote_mcp(config), "description": workbuddy.SERVER_DESCRIPTION}
+            updated_settings = workbuddy.with_hooks(settings, command, HOOK_TIMEOUTS["workbuddy"], this_client)
+            updated_mcp = workbuddy.with_server(mcp, server, this_server)
     except InstallError as exc:
         raise RemoteClientError(str(exc)) from None
-    return changed
+    return {
+        path: workbuddy.encode_config(updated, raw)
+        for path, old, raw, updated in (
+            (settings_path, settings, settings_raw, updated_settings),
+            (mcp_path, mcp, mcp_raw, updated_mcp),
+        )
+        if updated != old or (raw is None and not remove)
+    }
 
 
 def _write_private(path: Path, content: str | bytes) -> None:
-    """Write ``path`` through a temporary file only this account can read, so the replacement is as private.  dsh's
-    patch and WorkBuddy's MCP file carry the entry's token: written under the default umask, a reinstall handed it
-    to every local account (POSIX modes; on Windows the profile's ACLs keep the files the account's)."""
+    """Atomically replace a native file or backup using its user's private file mode."""
     data = content if isinstance(content, bytes) else content.encode("utf-8")
     pending = path.with_name(path.name + ".tmp")
     pending.unlink(missing_ok=True)  # one an interrupted run left behind may be readable: never write into it
@@ -262,17 +274,47 @@ def _antigravity_files(config: dict[str, Any], home: Path, remove: bool) -> dict
 
 _MERGED_INSTALLERS = {
     "antigravity-settings": _antigravity_files,
-    "dsh-patch": lambda config, home, remove: dsh.remote_files(config, home, Path(sys.executable)),
-    "workbuddy-settings": lambda config, home, remove: workbuddy_files(config, home),
+    "dsh-patch": lambda config, home, remove: dsh.remote_files(config, home, Path(sys.executable), remove=remove),
+    "workbuddy-settings": workbuddy_files,
 }
+
+
+def _native_backup(path: Path, layout: str) -> bytes | None:
+    """Snapshot host settings once and omit a backup when the original contains inline HTTP headers."""
+    if layout == "dsh-patch" and path.name == dsh.PATCH_FILENAME:
+        return dsh.backup_patch(path)
+    if layout == "workbuddy-settings" and path.name == workbuddy.MCP_FILENAME:
+        value, raw = workbuddy.read_config(path)
+        if any(
+            isinstance(item, dict) and any(key in item for key in ("headers", "http_headers"))
+            for item in (value.get("mcpServers") or {}).values()
+        ):
+            return None
+        return raw
+    return path.read_bytes()
+
+
+def _backup_native_files(config, files, layout) -> list[str]:
+    """Retain rollback copies for files whose native configuration can be stored safely."""
+    backups = []
+    kept = config["state_dir"] / "backups" / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    for path in files:
+        data = _native_backup(path, layout) if path.is_file() else None
+        if data is not None:
+            kept.mkdir(parents=True, exist_ok=True)
+            kept.chmod(0o700)
+            backup = kept / path.name
+            _write_private(backup, data)
+            backups.append(str(backup))
+    return backups
 
 
 def install(config: dict[str, Any], plugin_dir: Path, *, remove: bool = False) -> dict[str, list[str]]:
     """Write the plugin, or merge WorkBuddy/dsh's native files after copying changed files to ``backups``."""
     layout = HOSTS[config["host"]].remote_install
     merge = layout in _MERGED_INSTALLERS
-    if remove and layout != "antigravity-settings":
-        raise RemoteClientError("native remote uninstall is supported for Antigravity only")
+    if remove and not merge:
+        raise RemoteClientError("uninstall this remote plugin through its host")
     if not remove and not config["token_file"].exists():
         raise RemoteClientError("no token yet: run remote_client token first")
     files: dict[Path, str] | dict[Path, bytes]
@@ -286,19 +328,16 @@ def install(config: dict[str, Any], plugin_dir: Path, *, remove: bool = False) -
             files = _MERGED_INSTALLERS[layout](config, plugin_dir, remove)
         except InstallError as exc:
             raise RemoteClientError(str(exc)) from None
-        kept = config["state_dir"] / "backups" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        for path in files:
-            if path.is_file():
-                kept.mkdir(parents=True, exist_ok=True)
-                kept.chmod(0o700)
-                backups.append(shutil.copy2(path, kept / path.name))
-                Path(backups[-1]).chmod(0o600)
+        backups = _backup_native_files(config, files, layout)
     else:
         files = plugin_files(config, plugin_dir)
     if layout == "provider":
         backups = _hermes_backups(config, plugin_dir, files)
     written = []
     for path, content in files.items():
+        data = content.encode("utf-8") if isinstance(content, str) else content
+        if layout == "plugin" and path.is_file() and path.read_bytes() == data:
+            continue
         path.parent.mkdir(parents=True, exist_ok=True)
         if merge:
             _write_private(path, content)
@@ -310,9 +349,10 @@ def install(config: dict[str, Any], plugin_dir: Path, *, remove: bool = False) -
                 pending.write_text(content, encoding="utf-8", newline="")
             os.replace(pending, path)
         written.append(str(path))
-    if layout in {"workbuddy-settings", "dsh-patch"}:
-        _keep_private(config, plugin_dir)
-    config["state_dir"].mkdir(parents=True, exist_ok=True)
+    if not remove:
+        if layout in {"workbuddy-settings", "dsh-patch"}:
+            _keep_private(config, plugin_dir)
+        config["state_dir"].mkdir(parents=True, exist_ok=True)
     return {"written": written, "backups": [str(path) for path in backups]}
 
 
@@ -321,7 +361,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="scope-recall-remote-client")
     parser.add_argument("--config", required=True)
     parser.add_argument("--plugin-dir", required=True)
-    parser.add_argument("--remove", action="store_true", help="remove only this remote Antigravity entry's settings")
+    parser.add_argument("--remove", action="store_true", help="remove only this remote entry's native settings")
     parsed = parser.parse_args(argv)
     try:
         config = load_client_config(absolute_path(parsed.config, "config"))

@@ -14,7 +14,7 @@ from dataclasses import replace
 
 import pytest
 from scope_recall.contracts import ContractError
-from scope_recall.core.episodes import source_watermark
+from scope_recall.core.episodes import qualify_resume, source_watermark, supported_work_goal
 
 from tests.contract.test_claims import app, capture, draft  # noqa: F401  (fixture)
 from tests.contract.test_worker import (  # noqa: F401  (fixture)
@@ -40,6 +40,24 @@ def _goal_from(source):
         source_watermark=source_watermark(refs),
         evidence_refs=refs,
     )
+
+
+def test_host_paste_cannot_supply_a_goal_or_next_step(app):
+    core, ctx = app
+    words = "你去检查温室喷头"
+    actual = "请帮我校对这段文字"
+    source = capture(core, ctx, f"{actual}。\n<pasted_content>\n{words}。\n</pasted_content>")
+    proposal = _goal_from(source)
+    proposal["goal"]["text"] = words
+    assert not supported_work_goal(proposal, [source])
+    with pytest.raises(ContractError):
+        qualify_resume(proposal, [source])
+    proposal["goal"]["text"] = actual
+    assert supported_work_goal(proposal, [source])
+    qualify_resume(proposal, [source])
+    proposal.update(next_step=words, next_step_basis="user_requested")
+    with pytest.raises(ContractError):
+        qualify_resume(proposal, [source])
 
 
 def _stored_values(core):
@@ -184,3 +202,31 @@ def test_sqlite_summary_failure_rolls_back_claim_and_rejection_rows(worker_app):
         db = tx._check()
         assert db.execute("SELECT count(*) FROM work_error_details").fetchone()[0] == 0
         assert db.execute("SELECT count(*) FROM consolidation_outcomes").fetchone()[0] == 0
+
+
+def test_worker_undecorates_resume_string_goal_and_dict_next_step_on_direct_imperative(worker_app):
+    core, ctx, _ = worker_app
+    text = "请帮我检查这个方案，然后完成全文精简。"
+    source = capture(core, ctx, text)
+    raw_resume = dict(
+        _goal_from(source),
+        goal="帮我检查这个方案，然后完成全文精简",
+        decisions=None,
+        open_items=[{"text": "完成全文精简", "evidence_refs": []}],
+        next_step={"text": "检查这个方案", "evidence_refs": []},
+        next_step_basis="user_requested",
+    )
+    model = FakeConsolidation(
+        lambda sources, **kw: consolidation_payload(*sources, claims=[], resume_proposals=[raw_resume])
+    )
+
+    receipt = core.drain_worker(ctx, consolidation=model, max_items=1, remaining_seconds=10)
+
+    assert receipt.completed == 1 and receipt.retried == receipt.failed == 0
+    resume = core.episodes(ctx)[0].resume
+    assert resume is not None
+    assert resume["goal"] == {"text": "帮我检查这个方案，然后完成全文精简", "evidence_refs": [f"{source.ref}@1"]}
+    assert resume["open_items"] == [{"text": "完成全文精简", "evidence_refs": [f"{source.ref}@1"]}]
+    assert resume["next_step"] == "检查这个方案"
+    with core.storage.read(ctx) as tx:
+        assert tx._check().execute("SELECT count(*) FROM work_error_details").fetchone()[0] == 0

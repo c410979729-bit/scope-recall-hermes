@@ -200,6 +200,7 @@ _LEXICAL_PROJECTION_1108 = (
     "CREATE INDEX lexical_source ON lexical_projection(event_id,source_revision)",
 )
 _SCHEMA_STEPS = {
+    1136: {"columns": (("session_brief_injections", "delivery_level"),)},
     1135: {"tables": ("model_revision_receipts",)},
     1134: {
         "before": tuple(

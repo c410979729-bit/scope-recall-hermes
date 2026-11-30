@@ -29,11 +29,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Iterable, Mapping
 
 from ..contracts import nfkc_letters_and_digits, proposal_value_in_evidence
-from .claims import AUTHORITY_ORIGINS, HUMAN_ONLY_KINDS, VALUE_FREE_KINDS
+from .claims import (
+    AUTHORITY_ORIGINS,
+    HUMAN_ONLY_KINDS,
+    VALUE_FREE_KINDS,
+    accepts_turn_outcome,
+    evidence_context,
+    requires_human_evidence,
+    uncertain_turn_outcome,
+)
 from .evidence_support import positioned
 from .source_qualification import bound_literal
 
@@ -43,15 +51,10 @@ from .source_qualification import bound_literal
 #: witness is.
 FIRST_HAND_ORIGINS = frozenset({"human_direct"})
 
-#: The sources a claim may be derived from.  Consolidation shows the model only these
-#: (``worker_consolidation``); the evaluator asks nothing of a candidate none of them speaks to
-#: (``rootless``) and writes no version their words do not carry (``rooted_verdict``).  Tool
-#: output is not one.  A tool output is what an agent read or ran while working, and derived
-#: claims from it were almost all file sizes, paths, ports and timestamps: in one store a 2.5-hour
-#: task left 787 of them, 93% of the store's 3,175 claims rested on tool output alone, and not one of
-#: the owner's 30 real questions was answered by one.  The host distils how a task was done into
-#: skills; tool output stays a searchable source.  ``requalify.retire_rootless_proposals`` retires
-#: unconfirmed claims derived from tool output alone.
+#: Origins that may start ordinary consolidation. A captured reply can also
+#: support a specific candidate, with turn context checked on publication.
+#: Treating every reply as a consolidation root would give intermediate output
+#: work of its own and interfere with the ordering of human adoption work.
 DERIVATION_ROOT_ORIGINS = frozenset({"human_direct", "external_document", "imported"})
 #: Why a candidate nothing in ``DERIVATION_ROOT_ORIGINS`` speaks to is set aside.
 NO_DERIVATION_ROOT_REASON = "no_derivation_root"
@@ -104,6 +107,20 @@ class EvidenceText:
     origin: str
     complete: bool
     content: str
+    session_reply: bool = False
+
+
+def assistant_reply(source) -> bool:
+    """Recognize a captured conversation reply, including a segment of its original message."""
+    event = source.event
+    key = event.get("segment", {}).get("group_key", event["source_event_key"])
+    return (
+        event["origin"] == "assistant_visible"
+        and event["role"] == "assistant"
+        and bool(source.session_id)
+        and ":interim:" not in key
+        and not key.startswith("native-memory:")
+    )
 
 
 def evidence_text(source) -> EvidenceText:
@@ -113,7 +130,7 @@ def evidence_text(source) -> EvidenceText:
         original = source.event.get("source_original_origin")
         origin = (original or "origin_unknown") if source.import_provenance_sha256 is not None else "origin_unknown"
     complete = source.event.get("capture_state") == "complete" and not source.capture_gaps
-    return EvidenceText(origin, complete, str(source.event.get("content") or ""))
+    return EvidenceText(origin, complete, str(source.event.get("content") or ""), assistant_reply(source))
 
 
 def unanswerable_reason(payload: Mapping, evidence: Iterable[EvidenceText]) -> str | None:
@@ -124,8 +141,9 @@ def unanswerable_reason(payload: Mapping, evidence: Iterable[EvidenceText]) -> s
     if kind not in _CLAIM_KINDS:
         return None
     items = tuple(evidence)
-    needed = ("human_direct",) if kind in HUMAN_ONLY_KINDS else AUTHORITY_ORIGINS
-    if not any(item.complete and item.origin in needed for item in items):
+    needed = ("human_direct",) if requires_human_evidence(payload) else AUTHORITY_ORIGINS
+    can_use_reply = accepts_turn_outcome(payload)
+    if not any(item.complete and (item.origin in needed or (can_use_reply and item.session_reply)) for item in items):
         return "no_authoritative_evidence"
     if not positioned(payload) and not proposal_value_in_evidence(payload, (item.content for item in items)):
         return "value_not_in_evidence"
@@ -145,13 +163,15 @@ def unanswerable_reason(payload: Mapping, evidence: Iterable[EvidenceText]) -> s
 def rootless(cited_origins: Iterable[str], evidence: Iterable[EvidenceText]) -> str | None:
     """``NO_DERIVATION_ROOT_REASON`` for a candidate nothing a claim may be derived from speaks to.
 
-    Neither the sources it cites (imports resolved) nor its evidence hold a person's or a
-    document's words: a proposal derived from tool output alone, which no
-    verdict may confirm.  It waits for a person, without a model call.  A candidate whose
-    own words are cited is never set aside here, whatever its evidence window holds.
+    A tool-only proposal waits for a report or an independent source. A captured
+    reply can support an objective candidate if publication verifies its turn.
     """
-    origins = set(cited_origins) | {item.origin for item in evidence}
-    return None if origins & DERIVATION_ROOT_ORIGINS else NO_DERIVATION_ROOT_REASON
+    cited = set(cited_origins)
+    if cited & DERIVATION_ROOT_ORIGINS or "assistant_visible" in cited:
+        return None
+    if any(item.origin in DERIVATION_ROOT_ORIGINS or (item.complete and item.session_reply) for item in evidence):
+        return None
+    return NO_DERIVATION_ROOT_REASON
 
 
 def rooted_verdict(proposal: Mapping, quoted: Iterable[tuple[EvidenceText, str]]) -> bool:
@@ -165,20 +185,35 @@ def rooted_verdict(proposal: Mapping, quoted: Iterable[tuple[EvidenceText, str]]
     alone; ``qualify`` already asks a person of them.
     """
     quoted = tuple(quoted)
-    roots = [(text, quote) for text, quote in quoted if text.complete and text.origin in DERIVATION_ROOT_ORIGINS]
-    if not roots:
-        return False
     kind = proposal.get("kind") if isinstance(proposal, Mapping) else None
+    roots = [(text, quote) for text, quote in quoted if text.complete and text.origin in DERIVATION_ROOT_ORIGINS]
+    # An assistant quote must carry its own result. Publication still checks live
+    # turn context and qualification and never inherits a nearby human's authority.
+    replies = (
+        [
+            quote
+            for text, quote in quoted
+            if text.complete
+            and text.origin == "assistant_visible"
+            and text.session_reply
+            and not uncertain_turn_outcome(evidence_context(text.content, quote))
+        ]
+        if kind is not None and accepts_turn_outcome(proposal)
+        else []
+    )
     if kind == "procedure":
         method = (proposal.get("procedure") or {}).get("method") or ()
-        return bool(method) and all(any(step in text.content for text, _quote in roots) for step in method)
+        return bool(method) and (
+            all(any(step in text.content for text, _quote in roots) for step in method)
+            or all(any(step in quote for quote in replies) for step in method)
+        )
     value = str(proposal.get("value_text") or "")
     if kind in VALUE_FREE_KINDS or not value.strip():
-        return True
+        return bool(roots)
     # Semantic normalization may use only independent testimony. Mixed-origin
     # evidence must carry its value in an independent quote, never in an agent echo.
-    return (positioned(proposal) and len(roots) == len(quoted)) or any(
-        bound_literal(quote, value) for _text, quote in roots
+    return (bool(roots) and positioned(proposal) and len(roots) == len(quoted)) or any(
+        bound_literal(quote, value) for quote in [*(quote for _text, quote in roots), *replies]
     )
 
 

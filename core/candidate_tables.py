@@ -181,19 +181,51 @@ class CandidateTables:
         )
         return clause, (*scopes, self._tx.context.project_id, self._tx.context.branch_id)
 
-    def _slowed_until(self, ref: str, revision: int):
-        """When this candidate version may be put to the evaluator again, after the questions that did not settle it
-        (``candidate_debounce.slowed_until``); ``None`` when nothing holds it back.  One look-up of its evaluations."""
-        asked, last = (
+    def _attempt_history(
+        self, ref: str, *, excluding: int | None = None
+    ) -> tuple[int, str | None, frozenset[tuple[str, int]]]:
+        """Count distinct model attempts across all revisions of ``ref``, with latest timestamp and judged sources."""
+        rows = (
             self._read()
             .execute(
-                """SELECT count(*),max(model_attempted_at) FROM candidate_evaluations
-               WHERE candidate_ref=? AND candidate_revision=? AND model_attempted_at IS NOT NULL""",
-                (ref, revision),
+                """SELECT evaluation_id,reason,model_attempted_at,result_digest,evidence_refs_json
+               FROM candidate_evaluations
+               WHERE candidate_ref=? AND model_attempted_at IS NOT NULL
+                 AND evaluation_id<>?""",
+                (ref, -1 if excluding is None else excluding),
             )
-            .fetchone()
+            .fetchall()
         )
-        return slowed_until(int(asked), last)
+        direct_stamps: set[tuple[str, str]] = set()
+        count = 0
+        latest: str | None = None
+        judged: set[tuple[str, int]] = set()
+        for row in rows:
+            stamp = str(row["model_attempted_at"])
+            if latest is None or stamp > latest:
+                latest = stamp
+            if row["reason"] != "inherited_evaluation":
+                count += 1
+                direct_stamps.add((stamp, str(row["result_digest"] or "")))
+            try:
+                judged.update(parse_refs(row["evidence_refs_json"]))
+            except (ValueError, TypeError, AttributeError):
+                continue
+        seen_inherited: set[tuple[str, str]] = set()
+        for row in rows:
+            if row["reason"] == "inherited_evaluation":
+                stamp_key = (str(row["model_attempted_at"]), str(row["result_digest"] or ""))
+                if stamp_key not in direct_stamps and stamp_key not in seen_inherited:
+                    seen_inherited.add(stamp_key)
+                    count += 1
+        return count, latest, frozenset(judged)
+
+    def _slowed_until(self, ref: str, revision: int):
+        """When this candidate version may be put to the evaluator again, after the questions that did not settle it
+        (``candidate_debounce.slowed_until``); ``None`` when nothing holds it back.  Counts across revisions."""
+        del revision
+        asked, last, _judged = self._attempt_history(ref)
+        return slowed_until(asked, last)
 
     def _slowed(self, row, now: str) -> bool:
         """Whether this candidate waits out its day after the questions that did not settle it."""
@@ -266,28 +298,17 @@ class CandidateTables:
     def _model_verdicts(
         self, ref: str, revision: int, *, excluding: int | None = None
     ) -> tuple[int, frozenset[tuple[str, int]]]:
-        """Model verdicts this candidate already had, and every source they judged.
+        """Model verdicts this candidate already had across its revisions, and every source they judged.
 
         An attempt handed back without a verdict (a refused account, a capacity
-        refusal) clears ``model_attempted_at`` and is not counted.
+        refusal) clears ``model_attempted_at`` and is not counted.  Inherited rows
+        duplicate an attempt recorded on an earlier or sibling candidate version, so
+        attempts are deduplicated by ``(model_attempted_at, result_digest)`` when a
+        direct attempt already carries that stamp.
         """
-        rows = (
-            self._read()
-            .execute(
-                """SELECT evidence_refs_json FROM candidate_evaluations
-               WHERE candidate_ref=? AND candidate_revision=? AND model_attempted_at IS NOT NULL
-                 AND evaluation_id<>?""",
-                (ref, revision, -1 if excluding is None else excluding),
-            )
-            .fetchall()
-        )
-        judged: set[tuple[str, int]] = set()
-        for row in rows:
-            try:
-                judged.update(parse_refs(row[0]))
-            except (ValueError, TypeError, AttributeError):
-                continue
-        return len(rows), frozenset(judged)
+        del revision
+        count, _latest, judged = self._attempt_history(ref, excluding=excluding)
+        return count, judged
 
     def _restated_in_unjudged(self, payload, refs, judged: frozenset[tuple[str, int]]) -> bool:
         """Whether first-hand testimony no earlier verdict saw restates the candidate.
@@ -334,17 +355,20 @@ class CandidateTables:
         A column left ``None`` keeps its stored value, so a caller names only
         what its transition touches.
         """
-        return (
-            self._write()
-            .execute(
-                """UPDATE candidate_lifecycle SET processing_state=?,reason=?,
+        conn = self._write()
+        changed = conn.execute(
+            """UPDATE candidate_lifecycle SET processing_state=?,reason=?,
                updated_at=COALESCE(?,updated_at),last_evaluated_at=COALESCE(?,last_evaluated_at),
                dormant_at=COALESCE(?,dormant_at)
                WHERE candidate_ref=? AND candidate_revision=? AND processing_state<>'blocked'""",
-                (state, reason, now, evaluated_at, dormant_at, ref, revision),
+            (state, reason, now, evaluated_at, dormant_at, ref, revision),
+        ).rowcount
+        if changed and not is_reachable(state, reason):
+            conn.execute(
+                "DELETE FROM candidate_trigger_terms WHERE candidate_ref=? AND candidate_revision=?",
+                (ref, revision),
             )
-            .rowcount
-        )
+        return changed
 
     def _move_for(
         self,

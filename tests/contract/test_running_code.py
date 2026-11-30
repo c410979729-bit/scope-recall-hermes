@@ -130,12 +130,13 @@ def test_unreadable_record_is_skipped_and_retired_rather_than_raising(tmp_path):
     assert not broken.exists()
 
 
-def test_a_current_process_is_never_reported_stale(tmp_path):
-    rc.record_running_code(tmp_path)
+def test_a_current_process_is_never_reported_stale(tmp_path, monkeypatch):
     package_path = tmp_path / "package"
     package_path.mkdir()
     (package_path / "module.py").write_text("x = 1", encoding="utf-8")
     _age(package_path / "module.py", minutes=30)
+    monkeypatch.setattr(rc, "_package_root", lambda: package_path)
+    rc.record_running_code(tmp_path)
     stale = rc.stale_records(tmp_path, disk_version=__version__, package_path=package_path)
     assert stale == []
 

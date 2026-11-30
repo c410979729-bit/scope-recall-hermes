@@ -79,6 +79,10 @@ class HookDiagnostics:
     #: How long all of this hook's captures took: a Stop writes each session-record line (``capture_elapsed_ms`` is
     #: the last one's).
     capture_total_ms: int | None = None
+    #: Whether an active gatekeeper evaluated candidates and actively returned zero items.
+    gate_decided_empty: bool = False
+    #: Identifier of the active gatekeeper backend used for the recall, if any.
+    gatekeeper_backend: str | None = None
 
     def injection_receipt(self) -> dict:
         """Return content-free usage and delivery status for operator receipts."""

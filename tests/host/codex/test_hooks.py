@@ -18,7 +18,7 @@ from scope_recall.adapters.clients.identity import resolve_runtime_audience, tru
 from scope_recall.core.retrieval import RetrievalResult
 
 from tests.host.codex.source_bootstrap import HOOK_ENTRY_BOOTSTRAP, subprocess_env
-from tests.v11_support import recall_item, replay_capture_inbox, source_event
+from tests.v11_support import recall_item, recall_request, replay_capture_inbox, source_event
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -94,6 +94,107 @@ def _payload(handler_root: Path, event: str, session: str = "TEST-session-1", tu
     if "prompt" not in payload:
         payload["prompt"] = "TEST-default-prompt"
     return payload
+
+
+def _question_reply(*answers):
+    """Render synthetic selections in the native Codex reply envelope."""
+    items = [
+        dict(
+            questionItemId=json.dumps(["request_user_input_async", "call_TEST_choice", index]),
+            question=question,
+            answer=answer,
+        )
+        for index, (question, answer) in enumerate(answers)
+    ]
+    return (
+        "<send_user_message_question_reply>\n"
+        + json.dumps(items, ensure_ascii=False)
+        + "\n</send_user_message_question_reply>"
+    )
+
+
+@pytest.mark.parametrize("use_resident", [False, True])
+def test_codex_question_reply_is_captured_without_automatic_recall(handler, monkeypatch, use_resident):
+    hook, project_root, config = handler
+    answer = "保留星图服务运行，改用并排安装的测试包。"
+    prompt = _question_reply(("星图服务运行中，是否更换测试包？", answer))
+    payload = _payload(project_root, "UserPromptSubmit", prompt=prompt)
+    calls = []
+    monkeypatch.setattr(hook, "ensure_runtime", lambda *_a, **_k: calls.append("runtime"))
+    monkeypatch.setattr(hook.prompt_recall, "own", lambda *_a, **_k: calls.append("local") or {})
+    if use_resident:
+        monkeypatch.setattr(hook.prompt_recall, "answer", lambda *_a, **_k: calls.append("resident") or {})
+        hook.resident_recall = lambda *_a, **_k: None
+    assert hook.handle_payload(payload) == {}
+    assert calls == []
+
+    audience = resolve_runtime_audience(config, str(project_root))
+    reader = trusted_context(config, audience, session_id=payload["session_id"])
+    replay_capture_inbox(hook.core, reader, host="client")
+    with hook.core.storage.read(reader) as tx:
+        captured = (
+            tx._check()
+            .execute(
+                "SELECT event_id,source_revision,role,origin,content FROM source_events WHERE session_id=?",
+                (payload["session_id"],),
+            )
+            .fetchall()
+        )
+    assert len(captured) == 1
+    ref, revision, role, origin, stored = captured[0]
+    assert (role, origin, stored) == ("user", "human_direct", prompt)
+    explicit = hook.core.recall_packet(
+        reader, recall_request(query=answer, mode="current"), background_without_evidence=False, deadline_seconds=5
+    )
+    assert any(f"{ref}@{revision}" in item["evidence_refs"] for item in explicit["items"])
+
+
+def test_codex_question_reply_does_not_recall_on_resident_entry(handler, monkeypatch):
+    hook, project_root, _config = handler
+    prompt = _question_reply(("是否调整透镜？", "保持原位"), ("是否移动镜架？", "只移动镜架"))
+    payload = _payload(project_root, "UserPromptSubmit", prompt=prompt.replace("\n", "\r\n"))
+    calls = []
+    monkeypatch.setattr(hook, "ensure_runtime", lambda *_a, **_k: calls.append("runtime"))
+    monkeypatch.setattr(hook.prompt_recall, "own", lambda *_a, **_k: calls.append("local") or {})
+    assert hook.resident_recall_for(payload, (), (), 3) == {}
+    assert calls == []
+
+
+@pytest.mark.parametrize("kind", ["plain", "partial", "quoted", "mixed", "invalid-id", "invalid-shape"])
+def test_codex_question_reply_guard_preserves_free_text_and_quoted_labels(handler, monkeypatch, kind):
+    hook, project_root, config = handler
+    query = "北门水阀的密封圈材质是什么？"
+    reply = _question_reply((query, "保持原位"))
+    prompt = {
+        "plain": query,
+        "partial": f"{query}\n<send_user_message_question_reply>",
+        "quoted": f"{query}\n```text\n{reply}\n```",
+        "mixed": f"{reply}\n{query}",
+        "invalid-id": reply.replace("request_user_input_async", "TEST-normal-text"),
+        "invalid-shape": reply.replace('"answer":', '"answer_example":'),
+    }[kind]
+    audience = resolve_runtime_audience(config, str(project_root))
+    writer = trusted_context(config, audience, session_id="TEST-other-session")
+    saved = hook.core.record_event(
+        writer,
+        source_event(content="北门水阀的密封圈材质是氟橡胶。", source_event_key="TEST-seal-material"),
+        scope_id=config.audience_scopes["project"],
+        remaining_seconds=5,
+    )
+    assert saved.durability == "persisted"
+    monkeypatch.setattr(hook, "ensure_runtime", lambda *_a, **_k: None)
+    lexical = hook.core.recall_pipeline.storage_reader.lexical
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return lexical(*args, **kwargs)
+
+    monkeypatch.setattr(hook.core.recall_pipeline.storage_reader, "lexical", counted)
+    result = hook.handle_payload(_payload(project_root, "UserPromptSubmit", prompt=prompt))
+    assert calls
+    if kind == "plain":
+        assert "氟橡胶" in result["hookSpecificOutput"]["additionalContext"]
 
 
 @pytest.mark.parametrize("query,reason", [("删除了吗\n", "session_status"), ("这个如何修", "unanchored_followup")])

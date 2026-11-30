@@ -9,9 +9,11 @@ from typing import Any
 from scope_recall.contracts import ContractError, SourceEvent, utc_timestamp
 from scope_recall.core.capture_filters import without_private
 from scope_recall.core.private import parse_recording_command
+from scope_recall.core.retrieval import NativeContextBoundary
 
 from ..host_profiles import (
     HOSTS,
+    strip_codex_citations,
 )
 from ..host_profiles import (
     claude_code_person_text as claude_code_person_text,
@@ -40,8 +42,57 @@ from ..host_profiles import (
 
 _SCOPE_RECALL_TOOL = re.compile(r"(?:^|__)(?:scope[-_]?recall)", re.IGNORECASE)
 _MAX_TOOL_CHARS = 65536
+_CODEX_QUESTION_REPLY_TAG = "send_user_message_question_reply"
+_CODEX_QUESTION_ITEM_KEYS = frozenset({"questionItemId", "question", "answer"})
 EMPTY_ANSWER = {host: profile.empty_answer for host, profile in HOSTS.items()}
 TURN_FIELD = {host: profile.turn_field for host, profile in HOSTS.items()}
+
+
+def _valid_codex_question_call_id(call: str) -> bool:
+    return (
+        call.startswith("call_")
+        and 6 <= len(call) <= 245
+        and all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in call[5:])
+    )
+
+
+def _is_codex_question_item(item: object) -> bool:
+    if not isinstance(item, dict) or item.keys() != _CODEX_QUESTION_ITEM_KEYS:
+        return False
+    if not all(type(value) is str for value in item.values()):
+        return False
+    identity = json.loads(item["questionItemId"])
+    if not isinstance(identity, list) or len(identity) != 3:
+        return False
+    tool, call, index = identity
+    return (
+        tool == "request_user_input_async"
+        and type(call) is str
+        and _valid_codex_question_call_id(call)
+        and type(index) is int
+        and index >= 0
+    )
+
+
+def is_codex_question_reply(text: str) -> bool:
+    """Recognize a complete Codex selection envelope for automatic recall routing.
+
+    The prompt's source event still contains the user's selection. A tag in
+    ordinary text, a quoted example or a partly formed message stays searchable.
+    """
+    if len(text) > _MAX_TOOL_CHARS:
+        return False
+    head, newline, wrapped = text.strip().partition("\n")
+    if not newline or head.rstrip("\r") != f"<{_CODEX_QUESTION_REPLY_TAG}>":
+        return False
+    body, newline, tail = wrapped.rpartition("\n")
+    if not newline or tail != f"</{_CODEX_QUESTION_REPLY_TAG}>":
+        return False
+    try:
+        items = json.loads(body)
+        return isinstance(items, list) and bool(items) and all(_is_codex_question_item(item) for item in items)
+    except (ValueError, RecursionError):
+        return False
 
 
 def filter_capture_reply(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -99,14 +150,23 @@ def _serialize_tool_value(value: object) -> tuple[str, bool]:
 #: (``transcript.context_since``) to a recall that runs where the session record cannot be opened: the entry's resident
 #: server, or the server of a client on another machine.  Only this package's own hook and client write it.
 IN_CONTEXT_FIELD = "scope_recall_in_context_since"
+NATIVE_OCCURRED_AT_FIELD = "scope_recall_native_occurred_at"
+CURRENT_OCCURRED_AT_FIELD = "scope_recall_current_occurred_at"
 
 
-def in_context_since(payload: dict[str, Any]) -> str | None:
-    """The moment a payload carries in ``IN_CONTEXT_FIELD``, as a UTC timestamp; None when it carries none or
-    not one."""
-    value = payload.get(IN_CONTEXT_FIELD)
-    if type(value) is not str:
+def normalized_turn_time(value: object) -> str | None:
+    """Normalize a trusted host instant, leaving an invalid timestamp unknown."""
+    try:
+        return utc_timestamp(value)
+    except (ContractError, OverflowError):
         return None
+
+
+def in_context_since(payload: dict[str, Any]) -> str | NativeContextBoundary | None:
+    """Read a host timestamp or the remote server's original-clock boundary."""
+    value = payload.get(IN_CONTEXT_FIELD)
+    if isinstance(value, NativeContextBoundary):
+        return value
     try:
         return utc_timestamp(value)
     except ContractError:
@@ -159,6 +219,8 @@ def assistant_stop_source_event(
 ) -> tuple[SourceEvent | None, tuple[str, ...]]:
     """A turn's reply under the turn's key, said at ``occurred_at`` when the client says when, else when recorded."""
     gaps: list[str] = []
+    if host == "codex":
+        message = strip_codex_citations(message)
     if not message.strip():
         gaps.append("outcome_gap:missing_assistant_body")
         return None, tuple(gaps)

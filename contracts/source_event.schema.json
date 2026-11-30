@@ -53,6 +53,11 @@
       ],
       "format": "date-time"
     },
+    "native_occurred_at": {
+      "description": "Original host clock timestamp for comparison within its own session.",
+      "type": "string",
+      "format": "date-time"
+    },
     "recorded_at": {
       "type": "string",
       "format": "date-time"

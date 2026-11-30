@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 
 import pytest
@@ -772,10 +772,28 @@ def test_p09_an_epoch_move_that_withdrew_something_in_scope_still_empties_the_re
 
 
 def test_p09_auto_compiler_caps_delivery_to_six_items(app):
-    """The full-evidence cap excludes the separately budgeted matching-list item."""
+    """Automatic delivery has six slots and does not append raw overflow matches."""
     core, ctx = app
-    for index in range(8):
-        capture(core, ctx, f"P09 H100 delivery record {index}.", key=f"TEST-p09/auto-budget/{index}")
+    local = [
+        capture(
+            core,
+            ctx,
+            f"P09 H100 delivery record {index}.",
+            key=f"TEST-p09/auto-budget/{index}",
+            when="2026-09-05T10:00:00Z",
+        )
+        for index in range(6)
+    ]
+    other = [
+        capture(
+            core,
+            replace(ctx, session_id=f"TEST-p09-other-{index}"),
+            f"P09 H100 delivery record {index}.",
+            key=f"TEST-p09/auto-budget/{index}",
+            when="2026-09-02T10:00:00Z",
+        )
+        for index in range(6, 8)
+    ]
     result = core.recall(
         ctx, recall_request(query="H100 delivery record", mode="history", max_items=30), deadline_seconds=5
     )
@@ -794,9 +812,10 @@ def test_p09_auto_compiler_caps_delivery_to_six_items(app):
     packet = compile_recall_packet(
         search, result, core.storage, storage_reader=core.recall_pipeline.storage_reader, clock=FixedClock()
     )
-    ordinary = [item for item in packet["items"] if item.get("qualification_reason") != "Other-session matches"]
-    assert len(ordinary) == 6
-    assert len(packet["items"]) == 7
+    assert {source.ref for source in other} <= {item.ref for item in result.items}
+    assert len(packet["items"]) == 6
+    assert {item["ref"] for item in packet["items"]} == {source.ref for source in local}
+    assert all(item.get("qualification_reason") != "Other-session matches" for item in packet["items"])
 
 
 def test_p09_duplicate_same_request_injects_once_per_session(app):
@@ -1021,6 +1040,83 @@ def test_p09_deadline_expiry_between_hydrate_and_fence_drops_verified(app):
     assert packet["items"] == []
     assert "deadline_exceeded_release_fence" in packet["gaps"]
     assert packet["status"] == "unavailable"
+
+
+@pytest.mark.parametrize(
+    "first_prefetch,first_recheck,checks",
+    [(3.0, 0.0, 2), (5.97, 0.0, 0), (3.0, 0.25, 1)],
+)
+def test_p09_cold_first_prefetch_can_leave_time_for_fast_fence(app, monkeypatch, first_prefetch, first_recheck, checks):
+    core, ctx = app
+    source = capture(core, ctx, "H100 mill sensor readout was 840.", key="TEST-release-prefetch")
+    search = SearchContext.from_request(
+        recall_request(query="H100 mill sensor readout"),
+        ctx,
+        now=core.clock.now,
+        deadline=106.0,
+    )
+    result = core.recall_pipeline.search(search)
+    assert [item.ref for item in result.items] == [source.ref]
+    prefetch = RecallPacketCompiler._prefetch
+    hydrated = []
+    hydrate = RecallPacketCompiler._recheck
+    delays = iter((first_prefetch, 0.1))
+
+    def cold_then_warm(self, tx, context, pairs):
+        prefetch(self, tx, context, pairs)
+        core.clock._mono += next(delays)
+
+    def track_hydration(self, tx, context, candidate, obj, gaps):
+        if not hydrated:
+            core.clock._mono += first_recheck
+        hydrated.append((candidate.ref, context.deadline))
+        return hydrate(self, tx, context, candidate, obj, gaps)
+
+    monkeypatch.setattr(RecallPacketCompiler, "_prefetch", cold_then_warm)
+    monkeypatch.setattr(RecallPacketCompiler, "_recheck", track_hydration)
+    packet = core.recall_packet_compiler.compile(search, result, core.storage)
+    assert hydrated == [(source.ref, 106.0)] * checks
+    if checks == 2:
+        assert [item["ref"] for item in packet["items"]] == [source.ref]
+        assert core.clock.monotonic() == pytest.approx(103.1)
+    else:
+        assert packet["status"] == "unavailable" and not packet["items"]
+
+
+def test_p09_slow_release_keeps_a_twice_verified_prefix(app, monkeypatch):
+    import time
+    from collections import Counter
+
+    core, ctx = app
+    for index in range(6):
+        capture(core, ctx, f"H100 mill sensor readout was {840 + index}.", key=f"TEST-release-slow-{index}")
+    monkeypatch.setattr(core.clock, "monotonic", time.monotonic)
+    search = SearchContext.from_request(
+        recall_request(query="H100 mill sensor readout", max_items=6),
+        ctx,
+        now=core.clock.utc_now(),
+        deadline=time.monotonic() + 5,
+    )
+    result = core.recall_pipeline.search(search)
+    assert len(result.items) == 6
+    checks = Counter()
+    recheck = RecallPacketCompiler._recheck
+
+    def slow_recheck(self, tx, context, candidate, obj, gaps):
+        time.sleep(0.08)
+        checks[candidate.key] += 1
+        return recheck(self, tx, context, candidate, obj, gaps)
+
+    monkeypatch.setattr(RecallPacketCompiler, "_recheck", slow_recheck)
+    release = replace(search, deadline=time.monotonic() + 0.70)
+    packet = core.recall_packet_compiler.compile(release, result, core.storage)
+
+    assert packet["status"] == "partial"
+    assert "deadline_exceeded_release" in packet["gaps"]
+    assert 1 <= len(packet["items"]) < len(result.items)
+    assert time.monotonic() < release.deadline
+    delivered = {item["ref"] for item in packet["items"]}
+    assert delivered <= {candidate.ref for candidate in result.candidates if checks[candidate.key] == 2}
 
 
 def test_p09_deadline_without_safe_item_is_unavailable_not_no_match(app):
@@ -2155,14 +2251,7 @@ def test_budget_density_keeps_fusion_order_when_the_whole_run_fits(app, mode):
     single = dict(request, max_items=1)
     assert [item.ref for item in core.recall(reader, single, deadline_seconds=5).items] == [todo.ref]
     packet = _packet(core, reader, **single)
-    ordinary = [item for item in packet["items"] if item.get("qualification_reason") != "Other-session matches"]
-    assert [item["ref"] for item in ordinary] == [todo.ref]
-    excerpts = [item for item in packet["items"] if item.get("qualification_reason") == "Other-session matches"]
-    if mode == "auto":
-        assert len(excerpts) == 1
-        assert excerpts[0]["evidence_refs"] == [f"{report.ref}@1"]
-    else:
-        assert not excerpts
+    assert [item["ref"] for item in packet["items"]] == [todo.ref]
 
 
 def test_cjk_budget_uses_character_classes_and_reports_exact_units(app):
@@ -2300,6 +2389,65 @@ def test_ready_candidates_are_hydrated_before_optional_overrun(app):
     assert sum(deadline == pytest.approx(100.6) for deadline in reader.deadlines) == 2
     assert "vector_error:TimeoutError" in packet["gaps"]
     assert any(gap.startswith("deadline_exceeded") for gap in packet["gaps"])
+
+
+@pytest.mark.parametrize("change", ["none", "corrected", "hidden", "expired"])
+def test_slow_selection_query_leaves_time_to_release_ready_evidence(app, monkeypatch, change):
+    core, ctx = app
+    source = capture(core, ctx, "TEST foreground palette is amber.", key="TEST-slow-selection")
+    capture(
+        core,
+        ctx,
+        "Can you tell me the TEST foreground palette now?",
+        key="TEST-slow-selection-question",
+        when="2026-09-06T11:00:00Z",
+    )
+    pipeline = core.recall_pipeline
+
+    def slow_rank_query(tx, _pairs, _terms):
+        conn = tx._check()
+
+        def advance(value):
+            core.clock._mono += 0.000002
+            return value
+
+        conn.create_function("test_selection_cost", 1, advance)
+        conn.execute(
+            "WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<1000000) "
+            "SELECT sum(test_selection_cost(i)) FROM rows"
+        ).fetchone()
+        return {}
+
+    monkeypatch.setattr(pipeline.storage_reader, "source_term_matches", slow_rank_query)
+    original_fence = RecallPacketCompiler._fence
+
+    def fence(self, storage, draft, verified):
+        assert [item.ref for _, item in verified] == [source.ref]
+        if change == "corrected":
+            capture(core, ctx, "TEST foreground palette is silver.", key="TEST-slow-selection", revision=2)
+        elif change == "hidden":
+            with closing(sqlite3.connect(str(storage.path))) as writer, writer:
+                writer.execute(
+                    "UPDATE source_events SET read_blocked=1, suppressed=1 WHERE event_id=? AND source_revision=?",
+                    (source.ref, source.revision),
+                )
+                writer.execute("UPDATE instance_meta SET memory_epoch=memory_epoch+1 WHERE singleton=1")
+        elif change == "expired":
+            core.clock._mono = draft.context.deadline
+        return original_fence(self, storage, draft, verified)
+
+    monkeypatch.setattr(RecallPacketCompiler, "_fence", fence)
+    packet = core.recall_packet(
+        ctx, recall_request(query="TEST foreground palette", mode="current", max_items=1), deadline_seconds=1.0
+    )
+    assert "deadline_exceeded_select" in packet["gaps"]
+    if change == "none":
+        assert [item["ref"] for item in packet["items"]] == [source.ref]
+        assert packet["status"] == "partial"
+        assert core.clock.monotonic() < 101.0
+    else:
+        assert packet["items"] == []
+        assert "release_delete_fence" in packet["gaps"] or "deadline_exceeded_release_fence" in packet["gaps"]
 
 
 def test_outer_deadline_is_checked_after_packet_finalization(app, monkeypatch):

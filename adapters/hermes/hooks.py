@@ -16,6 +16,7 @@ from ..host_profiles import HOSTS
 
 _log = logging.getLogger(__name__)
 _CURRENT_HOOK_DEADLINE: ContextVar[float | None] = ContextVar("_CURRENT_HOOK_DEADLINE", default=None)
+_ACTIVE_MIDDLEWARE: ContextVar[frozenset[tuple[Any, ...]]] = ContextVar("_ACTIVE_MIDDLEWARE", default=frozenset())
 
 
 def current_hook_deadline() -> float | None:
@@ -40,6 +41,9 @@ _BOUND: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
 _BINDINGS = itertools.count(1)
 _REGISTERED_CONTEXTS: weakref.WeakSet[Any] = weakref.WeakSet()
 _FALLBACK_CONTEXT_IDS: set[int] = set()
+#: Active middleware registration handles per Hermes home key so fresh ``_ProviderCollector`` loads
+#: replace rather than stack ``llm_execution`` and ``tool_execution`` wrappers.
+_MIDDLEWARE_HANDLES: dict[str, list[Any]] = {}
 
 
 def _register_adapter_instance(adapter: Any) -> None:
@@ -51,6 +55,22 @@ def _register_adapter_instance(adapter: Any) -> None:
 def _unregister_adapter_instance(adapter: Any) -> None:
     with _REGISTRY_LOCK:
         _ADAPTERS.discard(adapter)
+
+
+def _middleware_scope_key(ctx: Any) -> str:
+    """Key middleware handles by the active Hermes profile home so reloads replace in place."""
+    try:
+        from agent.secret_scope import current_secret_scope_home  # pyright: ignore[reportMissingImports]
+        from hermes_constants import (  # pyright: ignore[reportMissingImports]
+            get_hermes_home,
+            get_hermes_home_override,
+            hermes_home_key,
+        )
+    except ImportError:
+        profile = getattr(ctx, "profile_name", None)
+        return profile.strip() if isinstance(profile, str) and profile.strip() else "default"
+    home = get_hermes_home_override() or current_secret_scope_home() or get_hermes_home()
+    return str(hermes_home_key(home))
 
 
 def _profile_matches(adapter: Any, kwargs: dict) -> bool:
@@ -93,10 +113,52 @@ def _route_key(adapter: Any) -> tuple:
         tuple(sorted(identity.runtime_audience.allowed_scope_ids)),
         identity.local_scope_id,
         identity.read_only,
+        identity.scope.user_id,
+        identity.user_id_alt,
+        identity.local_account_principal,
         identity.scope.chat_type,
         identity.scope.chat_id,
         identity.scope.thread_id,
     )
+
+
+def _chat_route_tuple(scope: Any) -> tuple[str, str, str, str, str, str]:
+    return (
+        scope.platform,
+        scope.chat_type,
+        scope.chat_id,
+        scope.thread_id,
+        scope.agent_workspace,
+        scope.agent_context,
+    )
+
+
+def _retire_evicted_session_speakers(winner: Any, same_session: list[Any], *, sender: str) -> None:
+    """Drop older speaker bindings on the same group session once ``pre_llm_call`` names the new speaker.
+
+    Hermes Gateway evicts an earlier speaker's cached ``AIAgent`` on a background thread while the
+    new speaker's turn starts immediately on the same ``session_id``; subsequent hooks in that turn
+    omit ``sender_id`` and would otherwise collide with the retiring adapter.
+    """
+    if not sender or hasattr(winner, "remote_hook"):
+        return
+    winner_identity = getattr(winner, "_identity", None)
+    winner_bound = _BOUND.get(winner, 0)
+    if (
+        winner_identity is None
+        or not winner_identity.scope.chat_id
+        or winner_identity.scope.chat_type in {"", "cli", "private", "direct", "dm"}
+    ):
+        return
+    winner_chat = _chat_route_tuple(winner_identity.scope)
+    for candidate in same_session:
+        if candidate is winner or _BOUND.get(candidate, 0) >= winner_bound:
+            continue
+        identity = getattr(candidate, "_identity", None)
+        if identity is None or identity.is_sender(sender):
+            continue
+        if _chat_route_tuple(identity.scope) == winner_chat:
+            _ADAPTERS.discard(candidate)
 
 
 def _active_adapter(kwargs: dict[str, Any]) -> Any | None:
@@ -108,6 +170,7 @@ def _active_adapter(kwargs: dict[str, Any]) -> Any | None:
     sender = str(kwargs.get("sender_id") or "").strip()
     with _REGISTRY_LOCK:
         matches = []
+        same_session = []
         for adapter in tuple(_ADAPTERS):
             if not getattr(adapter, "_initialized", False) or not _profile_matches(adapter, kwargs):
                 continue
@@ -115,6 +178,8 @@ def _active_adapter(kwargs: dict[str, Any]) -> Any | None:
                 matching = adapter.matches_hook(kwargs)
             else:
                 identity = getattr(adapter, "_identity", None)
+                if identity is not None and identity.session_id == session:
+                    same_session.append(adapter)
                 matching = (
                     identity is not None
                     and identity.session_id == session
@@ -125,7 +190,9 @@ def _active_adapter(kwargs: dict[str, Any]) -> Any | None:
                 matches.append(adapter)
         if not matches or len({_route_key(item) for item in matches}) != 1:
             return None
-        return max(matches, key=lambda item: _BOUND.get(item, 0))
+        winner = max(matches, key=lambda item: _BOUND.get(item, 0))
+        _retire_evicted_session_speakers(winner, same_session, sender=sender)
+        return winner
 
 
 def host_hook_timeout() -> float | None:
@@ -198,13 +265,23 @@ def _dispatch(event: str, kwargs: dict[str, Any], *, wait: float, deadline: floa
     return adapter
 
 
+def _observe_native_request(selected: Any, kwargs: dict[str, Any]) -> Any:
+    native = getattr(selected, "_native_requests", None)
+    if native is None:
+        return None
+    try:
+        return native.observe(selected, kwargs)
+    except Exception:  # noqa: BLE001 - an ungranted or malformed witness must never fail the host callback
+        return None
+
+
 def _global_callback(event: str) -> Callable[..., None]:
     def callback(**kwargs: Any) -> None:
         started, timeout = time.monotonic(), host_hook_timeout()
         hook_deadline = _input_hook_deadline(started, timeout)
         selected = _active_adapter(kwargs) if event == "pre_api_request" else None
         native = getattr(selected, "_native_requests", None)
-        candidate = native.observe(selected, kwargs) if native is not None else None
+        candidate = _observe_native_request(selected, kwargs)
         token = _CURRENT_HOOK_DEADLINE.set(hook_deadline)
         try:
             adapter = _dispatch(
@@ -258,8 +335,20 @@ def register_capture_hooks(ctx: Any, adapter: Any) -> list[str]:
         return []
     registered: list[str] = []
     if callable(getattr(ctx, "register_middleware", None)):
-        for kind in ("llm_execution", "tool_execution"):
-            ctx.register_middleware(kind, _execution_callback(kind))
+        scope_key = _middleware_scope_key(ctx)
+        with _REGISTRY_LOCK:
+            prior = _MIDDLEWARE_HANDLES.pop(scope_key, [])
+            for handle in prior:
+                dispose = getattr(handle, "dispose", None)
+                if callable(dispose):
+                    dispose()
+            handles = []
+            for kind in ("llm_execution", "tool_execution"):
+                handle = ctx.register_middleware(kind, _execution_callback(kind))
+                if callable(getattr(handle, "dispose", None)):
+                    handles.append(handle)
+            if handles:
+                _MIDDLEWARE_HANDLES[scope_key] = handles
     for event in _SUPPORTED_HOOKS:
         callback = _global_callback(event)
         ctx.register_hook(event, callback)
@@ -277,8 +366,17 @@ def _execution_callback(kind):
         payload = kwargs.get("request" if kind == "llm_execution" else "args")
         if native is None:
             return next_call(payload)
-        method = native.llm if kind == "llm_execution" else native.tool
-        return method(adapter, kwargs, next_call, payload)
+        call_id = kwargs.get("api_request_id" if kind == "llm_execution" else "tool_call_id")
+        guard_key = (id(adapter), kind, kwargs.get("session_id"), kwargs.get("turn_id"), call_id)
+        active = _ACTIVE_MIDDLEWARE.get()
+        if guard_key in active:
+            return next_call(payload)
+        token = _ACTIVE_MIDDLEWARE.set(active | {guard_key})
+        try:
+            method = native.llm if kind == "llm_execution" else native.tool
+            return method(adapter, kwargs, next_call, payload)
+        finally:
+            _ACTIVE_MIDDLEWARE.reset(token)
 
     return execute
 

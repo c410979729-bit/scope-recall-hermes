@@ -14,6 +14,7 @@ from scope_recall.core.private import notice_for_mode, parse_recording_command
 from scope_recall.core.recall_trace import record_refusal, record_unbound_attempt
 from scope_recall.core.retrieval import AUTOMATIC_PACKET_BUDGET_UNITS
 
+from ..clients.prompt_recall import extract_prompt_recall_query, populate_recall_context_options
 from ..host_memory import read_host_memory
 from ..runtime_wiring import render_host_recall_context
 from .tool_surface import display_zone, resident_hermes_recall
@@ -25,6 +26,14 @@ if TYPE_CHECKING:
 #: How long a prefetch waits for its session's state.  Hermes gives the whole prefetch 8 s and goes on without it,
 #: and an automatic recall takes up to 5.
 _PREFETCH_STATE_WAIT_S = 2.0
+#: Total wall-clock ceiling for retrieval inside Hermes' 8 s prefetch timeout, leaving headroom for briefing and
+#: confirmation writes.
+_PREFETCH_BUDGET_S = 6.5
+#: Transport and render margin added around ``auto_recall_seconds`` so the resident HTTP client does not hang up
+#: right before the resident handler finishes rendering a 5 s recall.
+_RESIDENT_HTTP_MARGIN_S = 0.8
+#: Minimum wall-clock time required to start a local fallback recall after resident probing.
+_LOCAL_FALLBACK_MIN_S = 0.5
 
 
 class Prefetch:
@@ -33,7 +42,7 @@ class Prefetch:
     def __init__(self, adapter: ScopeRecallHermesAdapter) -> None:
         self._adapter = adapter
 
-    def recall(self, query: str, *, session_id: str = "") -> str:
+    def recall(self, query: str, *, session_id: str = "", hook_started_at: float | None = None) -> str:
         """Read the turn's state under the lock, recall without it.
 
         Hermes gives a prefetch 8 s and goes on with the turn while the call keeps running.  Held through the recall,
@@ -41,12 +50,15 @@ class Prefetch:
         timed out can run 30-50 s).  Nothing of the turn is written meanwhile: its message was stored before, its
         tools run after.
         """
+        now = time.monotonic()
+        wall_deadline = (now if hook_started_at is None else hook_started_at) + _PREFETCH_BUDGET_S
         self._adapter._diagnostics.injection_tokens = 0
         self._adapter._diagnostics.injection_refs = ()
         command = parse_recording_command(query)
         if type(query) is str:
             query = without_private(query)[0]
-        if not self._adapter._lock.acquire(timeout=_PREFETCH_STATE_WAIT_S):
+        state_wait = min(_PREFETCH_STATE_WAIT_S, max(0.0, wall_deadline - time.monotonic()))
+        if not self._adapter._lock.acquire(timeout=state_wait):
             self._adapter._calls.busy("prefetch")
             return ""
         try:
@@ -127,10 +139,13 @@ class Prefetch:
             )
         self._adapter._binding.note_recall()
         return self._deliver(
-            query, (core, context, generation, effective_session, turn, notice, request, current_refs, identity)
+            query,
+            (core, context, generation, effective_session, turn, notice, request, current_refs, identity),
+            wall_deadline=wall_deadline,
+            request_timed=hook_started_at is not None,
         )
 
-    def _deliver(self, query, state):
+    def _deliver(self, query, state, *, wall_deadline: float, request_timed: bool):
         """Prepare and confirm the ordinary turn after its source and privacy checks."""
         core, context, generation, effective_session, turn, notice, request, current_refs, identity = state
         started = core.clock.monotonic()
@@ -151,58 +166,75 @@ class Prefetch:
                 project=identity.hermes_home,
                 session_started=None,
                 session_id=effective_session,
-                deadline=time.monotonic() + 0.2,
+                deadline=min(wall_deadline, time.monotonic() + 0.2),
             )
         except Exception:  # noqa: BLE001 - optional host reading must not prevent prefetch
             entries = frozenset()
         host_context: dict[str, Any] = {"host_memory_entries": entries} if entries else {}
         zone = display_zone()
-        resident = resident_hermes_recall(
-            self._adapter,
-            identity,
-            context,
-            request,
-            session_id=effective_session,
-            current_refs=current_refs,
-            budget_seconds=float(getattr(core.config, "auto_recall_seconds", 5.0)),
-            host_memory_entries=entries,
+        auto_seconds = float(getattr(core.config, "auto_recall_seconds", 5.0))
+        resident_budget = min(auto_seconds + _RESIDENT_HTTP_MARGIN_S, max(0.0, wall_deadline - time.monotonic()))
+        resident = (
+            resident_hermes_recall(
+                self._adapter,
+                identity,
+                context,
+                request,
+                session_id=effective_session,
+                current_refs=current_refs,
+                budget_seconds=resident_budget,
+                host_memory_entries=entries,
+            )
+            if resident_budget >= 1.0
+            else None
         )
         current = getattr(core, "recall_packet_current", None)
         if resident is not None:
-            if resident.get("stale"):
+            if resident.get("stale") or resident.get("timed_out"):
+                chosen_briefing = {} if resident.get("stale") else briefing
+                text = notice if resident.get("stale") else "\n\n".join(part for part in (brief, notice) if part)
                 return self._confirm(
-                    core, context, effective_session, turn, {}, notice, started, request_id=request["request_id"]
+                    core,
+                    context,
+                    effective_session,
+                    turn,
+                    chosen_briefing,
+                    text,
+                    started,
+                    request_id=request["request_id"],
                 )
             packet = resident["packet"]
             render_ref = resident.get("render_ref")
             canonical_text = resident.get("canonical_text")
             render_context = resident.get("context")
         else:
-            try:
-                packet = core.recall_packet(
-                    context,
-                    request,
-                    current_source_refs=current_refs,
-                    **host_context,
-                    # A day the message names is read in this profile's zone, matching its memories' times.
-                    zone=zone,
-                )
-            except (ContractError, sqlite3.Error, OSError, RuntimeError, ValueError):
-                if not brief:
-                    raise
-                text = "\n\n".join(part for part in (brief, notice) if part)
+            # A server-supplied core still has to honor its HTTP request's deadline.
+            fallback_deadline = wall_deadline if request_timed or not self._adapter._injected_core else None
+            local = self._local_recall(
+                core,
+                context,
+                request,
+                current_refs=current_refs,
+                turn_context=(host_context, zone, brief, identity.scope.agent_context),
+                deadlines=(fallback_deadline, auto_seconds),
+            )
+            if local.get("fallback_brief_only"):
+                chosen_briefing = {} if local.get("stale") else briefing
+                text = notice if local.get("stale") else "\n\n".join(part for part in (brief, notice) if part)
                 return self._confirm(
-                    core, context, effective_session, turn, briefing, text, started, request_id=request["request_id"]
+                    core,
+                    context,
+                    effective_session,
+                    turn,
+                    chosen_briefing,
+                    text,
+                    started,
+                    request_id=request["request_id"],
                 )
-            preparation = core.prepare_recall_render(context, packet)
-            if packet.get("items") and callable(current) and not current(context, packet):
-                packet = core.recall_packet(
-                    context, request, current_source_refs=current_refs, zone=zone, **host_context
-                )
-                preparation = core.prepare_recall_render(context, packet)
-            render_ref = preparation.render_ref
-            canonical_text = preparation.canonical_text
-            render_context = preparation.context
+            packet = local["packet"]
+            render_ref = local["render_ref"]
+            canonical_text = local["canonical_text"]
+            render_context = local["render_context"]
         with self._adapter._lock, self._adapter._said_lock:
             if self._adapter._active_turn_id == turn:
                 # A turn begun meanwhile, after Hermes gave up on this call, keeps its own state.
@@ -232,6 +264,71 @@ class Prefetch:
         return self._confirm(
             core, context, effective_session, turn, briefing, rendered, started, request_id=request["request_id"]
         )
+
+    def _local_recall(
+        self,
+        core: Any,
+        context: TrustedContext,
+        request: RecallRequest,
+        *,
+        current_refs: tuple[str, ...],
+        turn_context: tuple[Any, ...],
+        deadlines: tuple[float | None, float],
+    ) -> dict[str, Any]:
+        """Run an in-process recall bounded by ``wall_deadline`` when no resident server answered."""
+        if len(turn_context) == 4:
+            host_context, zone, brief, actor_context = turn_context
+        else:
+            host_context, zone, brief = turn_context
+            actor_context = "primary"
+        wall_deadline, auto_seconds = deadlines
+        local_options = dict(host_context)
+        budget = auto_seconds
+        if wall_deadline is not None:
+            left = wall_deadline - time.monotonic()
+            if left < _LOCAL_FALLBACK_MIN_S:
+                return {"fallback_brief_only": True}
+            budget = min(auto_seconds, left)
+            local_options["deadline_seconds"] = budget
+        populate_recall_context_options(
+            core,
+            context,
+            local_options,
+            current_refs=current_refs,
+            current_prompt=str(request.get("query") or ""),
+            budget_seconds=budget,
+            actor_context=actor_context,
+            current_occurred_at=None if current_refs else core.clock.utc_now(),
+        )
+        try:
+            packet = core.recall_packet(
+                context,
+                request,
+                current_source_refs=current_refs,
+                **local_options,
+                # A day the message names is read in this profile's zone, matching its memories' times.
+                zone=zone,
+            )
+        except (ContractError, sqlite3.Error, OSError, RuntimeError, ValueError):
+            if not brief:
+                raise
+            return {"fallback_brief_only": True}
+        preparation = core.prepare_recall_render(context, packet)
+        current = getattr(core, "recall_packet_current", None)
+        if packet.get("items") and callable(current) and not current(context, packet):
+            if "deadline_seconds" in local_options and wall_deadline is not None:
+                retry_left = wall_deadline - time.monotonic()
+                if retry_left < _LOCAL_FALLBACK_MIN_S:
+                    return {"fallback_brief_only": True, "stale": True}
+                local_options["deadline_seconds"] = min(auto_seconds, retry_left)
+            packet = core.recall_packet(context, request, current_source_refs=current_refs, zone=zone, **local_options)
+            preparation = core.prepare_recall_render(context, packet)
+        return {
+            "packet": packet,
+            "render_ref": preparation.render_ref,
+            "canonical_text": preparation.canonical_text,
+            "render_context": preparation.context,
+        }
 
     def _brief(self, core, context, generation):
         """Prepare the brief while preserving a pending compaction until confirmation."""
@@ -308,7 +405,7 @@ class Prefetch:
         payload: RecallRequest = {
             "protocol_version": "1.1",
             "request_id": request_id[:100],
-            "query": query,
+            "query": extract_prompt_recall_query(query) if isinstance(query, str) else query,
             "mode": "auto",
             "max_items": 6,
             "budget_tokens": AUTOMATIC_PACKET_BUDGET_UNITS,

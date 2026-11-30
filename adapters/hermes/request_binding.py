@@ -57,12 +57,40 @@ class Snapshot:
     identity: object
 
 
+def _writable_identity(adapter):
+    """Return the active CLI identity only when request-bound mutations are permitted."""
+    if not getattr(adapter, "_initialized", False) or getattr(adapter, "_unbound_session", False):
+        return None
+    identity = getattr(adapter, "_identity", None)
+    if identity is None or identity.read_only or not identity.writable_scope_ids or identity.scope.platform != "cli":
+        return None
+    return identity
+
+
+def _snapshot_key(identity, context, ids, fields, row, users, text):
+    """Resolve the stored source key and text for a normal user turn or native steer."""
+    if row.get("display_kind") in (None, "") and text == fields.get("user_message"):
+        key = host_source_key(
+            installation_id=context.binding.installation_id,
+            entry_id=context.entry_id,
+            session_id=ids[0],
+            event_kind="user",
+            event_id=ids[1],
+        )
+        return key, text
+    if row.get("display_kind") == "steer":
+        return steer_occurrence(identity, context, row, users)
+    return None
+
+
 def snapshot(adapter, fields):
     """Select the latest user row only, refusing merges and ambiguous inclusion."""
+    identity = _writable_identity(adapter)
     ids = request_ids(fields)
     started, retry = fields.get("started_at"), fields.get("retry_count")
     if (
-        ids is None
+        identity is None
+        or ids is None
         or type(started) not in (int, float)
         or not math.isfinite(started)
         or type(retry) is not int
@@ -98,23 +126,11 @@ def snapshot(adapter, fields):
         or sum(words(item.get("content")) == text for item in wire) != 1
     ):
         return None
-    identity = adapter._require_identity()
     context = identity.trusted_context(mutation=True)
-    if row.get("display_kind") in (None, "") and text == fields.get("user_message"):
-        key = host_source_key(
-            installation_id=context.binding.installation_id,
-            entry_id=context.entry_id,
-            session_id=ids[0],
-            event_kind="user",
-            event_id=ids[1],
-        )
-    elif row.get("display_kind") == "steer":
-        selected = steer_occurrence(identity, context, row, users)
-        if selected is None:
-            return None
-        key, text = selected
-    else:
+    selected = _snapshot_key(identity, context, ids, fields, row, users, text)
+    if selected is None:
         return None
+    key, text = selected
     return Snapshot(ids, float(started), retry, fingerprint(request), key, text, uid, identity)
 
 

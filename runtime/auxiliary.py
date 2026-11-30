@@ -7,11 +7,12 @@ import json
 import logging
 import os
 import threading
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 from .codex_cli import CodexCliConsolidationAdapter, CodexCliRouteConfig
 from .consolidation_models import (
@@ -32,6 +33,13 @@ from .model_budget import (
     read_auxiliary_budget_status,
 )
 from .models import CredentialGetter, HttpTransport
+from .rerank_models import (
+    CompositeGatekeeper,
+    ConsolidationFastLaneGatekeeper,
+    GatekeeperConfig,
+    HttpRerankAdapter,
+    LocalScorer,
+)
 from .subscription_budget import SubscriptionBudgetLedger
 from .validation import absolute_path, mapping, only_keys, positive_int, strict_bool, text
 
@@ -431,6 +439,45 @@ def build_auxiliary_runtime(
         ledger=ledger,
         credential_getter=credential_getter or os.environ.get,
         credential_envs=credential_routes(config),
+    )
+
+
+def build_gatekeeper(
+    config: GatekeeperConfig | None = None,
+    *,
+    auxiliary: AuxiliaryRuntime | None = None,
+    local_scorer: LocalScorer | None = None,
+    transport: HttpTransport | None = None,
+    credential_getter: CredentialGetter | None = None,
+) -> CompositeGatekeeper:
+    """Compose recall backends from instance settings and an already approved auxiliary runtime.
+
+    The optional transport is for the cloud reranker. The fast lane inherits the
+    consolidation adapter's transport, credentials and shared ledger.
+    """
+    selected = config if config is not None else GatekeeperConfig()
+    cloud = None
+    if selected.mode in {"auto", "reranker"} and selected.reranker is not None:
+        getter = credential_getter
+        if getter is None and auxiliary is not None:
+            getter = auxiliary.credential_getter
+        cloud = HttpRerankAdapter(selected.reranker, transport=transport, credential_getter=getter)
+    fast_lane = None
+    if selected.mode in {"auto", "llm"} and auxiliary is not None:
+        # Auxiliary composition exposes an HTTP adapter only for approved routes.
+        consolidation = auxiliary.consolidation
+        if (
+            isinstance(consolidation, (OpenAIConsolidationAdapter, ResponsesConsolidationAdapter))
+            and consolidation.supports_gatekeeper
+        ):
+            fast_lane = ConsolidationFastLaneGatekeeper(consolidation, external_consolidation=True)
+    return CompositeGatekeeper(
+        mode=selected.mode,
+        local_scorer=local_scorer,
+        local_min_score=selected.local_min_score,
+        local_empty_threshold=selected.local_empty_threshold,
+        cloud_reranker=cloud,
+        fast_lane=fast_lane,
     )
 
 

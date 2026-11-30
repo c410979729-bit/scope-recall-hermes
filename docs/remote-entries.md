@@ -39,6 +39,12 @@ Replace angle-bracketed paths, IDs and addresses with your own installation valu
    python -m scope_recall.adapters.codex.remote_server configure --home "<entry-home>" --host claude-code --listen "<listen-address>" --port 18765 --token-sha256 <hex>
    ```
 
+   By default a remote entry's bearer token authorizes its scopes without claiming who typed at the client machine.
+   When the remote client is dedicated solely to the store owner, approve the entry's local account on this machine
+   (`scope-recall approve-local-account --host claude-code --instance-root "<entry-home>" --yes`) and pass
+   `--attest-owner` to `configure` (or run `remote_server attest-owner --home "<entry-home>" --host claude-code` on an
+   existing entry; `--off` turns it back off) so `human_direct` turns and read-only `profile` views bind to the owner.
+
 3. Serve it from an environment that has the `codex` extra, at logon and again when it stops. `--env-file`
    names the file holding the embedding key the runtime config declares; it is read in place:
 
@@ -104,21 +110,21 @@ reaches the server to receive the more specific refusal.
    `~/plugins/scope-recall-codex`, listed in the personal marketplace (`~/.agents/plugins/marketplace.json`)
    and enabled in Codex, which then asks you to approve its hooks.
 
-   The plugin's `.mcp.json` carries the token too, as the header the host sends to `/mcp`; like the token file
-   it stays in your profile.
+   The plugin's `.mcp.json` launches a local stdio proxy for `/mcp`. The proxy reads `token_file` on
+   each request. Rotating the token file needs no plugin reinstall.
 
-   WorkBuddy has no plugin: `<dir>` is its own home (`%USERPROFILE%\.workbuddy`), and `install` adds the hooks for
-   `UserPromptSubmit`, `Stop` and `SessionEnd` (15, 10 and 10 s) to `settings.json` there and the server
-   `scope-recall`, with the token header, to `mcp.json`. Everything else in those files stays, each file it
-   changes is copied to `state_dir\backups\<time>\` first, and running it again changes nothing; a new token is
-   written into the same server. It refuses beside another Scope Recall hook (a local entry's or another client's),
-   a `scope-recall` server that names another address, or a file that is not plain JSON. WorkBuddy runs the hooks
+   WorkBuddy has no plugin. Pass its own home as `<dir>` (`%USERPROFILE%\.workbuddy`). The installer adds
+   its `UserPromptSubmit`, `Stop` and `SessionEnd` hooks to `settings.json` and the same stdio proxy to
+   `mcp.json`. It preserves other settings and refuses a Scope Recall registration owned by another entry.
+   Changed files are backed up under `state_dir/backups/`. Existing files with inline HTTP headers are
+   skipped so the backup does not copy credentials.
+   WorkBuddy runs the hooks
    through Git Bash: keep the interpreter and `client.json` on paths of printable ASCII without `"`, `$`, `` ` ``
-   or `\`. Quit WorkBuddy before `install` and start it again after, then approve the MCP server `scope-recall`
-   in its MCP settings, where it waits for approval.
-   To take the client out, quit WorkBuddy and delete the server `scope-recall` and the three hooks that run
-   `remote_client` from those files, or put back the copies from `state_dir\backups\` if nothing else changed
-   there since.
+   or `\`.
+   Quit WorkBuddy before installation and restart it afterward, then approve the MCP server `scope-recall`
+   in its MCP settings. Migrating or unregistering an older HTTP entry requires matching Scope Recall
+   hooks that already name this connection file. To unregister this entry, quit WorkBuddy and run the same command with `uninstall`
+   in place of `install`. Codex and Claude Code remove their plugins through their own plugin controls.
 
 ### Hermes on the client machine
 
@@ -291,20 +297,19 @@ Use the client steps above with `"host": "dsh"`. Quit every dsh profile first, t
 python -m scope_recall.adapters.codex.remote_client install --config <client.json> --plugin-dir <dsh-home>
 ```
 
-The installer writes `scope-recall/dsh-plugin/index.mjs` and merges two native rows into `cordis.patch.yml`:
-`scope-recall` runs the Python forwarder with `remoteConfig: <absolute client.json>`; `mcp-scope-recall` uses
-`@deepseek-ai/dsh-mcp-client`, `transport: streamable-http`, `<url>/mcp` and the token's Authorization header.
-The plugin's `home` is the client's `state_dir` (status and pending messages only); no local store attachment,
-model key or `envFile` is needed. Without `remoteConfig` the plugin still uses the same-machine hook entry.
-Recall and Stop wait a bounded time (9 and 20 s by default); a failed recall does not block the turn indefinitely.
+The installer writes `scope-recall/dsh-plugin/index.mjs` and merges two native rows into `cordis.patch.yml`.
+`scope-recall` runs the Python forwarder with `remoteConfig: <absolute client.json>`. `mcp-scope-recall`
+uses the same stdio proxy to call `/mcp`, which reads the token file on each request. The plugin's
+`home` is the client's `state_dir` for its status and pending messages. Without `remoteConfig` the plugin uses
+the same-machine hook entry. Recall and Stop wait a bounded time, 9 and 20 seconds by default.
 
-Other rows and user overrides are preserved; changed existing files are copied under `state_dir/backups/`.
-Reinstall is idempotent and refreshes the MCP token after token rotation. Another entry's managed block or an
-unowned Scope Recall row is refused rather than silently replaced. As with a local install, session-log upload
-to dsh's model API is switched off. Keep the patch and its backups private: the MCP header contains the token.
-Restart dsh and check `dsh --profile headless --dump-config` for both rows, without sharing the token-bearing dump.
-To remove it, quit dsh and remove only the `SCOPE_RECALL_DSH_START`/`END` block and installed plugin file;
-leave the separate privacy block in place. Do not discard pending messages unless you intend to lose them.
+The installer preserves other rows and user overrides. It refuses another entry's managed block or an unowned
+Scope Recall row. Changed files are backed up under `state_dir/backups/` unless the original contains inline
+HTTP headers. Rotating the token file needs no reinstall. The installer switches off session-log upload to
+the dsh model API, as with a local install.
+Restart dsh and check `dsh --profile headless --dump-config` for both rows.
+To unregister this entry, quit dsh and run the same command with `uninstall` in place of `install`.
+The command keeps the separate privacy block and the client's pending messages.
 
 A remote prompt that capture admits is durably queued before recall starts. The server then commits it at once
 on a thread with its own write deadline; recall does not wait for that commit. The answer reports the receipt

@@ -467,6 +467,41 @@ def test_codex_keeps_what_it_could_not_send_and_sends_it_with_its_moment(
     assert len(_rows(root, "workpc-codex")) == 2, "the same hook sent again is the same source"
 
 
+@pytest.mark.parametrize("host", ["codex", "claude-code", "dsh", "workbuddy"])
+def test_connected_client_sends_no_hook_when_private_state_is_unknown(served, tmp_path, monkeypatch, host):
+    import http.client
+
+    _, _, ports = served
+    config = _client(tmp_path, host, ports["codex"], token=f"{TOKEN}-codex")
+    writes = []
+    send = http.client.HTTPConnection.request
+
+    def observed(connection, method, path, body=None, *args, **kwargs):
+        if path.endswith("/hook"):
+            writes.append(path)
+        return send(connection, method, path, body, *args, **kwargs)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "request", observed)
+    monkeypatch.setattr(remote_client, "_private_check", lambda *args: None)
+    payload = {"hook_event_name": "UserPromptSubmit", "session_id": "TEST-unknown", "prompt": "TEST prompt"}
+    assert remote_client._post(config, {"payload": payload}, 0.5) is None
+    assert not writes
+
+
+def test_expired_hook_does_not_start_transport_or_privacy_calibration(tmp_path, monkeypatch):
+    import http.client
+
+    config = _client(tmp_path, "antigravity", _free_port())
+    body = {"payload": {"hook_event_name": "UserPromptSubmit", "session_id": "TEST-late"}, "fresh_observation": True}
+
+    def opened(*args, **kwargs):
+        pytest.fail("expired hook opened a connection")
+
+    monkeypatch.setattr(http.client, "HTTPConnection", opened)
+    assert remote_client._post(config, body, 0) is None
+    assert remote_client._private_check(config, body, 0) is None
+
+
 def test_the_client_goes_to_the_server_itself_past_a_proxy(served, tmp_path, monkeypatch):
     """A client machine's proxy (HTTP_PROXY on 127.0.0.1) is for the internet and cannot reach a private address."""
     root, _homes, ports = served
@@ -549,7 +584,8 @@ def test_the_server_logs_each_hook_and_each_refused_request(served, tmp_path):
         handler.close()
     log = (homes["claude-code"] / "scope-recall" / remote_server.LOG_NAME).read_text(encoding="utf-8")
     assert "hook UserPromptSubmit: " in log
-    assert "refused POST /hook from 127.0.0.1: no valid token" in log
+    assert "refused POST /private/check from 127.0.0.1: no valid token" in log
+    assert "refused POST /hook from 127.0.0.1" not in log
     assert "UserPromptSubmit: HTTP 401" in (wrong["state_dir"] / "remote-client.log").read_text(encoding="utf-8")
 
 
@@ -650,9 +686,18 @@ def test_the_plugin_sends_hooks_and_tools_to_the_server(tmp_path, host):
         path.relative_to(tmp_path / "TEST-plugin" / "scope-recall").as_posix(): text for path, text in files.items()
     }
     mcp = json.loads(by_name[".mcp.json"])["mcpServers"]["scope-recall"]
-    assert mcp["url"] == "http://127.0.0.1:18765/mcp"
-    headers = mcp["headers"] if host == "claude-code" else mcp["http_headers"]
-    assert headers == {"Authorization": f"Bearer {TOKEN}-{host}"}
+    assert Path(mcp["command"]).resolve() == Path(sys.executable).resolve()
+    assert mcp["args"] == [
+        "-I",
+        "-B",
+        "-m",
+        "scope_recall.adapters.codex.remote_client",
+        "mcp",
+        "--config",
+        config["config"].as_posix(),
+    ]
+    expected = {"type": "stdio"} if host == "claude-code" else {}
+    assert mcp == {**expected, "command": mcp["command"], "args": mcp["args"]}
     hooks = json.loads(by_name["hooks/hooks.json"])["hooks"]
     assert set(hooks) == set(remote_client.HOOK_TIMEOUTS[host])
     command = hooks["Stop"][0]["hooks"][0]["command"]
@@ -661,9 +706,7 @@ def test_the_plugin_sends_hooks_and_tools_to_the_server(tmp_path, host):
 
 
 def test_a_workbuddy_client_merges_its_hooks_and_server_into_workbuddy_s_own_files(tmp_path, capsys):
-    """WorkBuddy reads hooks and MCP servers from its own home, beside its own keys and another tool's hook: install
-    adds this client's there, keeps a copy of each file it changes, changes nothing when run again, takes a new token
-    where the server stands, and refuses to run beside another Scope Recall hook."""
+    """Update the remote entry in WorkBuddy's own config without touching other hooks or MCP servers."""
     import shlex
 
     from scope_recall.maintenance import install_workbuddy
@@ -705,18 +748,23 @@ def test_a_workbuddy_client_merges_its_hooks_and_server_into_workbuddy_s_own_fil
     servers = json.loads((home / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]
     assert list(servers) == ["TEST-other-server", "scope-recall"]
     assert servers["scope-recall"] == {
-        "type": "http",
-        "url": "http://127.0.0.1:18767/mcp",
-        "headers": {"Authorization": f"Bearer {TOKEN}-workbuddy"},
+        "type": "stdio",
+        "command": Path(sys.executable).as_posix(),
+        "args": [
+            "-I",
+            "-B",
+            "-m",
+            "scope_recall.adapters.codex.remote_client",
+            "mcp",
+            "--config",
+            config["config"].as_posix(),
+        ],
         "description": install_workbuddy.SERVER_DESCRIPTION,
     }
 
     assert install_remote.install(config, home) == {"written": [], "backups": []}, "run again, nothing changes"
-    config["token_file"].write_text("TEST-token-of-a-new-machine", encoding="utf-8")
-    assert [Path(path).name for path in install_remote.install(config, home)["written"]] == ["mcp.json"]
-    servers = json.loads((home / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]
-    assert list(servers) == ["TEST-other-server", "scope-recall"]
-    assert servers["scope-recall"]["headers"] == {"Authorization": "Bearer TEST-token-of-a-new-machine"}
+    config["token_file"].write_text("TEST-replacement-fixture", encoding="utf-8")
+    assert install_remote.install(config, home) == {"written": [], "backups": []}
 
     local = (
         '"C:/TEST/python.exe" -I -B -m scope_recall.adapters.codex.hook_entry --home "C:/TEST-entry" --host workbuddy'
@@ -730,6 +778,72 @@ def test_a_workbuddy_client_merges_its_hooks_and_server_into_workbuddy_s_own_fil
     with pytest.raises(remote_client.RemoteClientError, match="does not exist"):
         install_remote.install(config, tmp_path / "TEST-nowhere")
     assert (home / ".mcp.json").read_bytes() == proxy, "WorkBuddy's own proxy record is not touched"
+
+
+@pytest.mark.parametrize("remove", [False, True], ids=["migrate", "uninstall"])
+def test_workbuddy_legacy_http_entry_never_leaves_an_auth_backup(tmp_path, remove):
+    config = _client(tmp_path, "workbuddy", 18767)
+    config["token_file"] = tmp_path / "TEST-sealed.dpapi"
+    config["token_file"].write_bytes(b"opaque synthetic fixture")
+    home = tmp_path / "TEST-workbuddy"
+    home.mkdir()
+    install_remote.install(config, home)
+    path = home / "mcp.json"
+    foreign = {
+        "type": "http",
+        "url": "http://127.0.0.1:9/mcp",
+        "headers": {"X-Test-Header": "independent-fixture"},
+    }
+    own = {
+        "type": "http",
+        "url": config["url"] + "/mcp",
+        "headers": {"Authorization": "Bearer TEST-legacy-fixture"},
+        "disabled": True,
+    }
+    path.write_text(json.dumps({"mcpServers": {"other": foreign, "scope-recall": own}}), encoding="utf-8")
+    report = install_remote.install(config, home, remove=remove)
+    servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+    assert servers["other"] == foreign
+    assert {Path(path).name for path in report["backups"]} == ({"settings.json"} if remove else set())
+    if remove:
+        assert "scope-recall" not in servers
+    else:
+        assert servers["scope-recall"]["type"] == "stdio"
+        assert "headers" not in servers["scope-recall"]
+        assert servers["scope-recall"]["disabled"] is True
+    assert install_remote.install(config, home, remove=remove) == {"written": [], "backups": []}
+
+
+@pytest.mark.parametrize("remove", [False, True], ids=["install", "uninstall"])
+@pytest.mark.parametrize("with_owner_hooks", [True, False], ids=["foreign-owner", "missing-proof"])
+def test_workbuddy_same_url_cannot_claim_legacy_http_entry(tmp_path, remove, with_owner_hooks):
+    owner_root, requester_root = tmp_path / "TEST-owner", tmp_path / "TEST-requester"
+    owner_root.mkdir()
+    requester_root.mkdir()
+    owner = _client(owner_root, "workbuddy", 18767)
+    requester = _client(requester_root, "workbuddy", 18767)
+    assert owner["config"] != requester["config"] and owner["url"] == requester["url"]
+    home = tmp_path / "TEST-workbuddy"
+    home.mkdir()
+    settings = home / "settings.json"
+    if with_owner_hooks:
+        install_remote.install(owner, home)
+    else:
+        settings.write_text(json.dumps({"sandbox": {"enabled": True}}), encoding="utf-8")
+    legacy = {
+        "type": "http",
+        "url": owner["url"] + "/mcp",
+        "headers": {"Authorization": "Bearer TEST-legacy-fixture"},
+    }
+    mcp = home / "mcp.json"
+    mcp.write_text(json.dumps({"mcpServers": {"scope-recall": legacy}}), encoding="utf-8")
+    before = {path: path.read_bytes() for path in (settings, mcp)}
+
+    with pytest.raises(remote_client.RemoteClientError, match="another Scope Recall hook|not this entry|ownership"):
+        install_remote.install(requester, home, remove=remove)
+
+    assert {path: path.read_bytes() for path in before} == before
+    assert not (requester["state_dir"] / "backups").exists()
 
 
 def test_the_hook_answers_in_ascii_whatever_the_code_page(tmp_path, monkeypatch, capsys):
@@ -1387,6 +1501,73 @@ def test_a_hook_the_busy_store_did_not_store_is_kept_to_send_again(store, tmp_pa
     assert len(list((config["state_dir"] / "spool").glob("*.json"))) == 1, "and the hook is kept to send again"
 
 
+@pytest.mark.parametrize("host", ["codex", "claude-code", "antigravity", "dsh", "workbuddy"])
+def test_receiver_keeps_the_prompt_if_sqlite_cannot_take_its_inbox(store, tmp_path, host):
+    """Use each receiver's ordinary host identity and reopen capture with the real worker authorization."""
+    from scope_recall.adapters.clients.handler import CodexHookHandler
+    from scope_recall.adapters.hermes.authorization import build_ingress_authorizer
+    from scope_recall.core.capture_inbox import replay_inbox
+
+    root, homes = store
+    entry = f"workpc-{host}"
+    home = homes.get(host)
+    if home is None:
+        home = tmp_path / f"TEST-{entry}-home"
+        audience = read_shared_payload(root)["entries"][0]["audiences"][0]
+        attach_shared_record(
+            root,
+            client_entry_record(
+                host=host,
+                home=home,
+                entry_id=entry,
+                display_name=entry,
+                attached_at=NOW,
+                allowed_scope_ids=audience["allowed_scope_ids"],
+                writable_scope_ids=audience["writable_scope_ids"],
+                capture_scope_id=audience["capture_scope_id"],
+            ),
+            now=NOW,
+        )
+    remote_server.write_server_config(home, host, listen="127.0.0.1", port=_free_port(), token_sha256="0" * 64)
+    server = remote_server.load_server_config(home, host)
+    payload = {
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "TEST-locked-session",
+        "turn_id": "TEST-locked-prompt",
+        "prompt_id": "TEST-locked-prompt",
+        "prompt": "TEST the violet scanner needs calibration.",
+        "cwd": "C:/work",
+    }
+    body = {"payload": payload, "observed_at": datetime.now(UTC).isoformat()}
+    with closing(sqlite3.connect(root / "memory.sqlite3")) as held:
+        held.execute("BEGIN IMMEDIATE")
+        try:
+            answer = remote_server.handle_request(server, body)
+            assert answer["capture_durability"] == "queued", {
+                key: answer.get(key) for key in ("error", "reason", "capture_stage", "capture_ms", "gaps")
+            }
+            assert answer["capture_wait"] == "capture_wait:sqlite_writer"
+            assert held.execute("SELECT count(*) FROM capture_inbox").fetchone() == (0,)
+        finally:
+            held.rollback()
+    hook = CodexHookHandler.from_home(str(home), host, remote_paths=True)
+    try:
+        audience = hook.audience_of(payload)
+        assert audience is not None
+        context = hook.context(audience, payload["session_id"], "host_generated")
+        receipts = replay_inbox(
+            hook.core.storage,
+            hook.core.clock,
+            context,
+            authorize=build_ingress_authorizer(hook.core.storage.binding),
+            remaining_seconds=3,
+        )
+        assert [receipt.durability for receipt in receipts] == ["persisted"]
+        assert [row[2] for row in _rows(root, entry)] == [payload["prompt"]]
+    finally:
+        hook.close()
+
+
 def test_a_locked_database_fails_the_capture_or_the_recall_not_the_request(store, monkeypatch):
     """SQLite's own "database is locked" (``BEGIN IMMEDIATE`` past its wait) does not escape the hook as a 500 that
     leaves the prompt with no recall at all.  The capture fails and the hook is kept to send again; a recall that
@@ -1922,7 +2103,7 @@ def test_foreground_spool_claim_excludes_flush_and_releases_after_failure(tmp_pa
     foreground = threading.get_ident()
     sends = []
 
-    def post(config, body, seconds):
+    def post(config, body, seconds, *, spooled=None):
         sends.append(threading.get_ident())
         if threading.get_ident() == foreground:
             results = []
@@ -1937,11 +2118,11 @@ def test_foreground_spool_claim_excludes_flush_and_releases_after_failure(tmp_pa
     monkeypatch.setattr(remote_client, "_post", post)
     assert remote_client._send_checked(config, body, time.monotonic() + 5) is None
     assert sends == [foreground]
-    monkeypatch.setattr(remote_client, "_post", lambda *args: {"result": {}, "retry": False})
+    monkeypatch.setattr(remote_client, "_post", lambda *args, **kwargs: {"result": {}, "retry": False})
     assert remote_client.flush_spool(config, 3) == 1
     folder = config["state_dir"] / "spool"
     assert not list(folder.glob("*.claim"))
-    monkeypatch.setattr(remote_client, "_post", lambda *args: None)
+    monkeypatch.setattr(remote_client, "_post", lambda *args, **kwargs: None)
     monkeypatch.setattr(remote_client, "SPOOL_LIMIT", 1)
     assert remote_client._send_checked(config, body, time.monotonic() + 5) is None
     assert len(list(folder.glob("*.claim"))) == 1
@@ -2188,3 +2369,73 @@ def test_remote_hook_receipt_reports_final_injection_usage(store):
     assert answer["injection"]["injection_tokens"] == estimate_tokens(text)
     assert answer["injection"]["session_tokens"] == estimate_tokens(text)
     assert answer["injection"]["session_token_cap"] is None
+
+
+def test_remote_in_process_kept_recaller_runs_without_competing_own_fallback(store, monkeypatch):
+    """In-process KeptRecaller neither attaches a cold handler runtime nor starts a competing own recall mid-flight."""
+    from scope_recall.adapters.clients.handler import CodexHookHandler
+    from scope_recall.adapters.clients.prompt_recall import PromptRecall
+
+    _root, homes = store
+    remote_server.write_server_config(
+        homes["claude-code"], "claude-code", listen="127.0.0.1", port=_free_port(), token_sha256="0" * 64
+    )
+    config = remote_server.load_server_config(homes["claude-code"], "claude-code")
+    # An immediate busy response leaves enough time for one local attachment.
+    monkeypatch.setattr("scope_recall.adapters.clients.prompt_recall._LOCAL_RECALL_RESERVE_S", 0.3)
+    monkeypatch.setattr("scope_recall.adapters.clients.prompt_recall._RESIDENT_MIN_S", 0.1)
+
+    attach_calls = []
+    own_calls = []
+    orig_ensure = CodexHookHandler.ensure_runtime
+    orig_own = PromptRecall.own
+
+    def tracked_ensure(self, *args, **kwargs):
+        attach_calls.append(1)
+        return orig_ensure(self, *args, **kwargs)
+
+    def tracked_own(self, *args, **kwargs):
+        own_calls.append(1)
+        return orig_own(self, *args, **kwargs)
+
+    monkeypatch.setattr(CodexHookHandler, "ensure_runtime", tracked_ensure)
+    monkeypatch.setattr(PromptRecall, "own", tracked_own)
+
+    marker = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "TEST-kept-answer"}}
+    answer = remote_server.handle_request(
+        config,
+        {
+            "payload": {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "TEST-inproc-kept",
+                "prompt_id": "TEST-p-kept",
+                "turn_id": "TEST-t-kept",
+                "prompt": "TEST 查询远程工程设置",
+                "cwd": "C:/TEST/work",
+            }
+        },
+        recaller=lambda *_a, **_kw: (marker, {"recall_vectors": True}),
+    )
+    assert answer["result"] == marker
+    assert answer["warm"] == "answered"
+    assert attach_calls == []
+    assert own_calls == []
+
+    # When KeptRecaller is busy (returns None), fallback attaches runtime and runs own once.
+    busy_answer = remote_server.handle_request(
+        config,
+        {
+            "payload": {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "TEST-inproc-busy",
+                "prompt_id": "TEST-p-busy",
+                "turn_id": "TEST-t-busy",
+                "prompt": "TEST 查询远程工程设置",
+                "cwd": "C:/TEST/work",
+            }
+        },
+        recaller=lambda *_a, **_kw: None,
+    )
+    assert busy_answer["warm"] == "busy"
+    assert len(attach_calls) == 1
+    assert len(own_calls) == 1

@@ -47,7 +47,7 @@ from .confirmation import CONFIRMED_REASON
 from .corroboration import CORROBORATED_REASON
 from .episodes import source_origin
 from .evidence_question import DERIVATION_ROOT_ORIGINS, NO_DERIVATION_ROOT_REASON
-from .mutate import apply_claim, denial_verdict, register_applied_candidate
+from .mutate import _claim_roots, apply_claim, denial_verdict, register_applied_candidate
 from .review_policy import REVIEW_REASONS
 from .storage import Transaction
 
@@ -165,7 +165,7 @@ def requalify_claims(tx, *, now: str, after_ref: str = "", limit: int = 16, dry_
             report.changed.append(_settle_denial(tx, head, held, settled_as, now=now, dry_run=dry_run))
             continue
         try:
-            roots = tx.claims.roots(evidence_refs(head.payload))
+            roots = _claim_roots(tx, head.payload, check_turn=True)
             proposal, subject_bound, binding_issue = bind_claim_subject(head.payload, roots, stored=True)
             verdict = (
                 Qualification("proposed", "inferred_suggestion", binding_issue)
@@ -542,7 +542,7 @@ def repair_frames(tx, *, now, after_ref="", limit=16):
             continue
         try:
             with tx.savepoint():
-                roots = tx.claims.roots(evidence_refs(head.payload))
+                roots = _claim_roots(tx, head.payload, check_turn=True)
                 frames = expand_frames(head.payload, roots)
                 if len(frames) == 1 and same_assertion(head.payload, frames[0]):
                     continue
@@ -575,15 +575,18 @@ def repair_frames(tx, *, now, after_ref="", limit=16):
                 if mutation.ref != head.ref and head.state == "proposed":
                     conn = tx._check(write=True)
                     conn.execute(
-                        "UPDATE candidate_lifecycle SET processing_state='archived',reason='canonical_frame_reconciled',updated_at=? WHERE candidate_ref=?",
+                        "UPDATE candidate_lifecycle SET processing_state='archived',"
+                        "reason='canonical_frame_reconciled',updated_at=? WHERE candidate_ref=?",
                         (now, head.ref),
                     )
                     conn.execute(
-                        "UPDATE work_items SET state='obsolete',last_error_code='canonical_frame_reconciled' WHERE work_type='evaluate_candidate' AND subject_ref=? AND state IN ('pending','leased')",
+                        "UPDATE work_items SET state='obsolete',last_error_code='canonical_frame_reconciled' "
+                        "WHERE work_type='evaluate_candidate' AND subject_ref=? AND state IN ('pending','leased')",
                         ("candidate:" + head.ref,),
                     )
                     conn.execute(
-                        "UPDATE candidate_evaluations SET state='obsolete',reason='canonical_frame_reconciled',completed_at=? WHERE candidate_ref=? AND state='queued'",
+                        "UPDATE candidate_evaluations SET state='obsolete',reason='canonical_frame_reconciled',"
+                        "completed_at=? WHERE candidate_ref=? AND state='queued'",
                         (now, head.ref),
                     )
                 repaired.append(

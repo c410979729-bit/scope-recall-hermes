@@ -65,6 +65,8 @@ def _parameters(properties: dict[str, Any], required: list[str], *, version_defa
     }
 
 
+EXPLICIT_RECALL_SECONDS = 8.0
+
 _HERMES_RECALL_BUDGET_GUIDANCE = (
     "budget_tokens caps the character-calibrated token estimate of the complete canonical "
     "packet, including packet and source metadata (64..8000; recommended 4096 for explicit retrieval). "
@@ -254,6 +256,43 @@ def display_zone() -> tzinfo | None:
     return get_timezone()
 
 
+def _resident_deadline_spent(last_reason: Any, detail: Any) -> bool:
+    """Whether a resident recall response already consumed its time budget inside the server."""
+    if last_reason == "deadline_exceeded":
+        return True
+    detail_text = str(detail or "")
+    if last_reason == "recall_incomplete" and detail_text.startswith("deadline_exceeded"):
+        return True
+    return last_reason == "recall_exception" and detail_text == "ContractError:DEADLINE_EXCEEDED"
+
+
+def _interpret_resident_answer(
+    adapter: Any, recaller: Any, answered: Any, *, timeout_sentinel: bool
+) -> dict[str, Any] | None:
+    """Validate a resident recall response, returning a timeout marker when automatic prefetch spent its budget."""
+    if answered is None:
+        return {"timed_out": True} if timeout_sentinel and recaller.outcome == "late" else None
+    result, fields = answered
+    last_reason = fields.get("last_reason")
+    if timeout_sentinel and _resident_deadline_spent(last_reason, fields.get("recall_error_detail")):
+        return {"timed_out": True}
+    if not isinstance(result, dict) or not isinstance(result.get("packet"), dict):
+        return None
+    if last_reason in {"deadline_exceeded", "recall_exception", "recall_incomplete", "no_audience"}:
+        return None
+    host_runtime = getattr(adapter, "_host_runtime", None)
+    has_vectors = bool(getattr(host_runtime, "configured", False)) and (
+        getattr(getattr(host_runtime, "runtime", None), "vector", None) is not None
+    )
+    if (
+        fields.get("recall_vectors") is not True
+        and has_vectors
+        and server_own_vector_fault(fields.get("recall_vector_gap"))
+    ):
+        return None
+    return result
+
+
 def resident_hermes_recall(
     adapter: Any,
     identity: Any,
@@ -265,10 +304,15 @@ def resident_hermes_recall(
     session_id: str | None = None,
     host_memory_entries: frozenset[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Ask the resident process for a read-only Hermes recall, or return None to recall locally."""
+    """Ask the resident process for a read-only Hermes recall, or return None to recall locally.
+
+    Automatic prefetch supplies ``host_memory_entries`` (``prepare_render=True``) inside Hermes' 8 s host ceiling;
+    when that call already spent its budget (``late`` or ``deadline_exceeded``), return ``{"timed_out": True}``
+    instead of ``None`` so the caller does not run a second multi-second recall locally.
+    """
     if getattr(adapter, "_injected_core", False) or getattr(adapter, "_explicit_runtime_config", False):
         return None
-    if local_endpoint.resident_minutes(identity.hermes_home, "hermes") <= 0:
+    if budget_seconds <= 0 or local_endpoint.resident_minutes(identity.hermes_home, "hermes") <= 0:
         return None
     local_endpoint.request_recall(identity.hermes_home, "hermes")
     prepare_render = host_memory_entries is not None
@@ -299,28 +343,12 @@ def resident_hermes_recall(
         "prepare_render": prepare_render,
         "background_without_evidence": prepare_render,
     }
+    recaller = local_endpoint.Recaller(identity.hermes_home, "hermes")
     try:
-        answered = local_endpoint.Recaller(identity.hermes_home, "hermes")(payload, current_refs, (), budget_seconds)
+        answered = recaller(payload, current_refs, (), budget_seconds)
     except Exception:  # noqa: BLE001 - fall back to direct in-process recall
         return None
-    if answered is None:
-        return None
-    result, fields = answered
-    if not isinstance(result, dict) or not isinstance(result.get("packet"), dict):
-        return None
-    if fields.get("last_reason") in {"deadline_exceeded", "recall_exception", "recall_incomplete", "no_audience"}:
-        return None
-    host_runtime = getattr(adapter, "_host_runtime", None)
-    has_vectors = bool(getattr(host_runtime, "configured", False)) and (
-        getattr(getattr(host_runtime, "runtime", None), "vector", None) is not None
-    )
-    if (
-        fields.get("recall_vectors") is not True
-        and has_vectors
-        and server_own_vector_fault(fields.get("recall_vector_gap"))
-    ):
-        return None
-    return result
+    return _interpret_resident_answer(adapter, recaller, answered, timeout_sentinel=prepare_render)
 
 
 def _unfenced_turn_packet(request_id: str) -> dict[str, Any]:
@@ -482,13 +510,14 @@ class HermesToolSurface:
         zone = display_zone()
         fence_reader = getattr(core, "_entry_fence", None)
         entry_fence = fence_reader(context) if callable(fence_reader) else None
+        started = core.clock.monotonic()
         resident = resident_hermes_recall(
             self,
             identity,
             context,
             body,
             current_refs=current_refs,
-            budget_seconds=5.0,
+            budget_seconds=EXPLICIT_RECALL_SECONDS,
         )
         if resident is not None:
             packet = fence_epoch(
@@ -500,13 +529,14 @@ class HermesToolSurface:
             packet = self._gate_resident_packet(core, context, packet, entry_fence)
             note_explicit_recall_fallback(packet, budget_tokens=body.get("budget_tokens"))
             return self._reply(body["request_id"], packet)
+        remaining = max(0.5, EXPLICIT_RECALL_SECONDS - max(0.0, core.clock.monotonic() - started))
         packet = core.recall_packet(
             context,
             body,
             current_source_refs=current_refs,
-            # Explicit tool calls get the bounded deep-search ceiling.  Auto
-            # mode is still clamped by the trusted CoreConfig budget.
-            deadline_seconds=5.0,
+            # Explicit tool calls share one bounded deep-search ceiling across resident and fallback.
+            # Auto mode is still clamped by the trusted CoreConfig budget.
+            deadline_seconds=remaining,
             zone=zone,
             # Lookup intent remains explicit even when the requested mode is auto.
             background_without_evidence=False,

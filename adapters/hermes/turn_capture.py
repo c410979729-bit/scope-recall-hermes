@@ -469,7 +469,7 @@ class TurnCapture:
         with self._adapter._said_lock:
             if turn_id in self._adapter._user_captured_turns:
                 return
-        if identity.read_only or not identity.runtime_audience.allowed_scope_ids:
+        if not identity.writable_scope_ids:
             self._adapter._diagnostics.capability_gaps = identity.runtime_audience.capability_gaps
             return
         session_id = str(kwargs.get("session_id") or identity.session_id)
@@ -554,7 +554,7 @@ class TurnCapture:
         (``core/episodes.py``).
         """
         identity = self._adapter._require_identity()
-        if identity.read_only or not identity.runtime_audience.allowed_scope_ids:
+        if not identity.writable_scope_ids:
             self._adapter._diagnostics.capability_gaps = identity.runtime_audience.capability_gaps
             return
         session_id = self._adapter._effective_session_id(str(kwargs.get("session_id") or ""))
@@ -641,7 +641,7 @@ class TurnCapture:
             carried = self._sync_binding.get()
             identity = carried.identity if carried else self._adapter._require_identity()
             sequence = carried.sequence if carried else self._sequence
-        if identity.read_only or not identity.runtime_audience.allowed_scope_ids:
+        if not identity.writable_scope_ids:
             return
         answer = kwargs.get("assistant_response")
         history = kwargs.get("conversation_history")
@@ -740,6 +740,8 @@ class TurnCapture:
                 said = adapter._interim_said.pop(item.turn_id, ())
                 steers = adapter._steer_said.pop(item.turn_id, ())
             identity = item.identity
+            if not identity.writable_scope_ids:
+                continue
             shown = identity.trusted_context(
                 session_id=item.session_id, actor_origin="assistant_visible", mutation=True
             )
@@ -791,7 +793,7 @@ class TurnCapture:
             # could come after the next turn's message, written between this turn's captures.
             said_at = adapter._utc_now()
             effective_session = session_id or identity.session_id
-            if not identity.runtime_audience.allowed_scope_ids:
+            if not identity.writable_scope_ids:
                 adapter._diagnostics.capability_gaps = identity.runtime_audience.capability_gaps
                 return
         # The context of the person's steers and redirects (``_write_aside``): their own words.
@@ -880,7 +882,7 @@ class TurnCapture:
             return
         try:
             identity = bound or adapter._identity
-            if identity is None or identity.read_only or not identity.runtime_audience.allowed_scope_ids:
+            if identity is None or not identity.writable_scope_ids:
                 return
             effective_session = session_id or identity.session_id
         finally:

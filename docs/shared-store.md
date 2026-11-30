@@ -197,8 +197,11 @@ its entry here over HTTP on a private network: [remote-entries.md](remote-entrie
 A Codex that keeps its own store today: pause its autostart, move `codex-installation.json` and
 `data` aside, attach it with `--host codex` (its routes are the moved `data\runtime-config.json`),
 and run `apply-install --host codex` without `--project-root`. Its hooks and MCP server then name
-the home and serve every workspace. Refresh Codex's plugin cache and approve the changed hooks in
-Codex. The moved store's memories are not imported.
+the home and serve every workspace. For a plugin managed with `apply-install`, run
+`codex plugin add <plugin>@<marketplace>` to refresh the installed launcher, including when the package
+version stays the same. Use the name in the local marketplace catalog and review changed hooks in Codex.
+The interactive setup also refreshes an enabled local plugin whose cached launchers have changed.
+The moved store's memories are not imported.
 
 `doctor --host codex|claude-code|workbuddy|dsh|antigravity|cherry-studio --instance-root "<home>"` and `detach` work for these
 entries as for a Hermes home.

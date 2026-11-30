@@ -13,10 +13,12 @@ import unicodedata
 from typing import Protocol
 
 from ..contracts import ContractError, TrustedContext
+from .source_qualification import iter_pasted_tags
 
 _SOCIAL = re.compile(
     r"(?:ok(?:ay)?|yes|yeah|yep|sure|alright|understood|got it|sounds good|"
     r"thanks?(?: you)?|thank you|well done|great(?: job)?|good (?:job|work)|excellent|perfect|approved|"
+    r"good (?:morning|afternoon|evening)|hi|hello|早上好|早安|下午好|晚上好|你好(?:呀|啊)?|"
     r"好的?|行|可以|同意|没问题|嗯+|收到|明白了?|知道了|谢谢(?:你)?|辛苦了|太棒了|你?真棒|干得好|做得(?:很)?好|不错)",
     re.I,
 )
@@ -53,7 +55,18 @@ _UNANCHORED_STATUS = re.compile(
     r"what(?:['’]s| is) (?:still )?(?:left(?: to do)?|unfinished)",
     re.I,
 )
-_PRESENCE = re.compile(r"(?:测试[，,：:\s]+)?(?:你?在吗|有人吗)|(?:test[, ]+)?are you there", re.I)
+_PRESENCE = re.compile(
+    r"(?:测试[，,：:\s]+)?(?:你?在吗|有人吗)|(?:test[, ]+)?are you there|"
+    r"(?:今天)?状态怎么样|how are you(?: today)?|"
+    r"(?:刚才|刚)?(?:怎么|为什么)?(?:输出|回复|响应|打字|流式)?(?:突然|好像)?卡(?:了|住)(?:一下|半天)?"
+    r"(?:[，,\s]*(?:是不是)?(?:网络|接口|连接)?(?:抖动|卡顿|超时|断)?了?)?|"
+    r"(?:请|你|麻烦)?(?:帮我|帮忙)?(?:再)?(?:仔细|认真)?(?:把|将)?"
+    r"刚才(?:上面|前面|上条|算|写|发|给|列)?的?那(?:段话|句话|段文字|几个?(?:数字|数)|条回复)"
+    r"(?:再)?(?:润色|改短|压短|缩短|精简|改写|核对|检查|验算)(?:短一点|长一点|一下|一遍)?(?:对不对|准不准|有没有错)?|"
+    r"(?:请|你|麻烦)?(?:再)?(?:仔细|认真)?(?:核对|检查|验算)(?:一遍|一下)"
+    r"刚才(?:算|写|给|列)?的?那(?:几个?(?:数字|数)|段话|句话)(?:对不对|准不准|有没有错)?",
+    re.I,
+)
 _CLOSING = " \t\r\n。.!！?？,，;；~～"
 _CONVERSATIONAL = re.compile(
     rf"(?:(?P<acknowledgment>{_SOCIAL.pattern})|(?P<session_continuation>{_FOLLOW_THROUGH.pattern})|"
@@ -99,8 +112,53 @@ def _conversation_reason(text: str) -> str | None:
     )
 
 
+def _has_no_indexed_topic(text: str) -> bool:
+    """Whether ``text`` (trimmed of closing punctuation) holds at most one character and zero index terms."""
+    return len(text.strip(_CLOSING)) <= 1
+
+
+def compact_pasted_query(query: str) -> str:
+    """Keep authored prompt framing outside host ``<pasted_content>`` / ``<pasted-text>`` blocks.
+
+    When the whole message sits inside pasted tags, retain at most its first two
+    non-empty lines so multi-kilobyte pastes do not flood automatic retrieval.
+    """
+    if "<" not in query:
+        return query
+    spans = tuple(iter_pasted_tags(query))
+    if not spans:
+        return query
+    outside_parts: list[str] = []
+    inner_parts: list[str] = []
+    depth = 0
+    outside_start = 0
+    inner_start = 0
+    for tag_start, tag_end, closing in spans:
+        if not closing:
+            if depth == 0:
+                outside_parts.append(query[outside_start:tag_start])
+                inner_start = tag_end
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+            if depth == 0:
+                inner_parts.append(query[inner_start:tag_start])
+                outside_start = tag_end
+    if depth == 0:
+        outside_parts.append(query[outside_start:])
+    else:
+        inner_parts.append(query[inner_start:])
+    outside = " ".join(part.strip() for part in outside_parts if part.strip()).strip()
+    if outside:
+        return outside
+    lines = [line.strip() for part in inner_parts for line in part.splitlines() if line.strip()]
+    summary = "\n".join(lines[:2])[:240].strip()
+    return summary or query
+
+
 def automatic_query_topic(query: str) -> str:
     """Keep the named question verbatim when standalone conversational clauses surround it."""
+    query = compact_pasted_query(query)
     start = len(query) - len(query.lstrip())
     topic = 0
     while match := _CONVERSATIONAL.match(query, start):
@@ -198,19 +256,19 @@ def automatic_recall_route(
         command = text.split(None, 1)[0]
         if command == "/" or ("/" not in command[1:] and not command[1:].startswith(".")):
             return "slash_command"
-    reason = _conversation_reason(text)
-    if reason == "presence":
-        return "unanchored_followup"
-    if reason is None:
-        return None
-    if tx is None or context is None or not context.allowed_scope_ids:
-        return None
+    reason = _conversation_reason(text) if text.strip(_CLOSING) else None
+    if reason in {"presence", "acknowledgment"}:
+        return "unanchored_followup" if reason == "presence" else "acknowledgment"
+    if reason is None or tx is None or context is None or not context.allowed_scope_ids:
+        return "no_indexed_topic" if _has_no_indexed_topic(text) else None
     prior = _prior_prompt(tx, context, current_source_refs, deadline=deadline, clock=clock)
     if reason in {"context_action", "unanchored_followup"}:
         return "unanchored_followup" if prior else "current_task_only"
-    if reason == "session_continuation" and not prior:
+    if prior:
+        return reason
+    if reason in {"session_continuation", "session_status"}:
         return "current_task_only"
-    return reason if prior else None
+    return "no_indexed_topic" if _has_no_indexed_topic(text) else None
 
 
 def automatic_recall_skip_reason(query: str | None, **session) -> str | None:

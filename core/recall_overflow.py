@@ -11,17 +11,19 @@ from dataclasses import replace
 from typing import cast
 
 from ..contracts import RecallPacket
-from . import private
+from . import lineage, private
 from .adoption_storage import is_adopted_assistant
+from .claim_storage import parse_source_ref
 from .model_content import withhold_secret_items
 from .recall_budget import canonical_render_json, estimate_tokens
 from .recall_items import packet_item
 from .recall_policy import meaningful_query_terms
-from .recall_restatement import host_memory_duplicate, prefer_originals
+from .recall_restatement import prefer_originals
 from .recall_trace import note_candidate
 from .retrieval import MAX_PACKET_ITEMS, SearchContext
 from .retrieval_hydration import conflicting_record, note_superseded_evidence, readable_sources
 from .summary_validity import CONVERSATION_SUMMARY_REASONS
+from .visibility import allowed
 
 LABEL = "Other-session matches"
 MAX_ROWS = 12
@@ -29,12 +31,66 @@ MAX_UNITS = 1024
 EXCERPT_CHARS = 160
 
 
-def visible_query_pairs(tx, ranked, context, *, now):
-    """Keep the ordinary evidence filter independent of optional list admission."""
-    if context.mode not in {"auto", "current"} or context.focus_refs or len(ranked) < 3:
+def query_evidence_roots(tx, candidate, obj):
+    """Include all recorded support for a derived object, even when the display cites a subset."""
+    roots = {parse_source_ref(ref) for ref in obj.evidence_refs}
+    if candidate.kind == "event":
+        roots.add((candidate.ref, candidate.revision))
+    else:
+        roots.update(
+            tx.remembered(("query_evidence", candidate.key), lambda: lineage.evidence(tx._check(), *candidate.key))
+        )
+    return roots
+
+
+def visible_evidence(tx, roots, *, now):
+    """Check every evidence version against live source visibility and full-private policy."""
+    if not roots:
+        return False
+    intervals = tx.remembered(("recall_private", now), lambda: private.active_intervals(tx, now))
+    return all(
+        (source := tx.source(ref, revision)) is not None
+        and not source.suppressed
+        and allowed(tx, "event", ref, automatic=True)
+        and not private.source_blocked(intervals, source)
+        for ref, revision in roots
+    )
+
+
+def visible_query_object(tx, key):
+    """Check a version under outbound visibility, including legacy row-level suppression."""
+    kind, ref, revision = key
+    store_kind = "claim" if kind == "procedure" else kind
+    if not allowed(tx, store_kind, ref, automatic=True):
+        return False
+    if store_kind == "event":
+        # The evidence check also reads this event's exact version.
+        return True
+    load = {
+        "claim": tx.claims.version,
+        "episode": tx.episodes.get,
+        "artifact": tx.artifacts.get,
+        "reference": tx.references.get,
+    }[store_kind]
+    item = load(ref, revision)
+    return item is not None and not item.suppressed
+
+
+def visible_query_pairs(tx, ranked, context, *, now, for_gatekeeper=False):
+    """Filter query evidence independently of the optional overflow list and focus."""
+    if context.mode not in {"auto", "current"}:
         return ranked
+    visible = []
     policy = replace(context, now=now)
-    return [pair for pair in ranked if pair[1].kind not in {"event", "claim"} or readable_sources(tx, pair[1], policy)]
+    for candidate, obj in ranked:
+        if for_gatekeeper:
+            roots = query_evidence_roots(tx, candidate, obj)
+            admitted = visible_evidence(tx, roots, now=now) and visible_query_object(tx, candidate.key)
+        else:
+            admitted = bool(readable_sources(tx, obj, policy))
+        if admitted:
+            visible.append((candidate, obj))
+    return visible
 
 
 def _session(source):
@@ -146,18 +202,7 @@ def _representatives(tx, reader, result, context, packet, clock):
         if not readable_sources(tx, obj, policy):
             continue
         source = tx.source(candidate.ref, candidate.revision)
-        # Full assistant answers compete for ordinary evidence slots. Ambient
-        # excerpts retain non-assistant sources instead of adding further replies.
-        if context.automatic_injection and source.event["role"] == "assistant":
-            continue
         session = _session(source)
-        try:
-            duplicate = context.automatic_injection and host_memory_duplicate(obj, context.host_memory_entries)
-        except Exception:  # noqa: BLE001 - optional host comparison cannot block overflow recall
-            duplicate = False
-        if duplicate:
-            note_candidate(candidate, "host_memory_duplicate", obj=obj)
-            continue
         if not _qualified(obj) or f"{obj.ref}@{obj.revision}" in selected_refs or session in sessions:
             continue
         rows.append((candidate, obj))
@@ -249,10 +294,10 @@ def append_overflow(storage, context: SearchContext, result, packet: RecallPacke
     selected = {(item["ref"], item["revision"]) for item in packet["items"]}
     if (
         not packet["items"]
+        or context.mode != "current"
         or len(packet["items"]) >= MAX_PACKET_ITEMS
         or all((candidate.ref, candidate.revision) in selected for candidate in result.overflow_candidates)
         or not result.overflow_candidates
-        or context.mode not in {"auto", "current"}
         or context.focus_refs
         or clock.monotonic() >= context.deadline
     ):
@@ -278,9 +323,8 @@ def append_overflow(storage, context: SearchContext, result, packet: RecallPacke
             note_superseded_evidence(tx, gaps, seen)
             if gaps != packet["gaps"]:
                 packet = {**packet, "gaps": gaps}
-        # One non-assistant record can supply evidence omitted by the full packet.
         # Explicit lookups retain their matching-list breadth threshold.
-        if len(rows) < (1 if context.automatic_injection else 3) or clock.monotonic() >= context.deadline:
+        if len(rows) < 3 or clock.monotonic() >= context.deadline:
             return packet
         extended, chosen = _fit(packet, rows, context)
         if not chosen:

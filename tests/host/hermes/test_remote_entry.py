@@ -540,3 +540,38 @@ def test_remote_session_preserves_the_existing_hermes_identity_length_limit(entr
     service.start()
     say(provider(session), session=session)
     assert any(row["content"] == WORDS and row["session_id"].endswith(session) for row in sources(root))
+
+
+def test_remote_prefetch_body_time_counts_against_the_local_recall_budget(entry, monkeypatch):
+    from types import SimpleNamespace
+
+    from scope_recall.adapters.clients import remote_server
+    from scope_recall.adapters.hermes import prefetch
+    from scope_recall.core import MemoryCore
+
+    _root, _home, _client_home, _config, service, provider = entry
+    service.start()
+    say(provider())
+    second = provider("TEST-new-session")
+    current = 100.0
+    budgets = []
+    decode, recall_packet = remote_server._hook_body, MemoryCore.recall_packet
+
+    def delayed_decode(*args):
+        nonlocal current
+        current += 1.3
+        return decode(*args)
+
+    def read_budget(self, *args, **kwargs):
+        budgets.append(kwargs.get("deadline_seconds"))
+        return recall_packet(self, *args, **kwargs)
+
+    clock = SimpleNamespace(monotonic=lambda: current)
+    monkeypatch.setattr(remote_server, "time", clock)
+    monkeypatch.setattr(remote_server, "_hook_body", delayed_decode)
+    monkeypatch.setattr(prefetch, "time", clock)
+    monkeypatch.setattr(prefetch, "_PREFETCH_BUDGET_S", 2.0)
+    monkeypatch.setattr(MemoryCore, "recall_packet", read_budget)
+    answer = second.prefetch("What paint does the zircon lighthouse use?", session_id="TEST-new-session")
+    assert "violet" in answer
+    assert budgets == [pytest.approx(0.7)]

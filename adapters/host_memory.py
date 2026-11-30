@@ -579,3 +579,100 @@ def read_host_memory(
         _MEMORY_READ_LOCK.release()
         return frozenset()
     return result[0] if finished.wait(remaining) and result else frozenset()
+
+
+def _instruction_candidates(host: str, home: Path, project: Path | None, env) -> tuple[Path, ...]:
+    """Return candidate global and project instruction files loaded natively by ``host``."""
+    if host == "codex":
+        filename = "AGENTS.md"
+        native_home = Path(env.get("CODEX_HOME") or (Path.home() / ".codex"))
+    elif host == "claude-code":
+        filename = "CLAUDE.md"
+        native_home = Path(env.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
+    else:
+        return ()
+    roots = [home, native_home]
+    if project is not None:
+        roots.append(project)
+        repo_root = _project_root(project)
+        if repo_root is not None:
+            roots.append(repo_root)
+    seen: set[str] = set()
+    ordered: list[Path] = []
+    for root in roots:
+        candidate = (root / filename).expanduser()
+        key = os.path.normcase(os.path.abspath(candidate))
+        if key not in seen:
+            seen.add(key)
+            ordered.append(Path(os.path.abspath(candidate)))
+    return tuple(ordered)
+
+
+def _verified_instruction_files(
+    candidates: tuple[Path, ...], deadline: float | None
+) -> list[tuple[Path, os.stat_result]]:
+    import stat
+
+    from .attachment_paths import HermesIdentityError, UnverifiedAttachmentPath, local_attachment_stat
+
+    verified: list[tuple[Path, os.stat_result]] = []
+    for candidate in candidates:
+        if deadline is not None and time.monotonic() >= deadline:
+            return []
+        try:
+            info = local_attachment_stat(candidate)
+        except (HermesIdentityError, UnverifiedAttachmentPath, OSError):
+            continue
+        if info is not None and stat.S_ISREG(info.st_mode) and 0 < info.st_size <= _MEMORY_LIMIT:
+            verified.append((candidate, info))
+    return verified
+
+
+def _read_instruction_bytes(path: Path, before: os.stat_result, started: float) -> bytes | None:
+    if before.st_mtime > started:
+        return None
+    try:
+        with path.open("rb") as stream:
+            after = os.fstat(stream.fileno())
+            if not os.path.samestat(before, after) or after.st_mtime > started or after.st_size > _MEMORY_LIMIT:
+                return None
+            raw = stream.read(_MEMORY_LIMIT + 1)
+    except OSError:
+        return None
+    return raw if len(raw) <= _MEMORY_LIMIT else None
+
+
+def read_host_instruction_entries(
+    host: str,
+    home: Path,
+    *,
+    project: Path | None = None,
+    session_started: float | None = None,
+    start_reader=None,
+    deadline: float | None = None,
+    environment=None,
+) -> frozenset[str]:
+    """Read session-old verified AGENTS.md or CLAUDE.md entries without spawning threads when absent."""
+    env = os.environ if environment is None else environment
+    verified = _verified_instruction_files(_instruction_candidates(host, home, project, env), deadline)
+    if not verified:
+        return frozenset()
+    started = session_started if session_started is not None else (start_reader() if callable(start_reader) else None)
+    if not (isinstance(started, (int, float)) and not isinstance(started, bool) and math.isfinite(started)):
+        return frozenset()
+    entries: list[str] = []
+    total_bytes = 0
+    for path, before in verified:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        raw = _read_instruction_bytes(path, before, started)
+        if raw is None:
+            continue
+        total_bytes += len(raw)
+        if total_bytes > _MEMORY_LIMIT:
+            break
+        try:
+            entries.extend(memory_entries(raw.decode("utf-8-sig")))
+        except (UnicodeError, ValueError):
+            continue
+    return frozenset(entries)

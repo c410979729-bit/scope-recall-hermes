@@ -87,15 +87,33 @@ def _markers(row):
     return json.loads(value)
 
 
-def _notice_text(ref, revision, value):
-    """One notice line: the corrected current value, or a withdrawal that repeats no content."""
+def _notice_text(ref, revision, value, *, inspect_only=False):
+    """Render one correction or withdrawal in the delivered reference's terms."""
+    if inspect_only:
+        return f"{ref}@{revision}: corrected; inspect current version before relying on it."
     return f"{ref}@{revision}: " + (f"corrected; current value: {value}" if value else "withdrawn; do not rely on it.")
 
 
+def _notice_identity(kind, ref, revision, key, replacement, claim, value, inspect_only):
+    """Identify a change without replaying a correction after evidence-only revisions."""
+    if inspect_only:
+        assertion = statement_key(claim.payload) if claim else replacement.revision
+        return ["clue", ref, revision, key.rsplit("@", 1)[0], replacement.ref, assertion]
+    if value and claim:
+        return [key.rsplit("@", 1)[0], replacement.ref, statement_key(claim.payload)]
+    if value:
+        return [replacement.ref, replacement.revision, value]
+    if key == "object" or kind == "claim":
+        return [kind, ref, "withdrawn"]
+    return [kind, ref, key, "withdrawn"]
+
+
 def _make_notice(tx, row, key, replacement):
+    """Respect the original delivery level even when a current replacement is readable."""
     kind, ref, revision = row["object_kind"], row["object_ref"], row["revision"]
-    value = None
-    statement = None
+    claim = statement = value = None
+    clue = row["delivery_level"] == "clue"
+    inspect_only = False
     if replacement is not None and replacement.temporal_status == "current":
         if replacement.kind in {"claim", "procedure"}:
             claim = tx.claims.version(replacement.ref, replacement.revision)
@@ -105,29 +123,25 @@ def _make_notice(tx, row, key, replacement):
                 except ContractError:
                     return None
             if claim and claim.state == "active" and claim.payload["value_text"]:
-                statement = {
-                    key: claim.payload[key]
-                    for key in ("subject", "predicate", "value_text", "conditions")
-                    if key in claim.payload
-                }
-                if not structure_contains_secret_like_text(statement):
-                    value = formats.item_content(
-                        dict(kind=replacement.kind, content=json.dumps(statement, ensure_ascii=False))
-                    )
+                if clue:
+                    inspect_only = True
+                else:
+                    statement = {
+                        name: claim.payload[name]
+                        for name in ("subject", "predicate", "value_text", "conditions")
+                        if name in claim.payload
+                    }
+                    if not structure_contains_secret_like_text(statement):
+                        value = formats.item_content(
+                            dict(kind=replacement.kind, content=json.dumps(statement, ensure_ascii=False))
+                        )
+        elif clue:
+            inspect_only = True
         else:
             value = replacement.content
     if value and contains_secret_like_text(value):
         value = None
-    # A new evidence revision must not replay an acknowledged assertion change.
-    identity = (
-        [key.rsplit("@", 1)[0], replacement.ref, statement_key(claim.payload)]
-        if value and replacement and replacement.kind in {"claim", "procedure"} and claim
-        else [replacement.ref, replacement.revision, value]
-        if value and replacement
-        else [kind, ref, "withdrawn"]
-        if key == "object" or kind == "claim"
-        else [kind, ref, key, "withdrawn"]
-    )
+    identity = _notice_identity(kind, ref, revision, key, replacement, claim, value, inspect_only)
     marker = hashlib.sha256(canonical_render_json(identity).encode()).hexdigest()
     saved = _markers(row)
     if marker == saved.get(key):
@@ -137,12 +151,12 @@ def _make_notice(tx, row, key, replacement):
         "ref": ref,
         "revision": revision,
         "marker": marker,
-        "corrected": bool(value),
+        "corrected": inspect_only or bool(value),
         "_statement": statement if value else None,
         "current": dict(kind=replacement.kind, ref=replacement.ref, revision=replacement.revision)
         if value and replacement
         else None,
-        "text": _notice_text(ref, revision, value),
+        "text": _notice_text(ref, revision, value, inspect_only=inspect_only),
         "targets": [(kind, ref, revision, key)],
     }
 
@@ -151,10 +165,12 @@ def _claim_change(tx, search, ref, revision, batch):
     """Resolve reviewed replacements; evidence alone does not change an assertion."""
     # A held correction has no publishable value or withdrawal notice. Once
     # decided, the ordinary change detector compares the effective assertion.
-    if any(v.reason in {PENDING, PENDING_OBSERVATION} for v in tx.claims.versions(ref)):
+    versions = tx.claims.versions(ref)
+    if any(v.reason in {PENDING, PENDING_OBSERVATION} for v in versions):
         return False, None
-    head = _head(tx, "claim", ref)
-    version = tx.claims.version(ref, head) if head else None
+    head = versions[0].current_revision if versions else None
+    by_revision = {version.revision: version for version in versions}
+    version = by_revision.get(head)
     target = (
         lineage.resolve_replacement(tx, ref, search.now, rules=batch["intervals"])
         if version and version.state == "superseded" and version.reason == "health_superseded"
@@ -167,15 +183,28 @@ def _claim_change(tx, search, ref, revision, batch):
     )
     if replacement is None:
         return True, None
-    saved = tx.claims.version(ref, revision)
-    current = tx.claims.version(replacement.ref, replacement.revision)
+    saved = by_revision.get(revision)
+    current = (
+        by_revision[replacement.revision]
+        if replacement.ref == ref
+        else tx.claims.version(replacement.ref, replacement.revision)
+    )
     changed = replacement.ref != ref or saved is None or statement_key(saved.payload) != statement_key(current.payload)
     return changed, replacement
 
 
+def _notice_claim_change(tx, search, ref, revision, batch):
+    """Reuse the same assertion check for a delivered claim and all its delivered witnesses."""
+    changes = batch["notice_claim_changes"]
+    pair = ref, revision
+    if pair not in changes:
+        changes[pair] = _claim_change(tx, search, ref, revision, batch)
+    return changes[pair]
+
+
 def _event_changes(tx, search, row, batch, keys=None):
     ref, revision = row["object_ref"], row["revision"]
-    supported = lineage.supported_claims(tx._check(), ((ref, revision),)).get((ref, revision), ())
+    supported = batch["notice_support"].get((ref, revision), ())
     # One original may support several independent facts. No first replacement
     # can stand in for the others, even when the original remains current.
     baselines = {}
@@ -185,33 +214,24 @@ def _event_changes(tx, search, row, batch, keys=None):
         key = f"claim:{claim_ref}@{baseline}"
         if keys is not None and key not in keys:
             continue
-        changed, replacement = _claim_change(tx, search, claim_ref, baseline, batch)
+        changed, replacement = _notice_claim_change(tx, search, claim_ref, baseline, batch)
         if changed:
             yield key, replacement
     if keys is not None and "object" not in keys:
         return
-    head = (
-        tx._check()
-        .execute(
-            "SELECT max(source_revision) FROM source_events WHERE source_group_key="
-            "(SELECT source_group_key FROM source_events WHERE event_id=? AND source_revision=?)",
-            (ref, revision),
-        )
-        .fetchone()[0]
-    )
+    head = batch["notice_event_heads"].get((ref, revision))
     if head and head != revision:
         yield "object", _current(tx, search, "event", ref, head, batch)
 
 
 def _row_notices(tx, search, row, batch, reveal, keys=None):
     kind, ref, revision = row["object_kind"], row["object_ref"], row["revision"]
-    original = briefing.visible_object(tx, search, kind, ref, revision, history=True, batch=batch)
-    if not reveal or original is None:
+    if not reveal or briefing.visible_object(tx, search, kind, ref, revision, history=True, batch=batch) is None:
         changes = [("object", None)]
     elif kind == "event":
         changes = _event_changes(tx, search, row, batch, keys)
     elif kind == "claim":
-        changed, replacement = _claim_change(tx, search, ref, revision, batch)
+        changed, replacement = _notice_claim_change(tx, search, ref, revision, batch)
         if not changed:
             return
         changes = [(f"claim:{ref}@{revision}", replacement)]
@@ -228,16 +248,53 @@ def _row_notices(tx, search, row, batch, reveal, keys=None):
 
 
 def _delivery_rows(tx, context):
+    """Keep every active delivery eligible for a notice, including full revisions behind a clue."""
     return (
         tx._check()
         .execute(
-            "SELECT i.* FROM session_brief_injections i WHERE entry_id=? AND session_id=? "
-            "AND delivery_compacted_seq>=? AND revision=(SELECT max(j.revision) "
-            "FROM session_brief_injections j WHERE j.entry_id=i.entry_id AND j.session_id=i.session_id "
-            "AND j.object_kind=i.object_kind AND j.object_ref=i.object_ref) ORDER BY delivered_at,object_ref",
+            "SELECT * FROM session_brief_injections WHERE entry_id=? AND session_id=? "
+            "AND delivery_compacted_seq>=? ORDER BY delivered_at,object_ref,revision",
             (briefing.session_entry(context), context.session_id, briefing.compaction_cutoff(tx, context)),
         )
         .fetchall()
+    )
+
+
+def _delivery_target_rows(tx, context, pairs):
+    """Seek only the delivered versions targeted by a prepared notice in this session."""
+    if not pairs:
+        return {}
+    rows = tx._check().execute(
+        """SELECT i.* FROM json_each(?) target CROSS JOIN session_brief_injections i
+        ON i.object_kind=target.value->>'$[0]' AND i.object_ref=target.value->>'$[1]'
+        AND i.revision=target.value->>'$[2]' WHERE i.entry_id=? AND i.session_id=?""",
+        (canonical_render_json(list(pairs)), briefing.session_entry(context), context.session_id),
+    )
+    return {(row["object_kind"], row["object_ref"], row["revision"]): row for row in rows}
+
+
+def _notice_preflight(tx, rows, batch, reveal):
+    """Batch event lineage and head lookups within the snapshot used to check visibility."""
+    if not reveal:
+        return
+    events = [(row["object_ref"], row["revision"]) for row in rows if row["object_kind"] == "event"]
+    conn = tx._check()
+    supported = lineage.supported_claims(conn, events)
+    batch["notice_support"] = supported
+    batch["notice_claim_changes"] = {}
+    batch["notice_event_heads"] = {}
+    if events:
+        heads = conn.execute(
+            """SELECT e.event_id,e.source_revision,
+               (SELECT max(source_revision) FROM source_events WHERE source_group_key=e.source_group_key)
+               FROM json_each(?) target CROSS JOIN source_events e
+               ON e.event_id=target.value->>'$[0]' AND e.source_revision=target.value->>'$[1]'""",
+            (canonical_render_json(events),),
+        )
+        batch["notice_event_heads"] = {(ref, revision): head for ref, revision, head in heads}
+    tx.claims.prefetch_versions(
+        [row["object_ref"] for row in rows if row["object_kind"] == "claim"]
+        + [ref for links in supported.values() for ref, _ in links]
     )
 
 
@@ -289,6 +346,8 @@ def _select_notices(candidates, limit):
             continue
         prefix = notice.get("_text_prefix", f"{notice['ref']}@{notice['revision']}: ")
         while _tokens("\n".join(["Memory updates:", *(n["text"] for n in selected), notice["text"]])) > limit:
+            if notice["corrected"] and notice["current"] is None:
+                break
             if notice.get("_statement"):
                 if not _shrink_statement_notice(notice):
                     break
@@ -306,6 +365,7 @@ def _notices(tx, search, limit, *, batch=None, reveal=None, style="json"):
     if reveal is None:
         reveal = private.recall_state(tx, search.trusted_context, search.now)[0] != "full"
     rows = _delivery_rows(tx, search.trusted_context)
+    _notice_preflight(tx, rows, batch, reveal)
     candidates = (notice for row in rows for notice in _row_notices(tx, search, row, batch, reveal))
     return _select_notices(
         (
@@ -322,27 +382,38 @@ def _notices_valid(tx, search, brief, batch, reveal):
     for notice in injection["notices"]:
         for kind, ref, revision, key in notice["targets"]:
             wanted.setdefault((kind, ref, revision), set()).add(key)
-    loaded = {}
+    if not wanted:
+        return True
+    rows = _delivery_target_rows(tx, search.trusted_context, wanted)
+    if len(rows) != len(wanted):
+        return False
+    _notice_preflight(tx, rows.values(), batch, reveal)
+    loaded = {
+        pair: (_markers(row), tuple(_row_notices(tx, search, row, batch, reveal, wanted[pair])))
+        for pair, row in rows.items()
+    }
     for notice in injection["notices"]:
         for kind, ref, revision, key in notice["targets"]:
             pair = kind, ref, revision
-            if pair not in loaded:
-                row = (
-                    tx._check()
-                    .execute(
-                        "SELECT * FROM session_brief_injections WHERE entry_id=? AND session_id=? "
-                        "AND object_kind=? AND object_ref=? AND revision=?",
-                        (briefing.session_entry(search.trusted_context), search.trusted_context.session_id, *pair),
-                    )
-                    .fetchone()
-                )
-                candidates = [] if row is None else list(_row_notices(tx, search, row, batch, reveal, wanted[pair]))
-                loaded[pair] = row, candidates
-            row, candidates = loaded[pair]
-            if row is None or notice["marker"] == _markers(row).get(key):
+            markers, candidates = loaded[pair]
+            if notice["marker"] == markers.get(key):
                 return False
-            if not any(n["marker"] == notice["marker"] and (*pair, key) in n["targets"] for n in candidates):
+            if not any(_matches_notice(n, notice, (*pair, key)) for n in candidates):
                 return False
+    return True
+
+
+def _matches_notice(current, prepared, target):
+    """Require the exact content-free correction when the delivery was a clue."""
+    if current["marker"] != prepared["marker"] or target not in current["targets"]:
+        return False
+    if current["corrected"] and current["current"] is None:
+        return (
+            prepared["corrected"]
+            and prepared["current"] is None
+            and prepared["_statement"] is None
+            and prepared["text"] == formats.notice(current, prepared["_format"])
+        )
     return True
 
 
@@ -529,26 +600,16 @@ def _record(tx, clock, context, brief):
     briefing.apply_compaction(tx, context)
     cutoff = briefing.compaction_cutoff(tx, context)
     brief["_confirmed_seq"] = cutoff
+    outline = injection["format"] == formats.OUTLINE
     if brief["_deliver"]:
-        briefing.mark_delivered(tx, context, brief["items"], now, cutoff)
+        briefing.mark_delivered(tx, context, brief["items"], now, cutoff, outline=outline)
         briefing.record_brief_usage(tx, context, brief["tokens"], brief["elapsed_ms"], now, cutoff)
-    briefing.mark_delivered(tx, context, injection["items"], now, cutoff, "question")
-    acknowledgements = {}
+    briefing.mark_delivered(tx, context, injection["items"], now, cutoff, "question", outline=outline)
+    targets = {target[:3] for notice in injection["notices"] for target in notice["targets"]}
+    acknowledgements = {pair: _markers(row) for pair, row in _delivery_target_rows(tx, context, targets).items()}
     for notice in injection["notices"]:
         for kind, ref, revision, key in notice["targets"]:
-            pair = kind, ref, revision
-            if pair not in acknowledgements:
-                row = (
-                    tx._check()
-                    .execute(
-                        "SELECT notice_marker FROM session_brief_injections WHERE entry_id=? AND session_id=? "
-                        "AND object_kind=? AND object_ref=? AND revision=?",
-                        (briefing.session_entry(context), context.session_id, *pair),
-                    )
-                    .fetchone()
-                )
-                acknowledgements[pair] = _markers(row)
-            acknowledgements[pair][key] = notice["marker"]
+            acknowledgements[(kind, ref, revision)][key] = notice["marker"]
     tx._check(write=True).executemany(
         "UPDATE session_brief_injections SET notice_marker=? WHERE entry_id=? AND session_id=? "
         "AND object_kind=? AND object_ref=? AND revision=?",
@@ -575,9 +636,22 @@ def _release_refusal(tx, clock, context, brief, entry_fence, *, deadline=None):
     return None if _valid(tx, clock, context, brief, deadline=deadline) else "brief_invalidated"
 
 
+def delivery_failure_reason(exc: Exception) -> str:
+    """Classify a failed injection check without persisting errors or payloads."""
+    if isinstance(exc, TimeoutError) or isinstance(exc, ContractError) and exc.code == "DEADLINE_EXCEEDED":
+        return "deadline_exceeded"
+    sqlite_code = getattr(exc, "sqlite_errorcode", 0) if isinstance(exc, sqlite3.Error) else 0
+    if isinstance(exc, TruthWriterBusyError) or (sqlite_code & 0xFF) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+        return "storage_busy"
+    return "brief_safety_unconfirmed"
+
+
 def confirm(storage, clock, context, brief, *, entry_fence, remaining_seconds=None):
     """Fence release first; a busy writer returns safe text without delivery marks."""
+    brief["_confirmation_stage"] = "confirmation_read"
+    brief.pop("_confirmation_failure", None)
     if remaining_seconds is not None and remaining_seconds <= 0:
+        brief["_confirmation_failure"] = "deadline_exceeded"
         return "brief_safety_unconfirmed"
     started = clock.monotonic()
     deadline = started + (5 if remaining_seconds is None else remaining_seconds)
@@ -585,11 +659,15 @@ def confirm(storage, clock, context, brief, *, entry_fence, remaining_seconds=No
         with storage.read(context, remaining_seconds=remaining_seconds) as tx:
             if refusal := _release_refusal(tx, clock, context, brief, entry_fence, deadline=deadline):
                 return refusal
-    except Exception:  # noqa: BLE001 - unfinished safety checks cannot release content.
+    except Exception as exc:  # noqa: BLE001 - unfinished safety checks cannot release content.
+        brief["_confirmation_failure"] = delivery_failure_reason(exc)
         return "brief_safety_unconfirmed"
-    left = 0.03 if remaining_seconds is None else min(0.03, remaining_seconds - (clock.monotonic() - started))
+    rem = None if remaining_seconds is None else remaining_seconds - (clock.monotonic() - started)
+    left = 0.03 if rem is None else min(0.18, max(0.03, rem * 0.12), rem)
     if left <= 0:
+        brief["_confirmation_failure"] = "deadline_exceeded"
         return "brief_safety_unconfirmed"
+    brief["_confirmation_stage"] = "confirmation_write"
     entered = validated = False
     try:
         with storage.write(context, remaining_seconds=max(0, left)) as tx:
@@ -598,7 +676,9 @@ def confirm(storage, clock, context, brief, *, entry_fence, remaining_seconds=No
                 return refusal
             validated = True
             _record(tx, clock, context, brief)
-    except (TruthWriterBusyError, sqlite3.OperationalError):
+    except (TruthWriterBusyError, sqlite3.OperationalError) as exc:
+        if entered and not validated:
+            brief["_confirmation_failure"] = delivery_failure_reason(exc)
         return (
             "brief_safety_unconfirmed"
             if entered and not validated
@@ -606,6 +686,7 @@ def confirm(storage, clock, context, brief, *, entry_fence, remaining_seconds=No
             if brief["_deliver"]
             else "injection_delivery_unconfirmed"
         )
-    except Exception:  # noqa: BLE001 - no partial accounting or unsafe release on storage failure.
+    except Exception as exc:  # noqa: BLE001 - no partial accounting or unsafe release on storage failure.
+        brief["_confirmation_failure"] = delivery_failure_reason(exc)
         return "brief_safety_unconfirmed"
     return "injection_delivered" if brief.get("_discarded") else "brief_delivered"

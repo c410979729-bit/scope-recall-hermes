@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from functools import cache
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast, get_args
 
@@ -120,6 +121,7 @@ class SourceEvent(TypedDict):
     role: Literal["user", "assistant", "tool", "system", "document", "unknown"]
     content: str
     occurred_at: str | None
+    native_occurred_at: NotRequired[str]
     recorded_at: str
     time_precision: Literal["instant", "day", "approximate", "unknown"]
     capture_state: Literal["complete", "partial", "gap"]
@@ -221,9 +223,13 @@ class Alias(TypedDict):
     scope_description: str
 
 
+EntityType = Literal["unknown", "person", "object", "place", "organization", "project"]
+ENTITY_TYPES = frozenset(get_args(EntityType))
+
+
 class ClaimProposal(TypedDict):
     importance: NotRequired[int]
-    entity_type: NotRequired[Literal["unknown", "person", "object", "place", "organization", "project"]]
+    entity_type: NotRequired[EntityType]
     entity_names: NotRequired[list[str]]
     occurred_at: NotRequired[str | None]
     kind: Literal["fact", "preference", "constraint", "decision", "procedure", "intention", "alias", "observation"]
@@ -673,13 +679,121 @@ def partition_consolidation_items(
                 _validate_model_item(validator, item_schema, item, collection, index)
                 if collection == "claim_proposals":
                     _check_claim_contract(item, index)
-                    if align_claim is not None and align_claim(item, index):
+                    if align_claim is not None and _align_consolidation_claim(item, index, align_claim):
                         _validate_model_item(validator, item_schema, item, collection, index)
             except ContractError as exc:
                 if exc.code not in {"INPUT_INVALID", "DERIVATION_INVALID"}:
                     raise
                 rejected[key] = exc
     return rejected
+
+
+_ORDINAL_UNITS = "个条点项步次"
+_ENUMERATION_SUFFIX = re.compile(
+    rf"[，,；;]\s*(?P<marker>第\s*[一二三四五六七八九十百\d]+\s*[{_ORDINAL_UNITS}]?"
+    r"|\d+[.．、]|首先|其次|再次|另外|此外|最后)\s*$"
+)
+
+
+def _enumeration_continues_in_source(
+    full_value: str, claim: dict, source_text: Mapping[tuple[str, int], str] | None
+) -> bool:
+    """Only strip a trailing ordinal/list marker when the cited source continues past that marker."""
+    if not source_text:
+        return True
+    matched_any = False
+    for span in claim.get("evidence_spans") or ():
+        if not isinstance(span, dict):
+            continue
+        ref, rev = span.get("source_ref"), span.get("source_revision")
+        if not isinstance(ref, str) or type(rev) is not int:
+            continue
+        content = source_text.get((ref, rev))
+        if not content or full_value not in content:
+            continue
+        matched_any = True
+        start = 0
+        while (pos := content.find(full_value, start)) >= 0:
+            tail = content[pos + len(full_value) :].lstrip(" \t")
+            if tail and tail[0] not in "。！？!?.\n":
+                return True
+            start = pos + len(full_value)
+    return not matched_any
+
+
+def clean_claim_enumeration_suffix(claim: dict, source_text: Mapping[tuple[str, int], str] | None = None) -> bool:
+    """Strip a trailing list-enumeration marker from ``value_text`` and tighten matching span quotes."""
+    value = claim.get("value_text")
+    if type(value) is not str:
+        return False
+    suffix = _ENUMERATION_SUFFIX.search(value)
+    if suffix is None or not (trimmed := value[: suffix.start()].rstrip()):
+        return False
+    if not _enumeration_continues_in_source(value, claim, source_text):
+        return False
+    claim["value_text"] = trimmed
+    marker = nfkc_letters_and_digits(suffix["marker"])
+    _tighten_enumeration_quotes(claim, marker, source_text=source_text)
+    return True
+
+
+def _align_consolidation_claim(claim: dict, index: int, align_claim: Callable[[dict, int], bool]) -> bool:
+    """Clean an enumeration tail before a model judgement binds this claim."""
+    value = claim["value_text"]
+    suffix = _ENUMERATION_SUFFIX.search(value)
+    available = (getattr(align_claim, "keywords", None) or {}).get("available")
+    source_text = (
+        {key: src.event["content"] for key, src in available.items() if hasattr(src, "event")}
+        if isinstance(available, Mapping)
+        else None
+    )
+    if (
+        suffix is None
+        or not (trimmed := value[: suffix.start()].rstrip())
+        or not _enumeration_continues_in_source(value, claim, source_text)
+    ):
+        return align_claim(claim, index)
+    claim["value_text"] = trimmed
+    marker = nfkc_letters_and_digits(suffix["marker"])
+    # Prefer the full quote to locate the right occurrence when its shorter
+    # prefix repeats. If only the prefix is real, it still has to pass alignment.
+    try:
+        align_claim(claim, index)
+    except ContractError as exc:
+        if not exc.field.endswith(".quote") or not _tighten_enumeration_quotes(claim, marker):
+            raise
+        align_claim(claim, index)
+    else:
+        _tighten_enumeration_quotes(claim, marker)
+    return True
+
+
+def _tighten_enumeration_quotes(
+    claim: dict, marker: str, *, source_text: Mapping[tuple[str, int], str] | None = None
+) -> bool:
+    """Keep the prefix of matching quotes and move their half-open end with it."""
+    changed = False
+    for span in claim.get("evidence_spans") or ():
+        if not isinstance(span, dict) or type(span.get("quote")) is not str:
+            continue
+        quote = span["quote"]
+        suffix = _ENUMERATION_SUFFIX.search(quote)
+        if suffix is None or nfkc_letters_and_digits(suffix["marker"]) != marker:
+            continue
+        trimmed = quote[: suffix.start()].rstrip()
+        if not nfkc_letters_and_digits(trimmed):
+            continue
+        if source_text is not None:
+            ref, rev = span.get("source_ref"), span.get("source_revision")
+            if isinstance(ref, str) and type(rev) is int:
+                content = source_text.get((ref, rev))
+                if content is not None and trimmed not in content:
+                    continue
+        span["quote"] = trimmed
+        if "end" in span:
+            span["end"] -= len(quote) - len(trimmed)
+        changed = True
+    return changed
 
 
 def _validate_model_item(validator, schema, item, collection, index) -> None:
@@ -1052,18 +1166,83 @@ def nfkc_letters_and_digits(value: object) -> str:
     return "".join(character for character in text if character.isalnum())
 
 
-def proposal_value_in_evidence(proposal: Mapping, contents: Iterable[str]) -> bool:
-    """The necessary value condition shared by admission and pre-promotion.
-
-    Compare against supplied source contents, not just a chosen quote, without
-    translating or inferring a value. Value-free kinds and values with no
-    letters or digits keep their existing exemption. This is not authority or
-    qualification: callers still enforce source access, quotes and lifecycle.
-    """
+def proposal_normalized_value_in_evidence(proposal: Mapping, contents: Iterable[str]) -> bool:
+    """Check normalized whole-value containment for kinds grounded by their value."""
     value = nfkc_letters_and_digits(proposal.get("value_text"))
     if proposal.get("kind") in VALUE_FREE_KINDS or not value:
         return True
     return any(value in nfkc_letters_and_digits(content) for content in contents)
+
+
+# Chinese enumeration indices are ordinals, so “第9项” does not supply the
+# standalone number “9”. Keep dotted and hyphenated identifiers whole as well.
+_LITERAL_TOKEN = re.compile(rf"第\s*\d+\s*[{_ORDINAL_UNITS}]|[A-Za-zＡ-Ｚａ-ｚ_\d]+(?:[.-][A-Za-zＡ-Ｚａ-ｚ_\d]+)*")
+_CALENDAR_DATE = re.compile(r"\d{4}([.-])(?:0[1-9]|1[0-2])\1(?:0[1-9]|[12]\d|3[01])")
+_LABEL_VERSION = re.compile(r"[vV]\d+")
+_IPV6_CANDIDATE = re.compile(
+    r"(?<![A-Za-z0-9_.:-])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:\.\d{1,3}){0,3}(?![A-Za-z0-9_.:-])"
+)
+_HOST_PORT = re.compile(
+    r"(?<![A-Za-z0-9_.:-])(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9_]+(?:\.[A-Za-z0-9_-]+)+):\d{2,5}(?![A-Za-z0-9_.:-])"
+)
+_DNS_LABEL = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z][A-Za-z0-9_-]*)+(?![A-Za-z0-9_.-])")
+
+
+def _hard_literals(text: str) -> set[str]:
+    # Preserve calendar-date separator equivalence while keeping versions, IPv4/IPv6,
+    # host:port endpoints, and dotted hostnames/domains anchored as complete tokens.
+    normalized = unicodedata.normalize("NFKC", text)
+    ipv6_spans: list[tuple[int, int]] = []
+    tokens: set[str] = set()
+    for match in _IPV6_CANDIDATE.finditer(normalized):
+        try:
+            tokens.add(f"ipv6:{ip_address(match.group(0))}")
+            ipv6_spans.append(match.span())
+        except ValueError:
+            continue
+    for match in _HOST_PORT.finditer(normalized):
+        tokens.add(f"ep:{match.group(0).casefold()}")
+    for match in _DNS_LABEL.finditer(normalized):
+        tokens.add(f"dns:{match.group(0).casefold()}")
+    masked = list(normalized)
+    for start, end in ipv6_spans:
+        masked[start:end] = [" "] * (end - start)
+    for token in _LITERAL_TOKEN.findall("".join(masked)):
+        if token.startswith("第") or not any(char.isdecimal() for char in token):
+            continue
+        tokens.add(token.replace(".", "-") if _CALENDAR_DATE.fullmatch(token) else token)
+    return tokens
+
+
+def proposal_value_in_evidence(proposal: Mapping, contents: Iterable[str], *, require_full_value: bool = True) -> bool:
+    """Require exact hard literals in cited sources and optionally the normalized whole value.
+
+    Positioned proposals can qualify paraphrases separately. Hard literals still
+    need full tokens in cited sources, with identifier spelling preserved.
+    """
+    cited = tuple(contents)
+    value = str(proposal.get("value_text") or "")
+    needed = _hard_literals(value)
+    missing = set(needed)
+    label = nfkc_letters_and_digits(value) if any(_LABEL_VERSION.fullmatch(token) for token in missing) else ""
+    per_source: list[set[str]] = []
+    for content in cited:
+        literals = _hard_literals(content)
+        per_source.append(literals)
+        missing.difference_update(literals)
+        if label and missing:
+            # A spaced label such as “model v4 flash” can cite a hyphenated
+            # spelling of the same whole label. Its version still matches raw.
+            for literal in literals:
+                if nfkc_letters_and_digits(literal) == label:
+                    missing.difference_update(part for part in literal.split("-") if _LABEL_VERSION.fullmatch(part))
+    if missing:
+        return False
+    # A compact single-token endpoint/identifier cannot be stitched together out of separate sources.
+    if len(needed) > 1 and len(cited) > 1 and not re.search(r"[\s,，;；、]", value.strip()):
+        if not any(needed <= literals for literals in per_source):
+            return False
+    return not require_full_value or proposal_normalized_value_in_evidence(proposal, cited)
 
 
 def _validate_claim_evidence(
@@ -1089,7 +1268,7 @@ def _validate_claim_evidence(
             raise ContractError("DERIVATION_INVALID", "evidence_quote")
         cited_contents.append(available[key].content)
     validate_evidence_positions(claim, {(s.ref, s.revision): s.content for s in available.values()})
-    if not positioned_evidence(claim) and not proposal_value_in_evidence(claim, cited_contents):
+    if not proposal_value_in_evidence(claim, cited_contents, require_full_value=not positioned_evidence(claim)):
         raise ContractError("DERIVATION_INVALID", "evidence_value")
     for ref in claim.get("procedure", {}).get("counterexample_refs", []):
         if ref not in declared:

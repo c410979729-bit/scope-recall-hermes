@@ -38,28 +38,39 @@ import threading
 import time
 import zlib
 from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ..._version import __version__
-from ...contracts import ContractError
+from ...contracts import ContractError, utc_timestamp
 from ...core.private import calibrated_event_time, parse_recording_command
+from ...core.retrieval import NativeContextBoundary
 from ...host_registry import HOSTS, REMOTE_HOSTS
 from ...runtime.remote_clock import private_metadata
 from ...runtime.worker_entry import host_process_credential_environment
 from ...runtime.worker_launch import RUNTIME_CONFIG_FILENAME
+from ..host_identity import owner_subjects
 from ..host_profiles import HERMES_MAX_FACT_BYTES
 from . import transcript
-from .boundary import IN_CONTEXT_FIELD, without_lone_surrogates
+from .boundary import IN_CONTEXT_FIELD, NATIVE_OCCURRED_AT_FIELD, in_context_since, without_lone_surrogates
 from .config import REMOTE_SERVER_CONFIG_FILENAME as CONFIG_NAME
-from .config import CodexConfigError, SharedClientConfig, load_server_entry
+from .config import (
+    CodexConfigError,
+    SharedClientConfig,
+    configured_remote_project_roots,
+    file_stamp,
+    load_server_entry,
+    parse_remote_project_roots,
+)
 from .config import load_remote_client as load_shared_client
 from .config import remote_server_config_path as config_path
 from .handler import CodexHookHandler, SystemHookClock
-from .identity import resolve_runtime_audience, trusted_context
-from .local_endpoint import KeptRecaller, entry_files, file_stamp
+from .identity import capture_owner_principal, resolve_remote_project, resolve_runtime_audience, trusted_context
+from .local_endpoint import KeptRecaller, entry_files
 from .record_reader import RecordLines
 from .remote_client import _private_drop, direct_owner_command, eligible_body, owner_prompt
 
@@ -118,11 +129,11 @@ _SESSION_LEADS = _SessionLeads()
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _moment(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
 
 
 def _stamp(moment: datetime) -> str:
@@ -136,6 +147,9 @@ class RemoteServerConfig:
     listen: str
     port: int
     token_sha256: str
+    owner_attested: bool = False
+    project_roots: tuple[str, ...] = ()
+    _from_disk: bool = False
 
 
 def _listen_address(value: object) -> str:
@@ -160,21 +174,72 @@ def _digest(value: object) -> str:
     return value
 
 
-def write_server_config(home: Path, host: str, *, listen: str, port: int, token_sha256: str) -> Path:
+def _owner_attested(value: object) -> bool:
+    if type(value) is not bool:
+        raise RemoteServerError("owner_attested must be a boolean")
+    return value
+
+
+def _project_roots(value: object) -> tuple[str, ...]:
+    """Expose the server CLI's configuration error for invalid project roots."""
+    try:
+        return parse_remote_project_roots(value)
+    except CodexConfigError as exc:
+        raise RemoteServerError(str(exc)) from None
+
+
+def _server_project_roots(config: RemoteServerConfig) -> tuple[str, ...]:
+    """Consult the latest disk revision, including revocations, on every request."""
+    fallback = () if getattr(config, "_from_disk", False) else getattr(config, "project_roots", ())
+    return configured_remote_project_roots(config.home, config.host, fallback=fallback)
+
+
+def write_server_config(
+    home: Path,
+    host: str,
+    *,
+    listen: str,
+    port: int,
+    token_sha256: str,
+    owner_attested: bool = False,
+    project_roots: Iterable[str | Path] = (),
+) -> Path:
     """Record where the entry is served and the SHA-256 of the client's token; the client must exist."""
-    load_server_entry(home, host)
+    attested = _owner_attested(owner_attested)
+    if isinstance(project_roots, (dict, str, bytes)):
+        raise RemoteServerError("project_roots must be a list of absolute paths")
+    roots = _project_roots([os.fspath(path) if isinstance(path, Path) else path for path in project_roots])
+    load_server_entry(home, host, owner_attested=attested)
     path = config_path(home)
-    body = {
+    body: dict[str, Any] = {
         "schema": "scope-recall.remote-server/1",
         "host": host,
         "listen": _listen_address(listen),
         "port": _port(port),
         "token_sha256": _digest(token_sha256),
     }
+    if attested:
+        body["owner_attested"] = True
+    if roots:
+        body["project_roots"] = list(roots)
     pending = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
     pending.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
     os.replace(pending, path)
     return path
+
+
+def set_owner_attestation(home: Path, host: str, *, owner_attested: bool = True) -> Path:
+    """Enable or disable owner speaker attestation on an already-configured remote entry."""
+    current = load_server_config(home, host)
+    return write_server_config(
+        home,
+        host,
+        listen=current.listen,
+        port=current.port,
+        token_sha256=current.token_sha256,
+        owner_attested=owner_attested,
+        project_roots=current.project_roots,
+    )
 
 
 def load_server_config(home: Path, host: str) -> RemoteServerConfig:
@@ -193,6 +258,9 @@ def load_server_config(home: Path, host: str) -> RemoteServerConfig:
         listen=_listen_address(raw.get("listen")),
         port=_port(raw.get("port")),
         token_sha256=_digest(raw.get("token_sha256")),
+        owner_attested=_owner_attested(raw.get("owner_attested", False)),
+        project_roots=_project_roots(raw.get("project_roots", [])),
+        _from_disk=True,
     )
 
 
@@ -229,7 +297,7 @@ def _observed_at(value: object) -> datetime | None:
         raise RemoteServerError("observed_at must be an ISO time") from None
     if moment.tzinfo is None:
         raise RemoteServerError("observed_at must carry its offset")
-    return moment.astimezone(timezone.utc)
+    return moment.astimezone(UTC)
 
 
 def client_times(body: dict[str, Any], host: str | None = None) -> tuple[str | None, RecordLines | None]:
@@ -270,23 +338,39 @@ def client_times_and_lead(
             times.extend(_moment(said.occurred_at) for _offset, said in record.lines if said is not None)
         lead = _SESSION_LEADS.lead(payload.get("session_id"), max(times) - _now() if times else timedelta(0))
         if lead <= timedelta(seconds=CLOCK_AHEAD_SECONDS):
-            return (_stamp(observed) if observed is not None else None), record, timedelta(0)
+            lead = timedelta(0)
     if record is not None:
+        record = _record_times(record, body, lead, native=host == "antigravity")
+    return (_stamp(observed - lead) if observed is not None else None), record, lead
+
+
+def _record_times(record: RecordLines, body: dict[str, Any], lead: timedelta, *, native: bool) -> RecordLines:
+    """Translate record instants while retaining the original native time for comparisons."""
+    shift = isinstance(body.get("clock"), dict) or lead != timedelta(0)
+    if not (shift or native):
+        return record
+    clocks = {}
+    if shift:
         metadata = private_metadata(body)
         clocks = dict(zip(metadata["times"], metadata["clocks"], strict=True))
-        record = replace(
-            record,
-            lines=[
-                (
-                    offset,
-                    replace(said, occurred_at=_record_instant(said.occurred_at, clocks.get(said.occurred_at), lead))
-                    if said is not None
-                    else None,
+    return replace(
+        record,
+        lines=[
+            (
+                offset,
+                replace(
+                    said,
+                    occurred_at=_record_instant(said.occurred_at, clocks.get(said.occurred_at), lead)
+                    if shift
+                    else said.occurred_at,
+                    native_occurred_at=utc_timestamp(said.occurred_at) if native else None,
                 )
-                for offset, said in record.lines
-            ],
-        )
-    return (_stamp(observed - lead) if observed is not None else None), record, lead
+                if said is not None
+                else None,
+            )
+            for offset, said in record.lines
+        ],
+    )
 
 
 def _record_instant(moment, calibration, legacy_lead):
@@ -295,14 +379,44 @@ def _record_instant(moment, calibration, legacy_lead):
     return span["latest"] if span is not None else _stamp(_moment(moment) - legacy_lead)
 
 
-def _context_since_kept(payload: dict[str, Any], lead: timedelta) -> dict[str, Any]:
-    """A Claude Code prompt's in-context moment, kept only from a client whose times are stored as it sent them.
-    Moved back with this request's lead, it would be compared with messages moved back by the leads of earlier
-    requests, one lead for a session only while this server runs and keeps it (``_SessionLeads``), and a message from
-    before the compaction could read as held; such a client's recall leaves nothing out."""
-    if lead == timedelta(0) or IN_CONTEXT_FIELD not in payload:
+def _context_since_kept(payload: dict[str, Any], lead: timedelta, *, calibrated: bool = False) -> dict[str, Any]:
+    """Keep or translate a client's in-context boundary when its clock offset is bounded and known.
+
+    Uncalibrated legacy clients only keep ``IN_CONTEXT_FIELD`` when ``lead`` is zero; once shifted by
+    ``_SessionLeads``, earlier requests may have used different transient network leads.  Calibrated clients
+    supply a per-request round-trip clock, so offsets within ``CLOCK_AHEAD_SECONDS`` translate into the
+    server's clock frame alongside ``observed_at`` and ``record`` lines.
+    """
+    if IN_CONTEXT_FIELD not in payload:
         return payload
+    if lead == timedelta(0):
+        return payload
+    if calibrated and abs(lead) <= timedelta(seconds=CLOCK_AHEAD_SECONDS):
+        since = in_context_since(payload)
+        if isinstance(since, str):
+            return {**payload, IN_CONTEXT_FIELD: _stamp(_moment(since) - lead)}
     return {key: value for key, value in payload.items() if key != IN_CONTEXT_FIELD}
+
+
+def _native_prompt_payload(payload: dict[str, Any], lead: timedelta, clock: object) -> dict[str, Any]:
+    """Keep the transcript clock for same-session comparisons and UTC for ordinary capture."""
+    payload.pop(NATIVE_OCCURRED_AT_FIELD, None)
+    try:
+        original = utc_timestamp(payload.get("occurred_at"))
+    except ContractError:
+        pass
+    else:
+        payload[NATIVE_OCCURRED_AT_FIELD] = original
+        if lead != timedelta(0):
+            payload["occurred_at"] = _stamp(_moment(original) - lead)
+    since = in_context_since(payload)
+    if isinstance(since, str):
+        # Old rows have only the time shifted on their first upload. The lower bound
+        # from this round trip is comparable with their stored upper-bound estimate.
+        span = calibrated_event_time(since, clock)
+        legacy = span["earliest"] if span is not None else since if lead == timedelta(0) else None
+        payload[IN_CONTEXT_FIELD] = NativeContextBoundary(since, legacy)
+    return payload
 
 
 def record_from_wire(value: object) -> RecordLines | None:
@@ -326,6 +440,10 @@ def record_from_wire(value: object) -> RecordLines | None:
 
 class _Asked:
     """A request's use of the server's kept recaller, and how that went (``warm`` in the hook's log line)."""
+
+    #: ``kept`` runs in this same Python process, so starting a concurrent ``PromptRecall.own`` fallback mid-flight
+    #: would only contend for the same GIL and SQLite cache while ``kept`` is actively finishing.
+    in_process = True
 
     def __init__(self, kept: Callable[..., Any]) -> None:
         self.kept = kept
@@ -357,20 +475,23 @@ def private_check(config: RemoteServerConfig, body: dict[str, Any]) -> dict[str,
     times = body.get("times", [])
     if type(session) is not str or not session.strip() or len(session) > 240:
         raise RemoteServerError("private check needs a session_id")
-    if project is not None and (type(project) is not str or not project.strip() or len(project) > 1024):
-        raise RemoteServerError("private check project must be an absolute path")
     if not isinstance(times, list) or len(times) > 64:
         raise RemoteServerError("private check times must be a bounded list")
-    client = load_shared_client(config.home, config.host)
+    client = load_shared_client(config.home, config.host, owner_attested=bool(getattr(config, "owner_attested", False)))
     audience = resolve_runtime_audience(client, project)
+    resolved_project, project_identity = resolve_remote_project(
+        project,
+        _server_project_roots(config),
+        project_unverified=body.get("project_unverified") is True,
+    )
     context = trusted_context(
         client,
         audience,
         session_id=session.strip(),
         actor_origin="host_generated",
-        project_root=project,
+        project_root=resolved_project,
+        project_identity=project_identity,
     )
-    context = replace(context, project_identity="remote")
     from scope_recall.core import CoreConfig, MemoryCore
 
     clock = body.get("clock")
@@ -385,8 +506,6 @@ def private_check(config: RemoteServerConfig, body: dict[str, Any]) -> dict[str,
         for index, value in enumerate(times)
     ]
     options = {"rule_marker": body["rule_marker"]} if type(body.get("rule_marker")) is int else {}
-    if body.get("project_unverified") is True:
-        options["project_unverified"] = True
     result = MemoryCore(CoreConfig(client.to_binding())).private_check(context, corrected, **options)
     return {**result, "clock": clock}
 
@@ -450,6 +569,17 @@ def _handle_command_errors(handler, payload, record, body, direct_command):
         raise
 
 
+def _bind_remote_cwd(config: RemoteServerConfig, payload: dict[str, Any]) -> dict[str, Any]:
+    """Verify self-reported cwd against configured roots and mark unmapped paths unverified."""
+    allowed_roots = _server_project_roots(config)
+    _resolved_root, project_identity = resolve_remote_project(
+        payload.get("cwd"),
+        allowed_roots,
+        project_unverified=payload.get("project_unverified") is True,
+    )
+    return {**payload, "project_unverified": True} if project_identity == "unverified" else payload
+
+
 def handle_request(
     config: RemoteServerConfig,
     body: dict[str, Any],
@@ -474,9 +604,16 @@ def handle_request(
     # The client's transcript_path is a file on its own machine; nothing here opens a path a request names.
     if not direct_command:
         payload = {key: value for key, value in payload.items() if key != "transcript_path"}
+    payload = _bind_remote_cwd(config, payload)
     if direct_command or legacy_command:
         checked = private_check(
-            config, dict(session_id=payload.get("session_id"), project=payload.get("cwd"), times=[])
+            config,
+            dict(
+                session_id=payload.get("session_id"),
+                project=payload.get("cwd"),
+                project_unverified=payload.get("project_unverified") is True,
+                times=[],
+            ),
         )
         body, refused, private_rules = {**body, "payload": payload}, False, checked["private_rules"]
     else:
@@ -495,7 +632,11 @@ def handle_request(
     # hook sent again from the spool is the same source.  When it was stored, when its work falls due and a recall's
     # now are this machine's: a client clock a day fast would hold back a message's embedding by a day.
     observed_at, record, lead = client_times_and_lead({**body, "payload": payload}, config.host)
-    payload = _context_since_kept(payload, lead)
+    clock = body.get("clock")
+    if config.host == "antigravity":
+        payload = _native_prompt_payload(payload, lead, clock)
+    else:
+        payload = _context_since_kept(payload, lead, calibrated=isinstance(clock, dict))
     building = time.monotonic()
     handler = CodexHookHandler.from_home(
         str(config.home),
@@ -504,7 +645,7 @@ def handle_request(
         if observed_at is not None and not (direct_command or legacy_command)
         else None,
         remote_paths=True,
-        hook_started_at=started if started is not None else time.monotonic(),
+        hook_started_at=started if started is not None else building,
     )
     handler.background_prompt_capture = True
     built = round((time.monotonic() - building) * 1000)
@@ -556,10 +697,15 @@ def handle_request(
         "recall_error": handler.diagnostics.recall_error_detail,
         "recall_vector": handler.diagnostics.recall_vector_gap,
         "recall_trace": handler.diagnostics.recall_trace,
+        "gate_decided_empty": handler.diagnostics.gate_decided_empty,
+        "gatekeeper_backend": handler.diagnostics.gatekeeper_backend,
         "retry": not handler.diagnostics.capture_settled,
         "capture_disposition": handler.diagnostics.capture_disposition,
         "capture_durability": handler.diagnostics.capture_durability,
         **({"capture_gaps": state_gaps} if state_gaps else {}),
+        "capture_wait": next(
+            (gap for gap in handler.diagnostics.capability_gaps if gap.startswith("capture_wait:")), None
+        ),
         "warm": warm,
         "build_ms": built,
         "capture_ms": handler.diagnostics.capture_total_ms,
@@ -617,6 +763,20 @@ def _hook_body(config: RemoteServerConfig, encoding: str | None, raw: bytes) -> 
     return json.loads(raw.decode("utf-8"))
 
 
+def _kept_recaller(config: RemoteServerConfig) -> KeptRecaller:
+    def build_kept() -> CodexHookHandler:
+        return CodexHookHandler.from_home(str(config.home), config.host, remote_paths=True)
+
+    return KeptRecaller(
+        build_kept,
+        stamp=lambda: file_stamp(
+            config.home / "scope-recall" / RUNTIME_CONFIG_FILENAME,
+            config_path(config.home),
+            *entry_files(config.home),
+        ),
+    )
+
+
 def build_app(
     config: RemoteServerConfig,
     *,
@@ -634,15 +794,22 @@ def build_app(
 
     from .mcp_server import build_server
 
-    client = load_server_entry(config.home, config.host)
+    client = load_server_entry(config.home, config.host, owner_attested=bool(getattr(config, "owner_attested", False)))
     host_name = f"[{config.listen}]" if ":" in config.listen else config.listen
     if tools_server is None:
         assert isinstance(client, SharedClientConfig)
-        tools_server = build_server(client, workspace=None).server
-    kept = KeptRecaller(
-        lambda: CodexHookHandler.from_home(str(config.home), config.host, remote_paths=True),
-        stamp=lambda: file_stamp(config.home / "scope-recall" / RUNTIME_CONFIG_FILENAME, *entry_files(config.home)),
-    )
+        mcp_server = build_server(client, workspace=None)
+        mcp_server.context = replace(
+            mcp_server.context,
+            subject_resolver=partial(
+                owner_subjects,
+                client.to_binding(),
+                client.entry_id,
+                current=capture_owner_principal(client).to_payload(),
+            ),
+        )
+        tools_server = mcp_server.server
+    kept = _kept_recaller(config)
     atexit.register(kept.close)
     if warm and HOSTS[config.host].integration == "hook":
         kept.warm()
@@ -675,7 +842,11 @@ def build_app(
             payload = body.get("payload")
             event = str(payload.get("hook_event_name"))[:40] if isinstance(payload, dict) else None
             answer = await run_in_threadpool(
-                hook_handler or handle_request, config, body, started=started, recaller=kept
+                handle_request if hook_handler is None else hook_handler,
+                config,
+                body,
+                started=started,
+                recaller=kept,
             )
         except RemoteRequestTooLarge:
             return JSONResponse({"error": "decoded_request_too_large"}, status_code=413)
@@ -699,7 +870,7 @@ def build_app(
             if answer.get(key) is not None
         )
         _log.info(
-            "hook %s: %s%s%s%s%s, record through %s, %d ms%s%s%s%s%s",
+            "hook %s: %s%s%s%s%s, record through %s, %d ms%s%s%s%s%s%s%s",
             event,
             answer["reason"],
             f" ({answer['error']})" if answer.get("error") else "",
@@ -715,7 +886,13 @@ def build_app(
             f", capture {answer['capture_durability']}:{answer['capture_disposition']}"
             if answer.get("capture_durability")
             else "",
+            f", {answer['capture_wait']}" if answer.get("capture_wait") else "",
             f", masked {answer['masked_secret_count']}" if answer.get("masked_secret_count") else "",
+            f", gate empty ({answer.get('gatekeeper_backend') or 'unknown'})"
+            if answer.get("gate_decided_empty")
+            else f", gate {answer['gatekeeper_backend']}"
+            if answer.get("gatekeeper_backend")
+            else "",
             ", vector trace " + json.dumps(answer["recall_trace"], separators=(",", ":"))
             if answer.get("recall_trace")
             else "",
@@ -831,13 +1008,28 @@ def main(argv: list[str] | None = None, *, app_factory=build_app) -> int:
     parser = argparse.ArgumentParser(prog="scope-recall-remote-server", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     setup = sub.add_parser("configure", help="record where an entry is served and its client's token digest")
+    attest = sub.add_parser("attest-owner", help="enable or disable owner speaker attestation on a remote entry")
     run = sub.add_parser("serve", help="serve an entry to its client on another machine")
-    for command in (setup, run):
+    for command in (setup, attest, run):
         command.add_argument("--home", required=True, help="absolute home of the client's entry, on this machine")
         command.add_argument("--host", required=True, choices=REMOTE_HOSTS)
     setup.add_argument("--listen", required=True, help="this machine's private (tailnet) address")
     setup.add_argument("--port", required=True, type=int)
     setup.add_argument("--token-sha256", required=True, help="what remote_client token printed on the client")
+    setup.add_argument(
+        "--attest-owner",
+        action="store_true",
+        help="attest that bearer-authenticated human turns on this dedicated single-owner entry belong to its owner",
+    )
+    roots = setup.add_mutually_exclusive_group()
+    roots.add_argument(
+        "--project-root",
+        action="append",
+        default=None,
+        help="allowed client project root bound to this remote entry",
+    )
+    roots.add_argument("--clear-project-roots", action="store_true", help="remove all allowed client project roots")
+    attest.add_argument("--off", action="store_true", help="disable owner speaker attestation on this remote entry")
     run.add_argument(
         "--env-file",
         default=None,
@@ -848,9 +1040,24 @@ def main(argv: list[str] | None = None, *, app_factory=build_app) -> int:
     try:
         if args.command == "configure":
             path = write_server_config(
-                home, args.host, listen=args.listen, port=args.port, token_sha256=args.token_sha256
+                home,
+                args.host,
+                listen=args.listen,
+                port=args.port,
+                token_sha256=args.token_sha256,
+                owner_attested=args.attest_owner,
+                project_roots=()
+                if args.clear_project_roots
+                else args.project_root
+                if args.project_root is not None
+                else configured_remote_project_roots(home, args.host),
             )
-            print(json.dumps({"status": "configured", "config": str(path)}))
+            print(json.dumps({"status": "configured", "config": str(path), "owner_attested": args.attest_owner}))
+            return 0
+        if args.command == "attest-owner":
+            enabled = not args.off
+            path = set_owner_attestation(home, args.host, owner_attested=enabled)
+            print(json.dumps({"status": "configured", "config": str(path), "owner_attested": enabled}))
             return 0
         serve(
             load_server_config(home, args.host),

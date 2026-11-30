@@ -1874,9 +1874,12 @@ def test_manifest_entry_paths_are_rejected_before_extraction(tmp_path: Path):
 
 def test_backup_entry_uses_its_own_window_without_reserving_model_work(tmp_path, monkeypatch):
     config = SimpleNamespace(
-        binding=SimpleNamespace(data_directory=tmp_path, installation_id="synthetic-backup"),
+        binding=SimpleNamespace(
+            data_directory=tmp_path, installation_id="synthetic-backup", installation_kind="standalone"
+        ),
         owner_id="synthetic-owner",
         drain_seconds=0.01,
+        resident_recall_minutes=0,
     )
     budgets = []
     monkeypatch.setattr(worker_entry, "load_config", lambda path: config)
@@ -2013,3 +2016,103 @@ def test_backup_pause_check_observes_the_switch_within_one_second(monkeypatch):
     assert not check()
     elapsed[0] = 1.0
     assert check()
+
+
+def test_full_backup_and_restore_stage_capture_staging_safely(tmp_path):
+    from scope_recall.core import capture_staging
+    from scope_recall.runtime.backup_bundle import BackupError
+    from test_private_mode import PrivateClock
+
+    core, ctx, binding = _create_synthetic_store(tmp_path)
+    clock = PrivateClock()
+    core.clock = clock
+    owner = MemoryManagement(core, InstallationMaintenance(replace(ctx, allowed_scope_ids=binding.scope_ids)))
+    owner.private_on(target="session", session=ctx.session_id)
+    private_at = clock.utc_now()
+    clock.advance(3600)
+    owner.private_off(target="session", session=ctx.session_id)
+    public_at = clock.utc_now()
+
+    scope = next(iter(ctx.allowed_scope_ids))
+    private_body = {
+        "context": {
+            "session_id": ctx.session_id,
+            "project_id": ctx.project_id,
+            "branch_id": ctx.branch_id,
+            "project_root": None,
+        },
+        "entry_state_version": 0,
+        "event": source_event(
+            source_event_key="TEST-staged-private/1",
+            content="TEST private staged secret body",
+            occurred_at=private_at,
+            recorded_at=private_at,
+        ),
+    }
+    public_body = {
+        "context": {
+            "session_id": ctx.session_id,
+            "project_id": ctx.project_id,
+            "branch_id": ctx.branch_id,
+            "project_root": None,
+        },
+        "entry_state_version": 0,
+        "event": source_event(
+            source_event_key="TEST-staged-public/1",
+            content=(
+                "TEST public staged visible <private>TEST inline staged hidden</private> "
+                "data:image/png;base64,iVBORw0KGgo= [screenshot]"
+            ),
+            occurred_at=public_at,
+            recorded_at=public_at,
+        ),
+    }
+    assert capture_staging.keep(binding.data_directory, core.storage.path, scope, "tok-priv", private_body)
+    assert capture_staging.keep(binding.data_directory, core.storage.path, scope, "tok-pub", public_body)
+    assert (binding.data_directory / "capture-staging" / "staging.lock").is_file()
+
+    # Credential reference overlapping capture-staging must be refused.
+    bad_client = tmp_path / "TEST-bad-client.json"
+    bad_token = binding.data_directory / "capture-staging" / "overlap.json"
+    bad_token.write_text("{}", encoding="utf-8")
+    bad_client.write_text(
+        json.dumps({"state_dir": str(tmp_path / "client-state"), "token_file": str(bad_token)}),
+        encoding="utf-8",
+    )
+    with pytest.raises(BackupError, match="overlap"):
+        create_backup_bundle(
+            binding=binding,
+            output=tmp_path / "overlap-backup.zip",
+            with_vectors=False,
+            client_configs=(bad_client,),
+        )
+    bad_token.unlink()
+
+    bundle = tmp_path / "TEST-staging-backup.zip"
+    create_backup_bundle(binding=binding, output=bundle, with_vectors=False)
+    with zipfile.ZipFile(bundle, "r") as zf:
+        names = set(zf.namelist())
+        assert "capture-staging/staging.lock" not in names
+        staged_members = sorted(name for name in names if name.startswith("capture-staging/"))
+        assert len(staged_members) == 1
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert {
+            "role": "capture_staging",
+            "archive_path": staged_members[0],
+            "target_relative": staged_members[0],
+            "config_file": None,
+            "field": None,
+        } in manifest["resources"]
+        all_bytes = b"".join(zf.read(name) for name in names)
+        assert b"TEST private staged secret body" not in all_bytes
+        assert b"TEST inline staged hidden" not in all_bytes
+        assert b"iVBORw0KGgo=" not in all_bytes
+        assert b"TEST public staged visible" in all_bytes
+
+    restored_root = tmp_path / "TEST-restored-staging"
+    restored = apply_disaster_restore(bundle, restored_root)
+    restored_dir = Path(restored["data_directory"])
+    restored_files = list((restored_dir / "capture-staging").glob("*.json"))
+    assert len(restored_files) == 1
+    assert not (restored_dir / "capture-staging" / "staging.lock").exists()
+    assert "TEST public staged visible" in restored_files[0].read_text(encoding="utf-8")

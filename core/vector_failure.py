@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 _TRACE: ContextVar[dict | None] = ContextVar("vector_trace", default=None)
+_GATEKEEPER_BACKENDS = frozenset({"local_onnx", "cloud_rerank", "consolidation_llm", "clue_fallback", "off"})
 
 
 @contextmanager
@@ -59,6 +60,14 @@ def note_helper_deadline(phase: str) -> None:
         fields.setdefault("helper_failure_phase", phase)
 
 
+def note_gatekeeper_trace(backend: str | None, *, decided_empty: bool = False) -> None:
+    """Record a known backend and its boolean empty verdict for this recall."""
+    fields = _TRACE.get()
+    if fields is not None and backend in _GATEKEEPER_BACKENDS:
+        fields["gatekeeper_backend"] = backend
+        fields["gate_decided_empty"] = bool(decided_empty)
+
+
 def vector_trace_fields(value: object) -> dict:
     """Accept only known execution flags, timing fields and fixed phase codes."""
     if not isinstance(value, dict):
@@ -69,12 +78,15 @@ def vector_trace_fields(value: object) -> dict:
         "vector_packet",
         "vector_search_ms",
         "embedding_ms",
+        "embedding_wait_ms",
+        "embedding_request_ms",
         "helper_drain_ms",
         "helper_open_ms",
         "helper_search_ms",
         "helper_other_ms",
     }
     phases = {
+        "gatekeeper_backend": _GATEKEEPER_BACKENDS,
         "helper_failure_phase": {"drain", "open", "search", "other"},
         "embedding_failure_phase": {"prefetch", "connection_slot", "connect", "read", "transport"},
         "vector_failure_phase": {"search"},
@@ -83,6 +95,7 @@ def vector_trace_fields(value: object) -> dict:
         key: field
         for key, field in value.items()
         if (key in numeric and type(field) is int and field >= 0)
+        or (key == "gate_decided_empty" and type(field) is bool)
         or (key in phases and type(field) is str and field in phases[key])
     }
 

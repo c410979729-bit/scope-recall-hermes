@@ -78,6 +78,7 @@
             "type": "string",
             "enum": [
               "kept_captures",
+              "capture_staging",
               "budget_ledger",
               "budget_installation_dir",
               "remote_client",

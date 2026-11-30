@@ -10,10 +10,10 @@ import re
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Self
 
 from ..contracts import ContractError
 from ..core.endpoint_policy import endpoint_scheme_allowed
@@ -45,6 +45,8 @@ RESPONSES_KIND = "openai_responses"
 #: ``medium`` and ``xhigh`` are also accepted by that endpoint and mapped there,
 #: but a route that does not say what it sends is refused instead.
 RESPONSES_EFFORTS = frozenset({"none", "low", "high", "max"})
+
+GATEKEEPER_OUTPUT_TOKENS = 96
 
 
 #: Message roles a Responses ``input`` item can carry here.  ``tool`` has no item
@@ -457,7 +459,7 @@ def _opencode_session_id() -> str:
     return _OPENCODE_GO_DEFAULT_SESSION
 
 
-def _consolidation_request_headers(route: "ConsolidationRouteConfig", key: str) -> dict[str, str]:
+def _consolidation_request_headers(route: ConsolidationRouteConfig, key: str) -> dict[str, str]:
     headers = {
         **dict(route.headers or {}),
         "Authorization": f"Bearer {key}",
@@ -607,25 +609,63 @@ class _ConsolidationAdapter:
         reserve_input: int,
         transport: HttpTransport | None = None,
         credential_getter: CredentialGetter | None = None,
+        fast_lane: bool = False,
     ) -> None:
         self._route = route
         self._credential_getter = credential_getter
         self._ledger = ledger
         self._reserve_input = reserve_input
+        self._fast_lane = fast_lane
         self._transport = (
             transport
             if transport is not None
             else HttpsTransport(allow_insecure_endpoint=route.allow_insecure_endpoint)
         )
 
+    @property
+    def supports_gatekeeper(self) -> bool:
+        """Whether the configured route has a control for the short recall request's reasoning budget."""
+        route = self._route
+        return (
+            isinstance(route, ResponsesRouteConfig) or route.thinking is not None or route.reasoning_effort is not None
+        )
+
+    def for_gatekeeper(self) -> Self:
+        """Reuse the HTTP route and ledger with the short recall request limits."""
+        if not self.supports_gatekeeper:
+            raise ValueError("gatekeeper_thinking_control_required")
+        route = self._route
+        if isinstance(route, ResponsesRouteConfig):
+            short_route = replace(route, max_output_tokens=GATEKEEPER_OUTPUT_TOKENS, reasoning_effort="none")
+        else:
+            short_route = _fast_chat_route(route)
+        return type(self)(
+            short_route,
+            ledger=self._ledger,
+            reserve_input=0,
+            transport=self._transport,
+            credential_getter=self._credential_getter,
+            fast_lane=True,
+        )
+
     def _send(self, body: bytes, deadline: float, *, headers, read_usage, read_result) -> str:
         """One proposal request, metered; refused when its time is up or the provider is holding calls.  ``headers``
         makes the request's headers from the key."""
-        reserved_output = model_output_reserve(self._ledger.policy, self._route.model, self._route.max_output_tokens)
+        # The recall request has its own enforced output limit. Ledger caps and
+        # settlement still apply to this request under the same model and batch.
+        reserved_output = self._route.max_output_tokens
+        if not self._fast_lane:
+            reserved_output = model_output_reserve(self._ledger.policy, self._route.model, reserved_output)
         if seconds_left(deadline) <= 0:
             raise AuxiliaryModelError("timeout")
-        if self._ledger.provider_hold_until(self._route.model) is not None:
+        hold = (
+            self._ledger.provider_hold_until(self._route.model, deadline=deadline)
+            if self._fast_lane
+            else self._ledger.provider_hold_until(self._route.model)
+        )
+        if hold is not None:
             raise AuxiliaryModelError("provider_hold")
+        validate_timeout_seconds(seconds_left(deadline))
         key = load_credential(self._route.credential_env, self._credential_getter)
         return metered_post(
             ledger=self._ledger,
@@ -643,6 +683,22 @@ class _ConsolidationAdapter:
             read_usage=read_usage,
             read_result=read_result,
         )
+
+
+def _fast_chat_route(route: ConsolidationRouteConfig) -> ConsolidationRouteConfig:
+    """Use the route's supported thinking controls without changing its endpoint or auth."""
+    thinking = route.thinking is not None
+    effort = route.reasoning_effort
+    if thinking:
+        effort = None
+    elif effort is not None:
+        effort = "none" if _opencode_go_endpoint(route.endpoint) else "low"
+    return replace(
+        route,
+        max_output_tokens=GATEKEEPER_OUTPUT_TOKENS,
+        thinking={"type": "disabled"} if thinking else None,
+        reasoning_effort=effort,
+    )
 
 
 class OpenAIConsolidationAdapter(_ConsolidationAdapter):

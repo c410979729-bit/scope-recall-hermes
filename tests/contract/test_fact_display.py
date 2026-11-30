@@ -18,7 +18,7 @@ def make_notice(monkeypatch, **overrides):
     claim = SimpleNamespace(payload=payload, state="active")
     tx = SimpleNamespace(claims=SimpleNamespace(version=lambda *_: claim))
     replacement = SimpleNamespace(kind="claim", ref="claim-new", revision=2, temporal_status="current")
-    row = dict(object_kind="claim", object_ref="claim-old", revision=1, notice_marker=None)
+    row = dict(object_kind="claim", object_ref="claim-old", revision=1, notice_marker=None, delivery_level="full")
     monkeypatch.setattr(session_injection, "check_claim_release", lambda *args, **kwargs: None)
     return session_injection._make_notice(tx, row, "claim:claim-old@1", replacement)
 

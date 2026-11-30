@@ -69,7 +69,7 @@ def build(core, ctx, model=None):
 def test_worker_prepares_a_brief_from_existing_facts_without_a_model(app):
     """An existing decision is ready at session start without invoking a model."""
     core, ctx = app
-    item, _source = initial(core, ctx, when="2026-09-05T12:00:00Z")
+    item, _source = initial(core, ctx, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(
         core.storage,
         core.clock,
@@ -89,7 +89,7 @@ def test_brief_rechecks_sources_before_background_rebuild(app, action):
     from scope_recall.core import private
 
     core, ctx = app
-    item, source = initial(core, ctx, when="2026-09-05T12:00:00Z")
+    item, source = initial(core, ctx, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     assert item.ref in core.session_brief(ctx)["text"]
     owner = MemoryManagement(core, InstallationMaintenance(replace(ctx, allowed_scope_ids=ctx.binding.scope_ids)))
@@ -112,7 +112,7 @@ def test_brief_omits_sources_private_in_another_session(app):
     from scope_recall.core import private
 
     core, writer = app
-    item, _source = initial(core, writer, when="2026-09-05T12:00:00Z")
+    item, _source = initial(core, writer, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(core.storage, core.clock, writer, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     reader = replace(writer, session_id="TEST-private-reader")
     assert item.ref in core.session_brief(reader)["text"]
@@ -122,7 +122,7 @@ def test_brief_omits_sources_private_in_another_session(app):
 
 def test_brief_does_not_cross_scopes(app):
     core, ctx = app
-    item, _source = initial(core, ctx, when="2026-09-05T12:00:00Z")
+    item, _source = initial(core, ctx, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     assert item.ref in core.session_brief(ctx)["text"]
     assert core.session_brief(replace(ctx, allowed_scope_ids=frozenset({"TEST-other"})))["items"] == []
@@ -132,7 +132,7 @@ def test_brief_manifest_version_tracks_evidence_state(app):
     from scope_recall.core.session_brief import rebuild_scope
 
     core, ctx = app
-    _item, source = initial(core, ctx, when="2026-09-05T12:00:00Z")
+    _item, source = initial(core, ctx, when="2026-09-05T12:00:00Z", importance=4)
     with core.storage.write(ctx) as tx:
         assert rebuild_scope(tx, "TEST-scope", core.clock.now)
         assert not rebuild_scope(tx, "TEST-scope", core.clock.now)
@@ -148,7 +148,7 @@ def test_brief_delivery_is_deduplicated_until_compaction(app):
     from scope_recall.core.session_brief import already_injected
 
     core, ctx = app
-    item, source = initial(core, ctx, when="2026-09-05T12:00:00Z")
+    item, source = initial(core, ctx, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     assert item.ref in core.session_brief(ctx, deliver=True)["text"]
     assert core.session_brief(ctx, deliver=True)["text"] == ""
@@ -162,7 +162,7 @@ def test_automatic_recall_does_not_repeat_briefed_evidence(app):
     from v11_support import recall_request
 
     core, writer = app
-    item, source = initial(core, writer, when="2026-09-05T12:00:00Z")
+    item, source = initial(core, writer, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(core.storage, core.clock, writer, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     reader = replace(writer, session_id="TEST-new-session")
     request = recall_request(query="TEST-project 配色 蓝色", mode="auto")
@@ -178,7 +178,7 @@ def test_automatic_recall_does_not_repeat_briefed_evidence(app):
 
 def test_session_totals_keep_brief_and_question_usage_separate(app):
     core, ctx = app
-    initial(core, ctx, when="2026-09-05T12:00:00Z")
+    initial(core, ctx, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     opening = core.session_brief(ctx, deliver=True)
     core.record_session_recall(ctx, tokens=23, elapsed_ms=17, remaining_seconds=1)
@@ -192,7 +192,7 @@ def test_session_totals_keep_brief_and_question_usage_separate(app):
 def test_compaction_clears_session_injection_usage(app):
     """Usage belongs to the context that is discarded by host compaction."""
     core, ctx = app
-    initial(core, ctx, when="2026-09-05T12:00:00Z")
+    initial(core, ctx, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     assert core.session_brief(ctx, deliver=True)["tokens"] > 0
     core.record_session_recall(ctx, tokens=23, elapsed_ms=17, remaining_seconds=1)
@@ -296,7 +296,7 @@ def test_brief_limits_unfinished_task_resumes(app):
 
 def test_brief_switch_and_token_limit_do_not_require_a_model(app):
     core, ctx = app
-    initial(core, ctx, when="2026-09-05T12:00:00Z")
+    initial(core, ctx, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     assert core.session_brief(ctx, token_limit=1)["text"] == ""
     assert core.session_brief(ctx, token_limit=1024)["text"]
@@ -916,7 +916,7 @@ def test_brief_fact_does_not_hide_unshown_source_details(app):
     core, writer = app
     source = capture(core, writer, "TEST-project color blue. Delivery deadline Friday.", when=core.clock.now)
     item = accept(
-        core, writer, draft(source, "blue", predicate="color", quote_override="TEST-project color blue")
+        core, writer, draft(source, "blue", predicate="color", quote_override="TEST-project color blue", importance=4)
     ).items[0]
     drain_worker(core.storage, core.clock, writer, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     reader = replace(writer, session_id="TEST-details-reader")
@@ -1032,7 +1032,7 @@ def test_brief_returns_without_delivery_mark_when_writer_is_busy(app):
     from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
     core, writer = app
-    item, _source = initial(core, writer, when=core.clock.now)
+    item, _source = initial(core, writer, when=core.clock.now, importance=4)
     drain_worker(core.storage, core.clock, writer, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     reader = replace(writer, session_id="TEST-locked-brief")
     executor = ThreadPoolExecutor(max_workers=1)
@@ -1054,7 +1054,7 @@ def test_prepared_brief_is_discarded_if_session_becomes_private(app):
     from scope_recall.core import private
 
     core, ctx = app
-    item, _source = initial(core, ctx, when="2026-09-05T12:00:00Z")
+    item, _source = initial(core, ctx, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     brief = core.session_brief(ctx, deliver=True, defer_confirmation=True)
     assert item.ref in brief["text"]
@@ -1064,7 +1064,7 @@ def test_prepared_brief_is_discarded_if_session_becomes_private(app):
 
 def test_same_response_question_fact_is_not_also_in_brief(app):
     core, ctx = app
-    item, _source = initial(core, ctx, when="2026-09-05T12:00:00Z")
+    item, _source = initial(core, ctx, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     brief = core.session_brief(ctx, deliver=True, defer_confirmation=True)
     core.remove_question_overlaps(brief, f"question recall fact {item.ref}")
@@ -1077,7 +1077,7 @@ def test_compaction_clears_delivery_even_during_full_privacy(app):
     from scope_recall.core.session_brief import already_injected
 
     core, ctx = app
-    item, _source = initial(core, ctx, when="2026-09-05T12:00:00Z")
+    item, _source = initial(core, ctx, when="2026-09-05T12:00:00Z", importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     assert item.ref in core.session_brief(ctx, deliver=True)["text"]
     private.open_interval(core.storage, core.clock, ctx, target="session", session=ctx.session_id)
@@ -1090,7 +1090,7 @@ def test_persisted_compaction_is_used_without_a_host_mark(app):
     from scope_recall.core.session_brief import already_injected
 
     core, writer = app
-    item, _source = initial(core, writer, when=core.clock.now)
+    item, _source = initial(core, writer, when=core.clock.now, importance=4)
     drain_worker(core.storage, core.clock, writer, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     reader = replace(writer, session_id="TEST-lost-compaction")
     assert item.ref in core.session_brief(reader, deliver=True)["text"]
@@ -1117,7 +1117,7 @@ def test_persisted_compaction_is_used_without_a_host_mark(app):
 
 def test_older_inflight_brief_cannot_confirm_after_newer_compaction(app):
     core, writer = app
-    item, _source = initial(core, writer, when=core.clock.now)
+    item, _source = initial(core, writer, when=core.clock.now, importance=4)
     drain_worker(core.storage, core.clock, writer, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     reader = replace(writer, session_id="TEST-overlapping-compaction")
     assert item.ref in core.session_brief(reader, deliver=True)["text"]
@@ -1131,7 +1131,7 @@ def test_older_inflight_brief_cannot_confirm_after_newer_compaction(app):
 
 def test_brief_delivery_is_visible_in_recall_history(app):
     core, ctx = app
-    item, _source = initial(core, ctx, when=core.clock.now)
+    item, _source = initial(core, ctx, when=core.clock.now, importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     brief = core.session_brief(ctx, deliver=True)
     assert item.ref in brief["text"]
@@ -1148,7 +1148,7 @@ def test_brief_unconfirmed_is_recorded_without_claiming_delivery(app):
     from concurrent.futures import ThreadPoolExecutor
 
     core, ctx = app
-    item, _source = initial(core, ctx, when=core.clock.now)
+    item, _source = initial(core, ctx, when=core.clock.now, importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     with ThreadPoolExecutor(max_workers=1) as executor:
         with core.storage.write(ctx):
@@ -1165,7 +1165,7 @@ def test_brief_diagnostic_respects_private_interval_opened_after_preparation(app
     from scope_recall.core import private
 
     core, ctx = app
-    initial(core, ctx, when=core.clock.now)
+    initial(core, ctx, when=core.clock.now, importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     brief = core.session_brief(ctx, deliver=True, defer_confirmation=True)
     private.open_interval(core.storage, core.clock, ctx, target="session", session=ctx.session_id, mode="read-only")
@@ -1192,7 +1192,7 @@ def test_constraint_brief_keeps_its_category_in_recall_history(app):
 
 def test_prepared_brief_with_expired_safety_budget_is_not_released(app):
     core, ctx = app
-    item, source = initial(core, ctx, when=core.clock.now)
+    item, source = initial(core, ctx, when=core.clock.now, importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     brief = core.session_brief(ctx, deliver=True, defer_confirmation=True)
     assert item.ref in brief["text"]
@@ -1238,7 +1238,7 @@ def test_replayed_old_compaction_epoch_does_not_invalidate_new_delivery(app):
     from scope_recall.core.session_brief import already_injected
 
     core, writer = app
-    item, _source = initial(core, writer, when=core.clock.now)
+    item, _source = initial(core, writer, when=core.clock.now, importance=4)
     drain_worker(core.storage, core.clock, writer, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     reader = replace(writer, session_id="TEST-epoch-replay")
     first = replace(reader, compacted_at="2026-09-06T12:00:00Z", compaction_seq=1, compaction_epoch="TEST-first")
@@ -1518,7 +1518,7 @@ def test_full_privacy_discards_brief_text_prepared_before_final_assembly(app):
     from scope_recall.core import private
 
     core, ctx = app
-    initial(core, ctx, value="OLD_BRIEF", when=core.clock.utc_now())
+    initial(core, ctx, value="OLD_BRIEF", when=core.clock.utc_now(), importance=4)
     drain_worker(core.storage, core.clock, ctx, config=WorkerConfig("TEST-brief"), remaining_seconds=30)
     brief = core.session_brief(ctx, deliver=True, defer_confirmation=True)
     old_text = brief["text"]
@@ -1699,7 +1699,7 @@ def test_inline_private_source_is_filtered_before_brief_preparation(app):
     with core.storage.write(ctx) as tx:
         item = tx.claims.append(
             "TEST-scope",
-            draft(source, "\u84dd\u8272"),
+            draft(source, "\u84dd\u8272", importance=4),
             Qualification("active", "direct_report", "synthetic"),
             recorded_at=core.clock.utc_now(),
         )

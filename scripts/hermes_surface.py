@@ -354,10 +354,11 @@ def observe_call(node: ast.Call, where: dict, constants: dict, keys: dict, inter
     """Record literal hook dispatch and named provider/event call candidates."""
     name = leaf(node.func)
     event = literal(node.args[0], constants) if node.args else None
-    if name not in {"invoke_hook", "_invoke_hook", "MessageEvent", *interfaces["provider_methods"]}:
+    hook_invokers = {"invoke_hook", "_invoke_hook", "_invoke_hook_safely", "ainvoke_hook"}
+    if name not in {*hook_invokers, "MessageEvent", *interfaces["provider_methods"]}:
         return
     parameters = call_parameters(node, keys)
-    if name in {"invoke_hook", "_invoke_hook"} and event in interfaces["hooks"]:
+    if name in hook_invokers and event in interfaces["hooks"]:
         result["calls"].append({**where, "kind": "hook", "name": event, **parameters})
     elif (
         isinstance(node.func, ast.Attribute)

@@ -80,6 +80,7 @@ DEICTIC_SUBJECTS = frozenset(
         "大家",
     }
 )
+REFERENCE_PRONOUNS = ("this", "that", "it")
 
 
 #: A subject beginning with a subordinator is a clause rather than an entity, even when it is adjacent to its quote.
@@ -167,6 +168,7 @@ def neighbourhood_binds(subject: object, pairs) -> bool:
 
 __all__ = [
     "DEICTIC_SUBJECTS",
+    "REFERENCE_PRONOUNS",
     "is_deictic",
     "names_a_thing",
     "neighbourhood_binds",

@@ -236,7 +236,7 @@ def _append(path: Path, start: int, values: np.ndarray, *, sync: bool = True) ->
         if os.fstat(stream.fileno()).st_size < start:
             raise ValueError("mapped vector committed prefix is incomplete")
         stream.seek(start)
-        payload = memoryview(np.ascontiguousarray(values)).cast("B")
+        payload = np.ascontiguousarray(values).data.cast("B")
         if stream.write(payload) != len(payload):
             raise OSError("mapped vector cache write was incomplete")
         stream.flush()
@@ -430,7 +430,7 @@ class MappedIndex:
             digest = hashlib.sha256()
             for suffix, dtype, _width in state.layout():
                 values = np.ascontiguousarray(arrays[suffix][first : first + count_rows], dtype=dtype)
-                digest.update(memoryview(values).cast("B"))
+                digest.update(values.data.cast("B"))
             pages.append((key, count + first, count_rows, digest.hexdigest()))
         conn.executemany(
             "INSERT INTO vector_cache_pages(file_key,first_row,row_count,digest) VALUES(?,?,?,?)",

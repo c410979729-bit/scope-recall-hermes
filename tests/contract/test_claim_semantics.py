@@ -379,3 +379,39 @@ def test_temporary_retraction_does_not_erase_regular_rule(app):
         core.revise(ctx, revise_request(item, source, None))
     assert core.current_claim(ctx, item.ref).payload["value_text"] == "H100"
     assert core.source(ctx, source.ref, 1).event["content"] == source.event["content"]
+
+
+def test_host_pasted_content_blocks_stay_proposed_for_both_self_and_third_party_assertions():
+    text = (
+        '帮我看看这篇草稿有哪些问题：\n\n<pasted_content id="a1b2">\n'
+        "露西娅把婴儿留在咖啡馆去抢劫。\n我自己每天工作都用大模型。\n"
+        '</pasted_content id="a1b2">'
+    )
+    assert in_pasted_text(text, "我自己每天工作都用大模型")
+    assert in_pasted_text(text, "露西娅把婴儿留在咖啡馆去抢劫")
+    self_qual = qualification(text, value="用大模型", quote="我自己每天工作都用大模型")
+    assert self_qual.state == "proposed"
+    root = RootEvidence(
+        "TEST-root",
+        1,
+        "human_direct",
+        None,
+        text,
+        "2026-09-16T10:00:00Z",
+        "complete",
+        "TEST-session",
+        source_principal={"kind": "human", "principal_ref": "principal:test:owner", "resolution": "verified"},
+    )
+    story_claim = dict(
+        kind="fact",
+        subject="露西娅",
+        predicate="去",
+        value_text="抢劫",
+        conditions=[],
+        statement_kind="assertion",
+        valid_from=None,
+        valid_to=None,
+        evidence_spans=[{"source_ref": "TEST-root", "source_revision": 1, "quote": "露西娅把婴儿留在咖啡馆去抢劫"}],
+    )
+    story_qual = qualify(story_claim, (root,))
+    assert story_qual.state == "proposed" and story_qual.reason == "other_speaker"

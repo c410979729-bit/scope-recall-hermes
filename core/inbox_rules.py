@@ -19,9 +19,6 @@ from .failure_policy import INGRESS_REPLAY_ERRORS, INGRESS_RETRY
 #: (``EpisodeStore.attach``).  A missing source is written with its field (``_terminal_code``), so a failure after that
 #: replay stays final.
 LEGACY_SOURCE_MISSING = "SOURCE_MISSING"
-#: Inbox rows a replay still stores, besides those never tried: a passing failure (``replay_inbox``), a row from
-#: before the missing source was named, or a key another message already took (``resolve_conflicted_ingress``
-#: stores it under a new key).  Any other code is terminal; the row stays for inspection only.
 #: The codes ``replay_inbox`` itself retries; a ``VERSION_CONFLICT`` row is ``resolve_conflicted_ingress``'s.
 RETRIED = tuple(sorted(INGRESS_REPLAY_ERRORS - {"VERSION_CONFLICT"}))
 
@@ -33,7 +30,8 @@ RETRIED = tuple(sorted(INGRESS_REPLAY_ERRORS - {"VERSION_CONFLICT"}))
 #: left in place, it would stop every row after it on every pass.  It is tried again after a minute,
 #: doubling to an hour, by whichever release runs, and the tries are counted across releases: when its
 #: ``DEFER_ATTEMPTS``-th try again fails the row is given up (``GAVE_UP|<release>|<failures>|<path>|<code>``), where
-#: doctor and the patrol show it, and ``retry-failures --apply`` returns it to the replay once its cause is fixed.  ``path`` is the replay
+#: doctor and the patrol show it, and ``retry-failures --apply`` returns it to replay once its cause is fixed.
+#: ``path`` is the replay
 #: that put it off: a key collision's new key (``rekey``) is retried only by ``resolve_conflicted_ingress``, since a
 #: plain replay would only meet the collision again.
 DEFERRED = "DEFERRED|"
@@ -43,11 +41,17 @@ DEFER_FIRST_SECONDS = INGRESS_RETRY.first
 DEFER_MAX_SECONDS = INGRESS_RETRY.ceiling
 #: About nineteen hours of tries.
 DEFER_ATTEMPTS = INGRESS_RETRY.attempts or 0
-#: What a query takes for the rows ``replay_inbox`` may store: never tried, a code in ``RETRIED``, or put off.
-REPLAY_CANDIDATES = (
-    f"(last_error_code IS NULL OR last_error_code IN ({','.join('?' for _ in RETRIED)})"
-    " OR last_error_code LIKE 'DEFERRED|%')"
-)
+ACTIVE_ERRORS = tuple(sorted(INGRESS_REPLAY_ERRORS))
+
+
+def _waiting_sql(codes: tuple[str, ...]) -> str:
+    """Select untried, retryable or deferred rows, including deferrals that are not due yet."""
+    placeholders = ",".join("?" for _ in codes)
+    return f"(last_error_code IS NULL OR last_error_code IN ({placeholders}) OR last_error_code GLOB '{DEFERRED}*')"
+
+
+REPLAY_CANDIDATES = _waiting_sql(RETRIED)
+ACTIVE_ROWS = _waiting_sql(ACTIVE_ERRORS)
 
 
 def _kind(exc: BaseException) -> str:
@@ -119,9 +123,7 @@ def replayable(code: object, now: datetime) -> bool:
     (``VERSION_CONFLICT``) is taken by the next pass's ``resolve_conflicted_ingress``, which stores it under a new
     key, finds it final (``VERSION_CONFLICT:rekeyed``) or puts it off, so its wake is never in vain; counted blocked,
     a collision, and a given-up row returned to the rekey path, would wait for a pass something else started."""
-    if code is None or code in RETRIED or code == "VERSION_CONFLICT":
-        return True
-    return type(code) is str and code.startswith(DEFERRED) and deferred_until(code, now) is None
+    return waiting(code) and deferred_until(code, now) is None
 
 
 def given_up(code: object) -> bool:
@@ -130,9 +132,8 @@ def given_up(code: object) -> bool:
 
 
 def waiting(code: object) -> bool:
-    """Whether some pass will still store a row with this code: what a hook's record read counts as already said.  A
-    row given up is not."""
-    return code is None or code in INGRESS_REPLAY_ERRORS or (type(code) is str and code.startswith(DEFERRED))
+    """Whether a row still reserves replay capacity, including a deferred retry or pending rekey."""
+    return code is None or code in ACTIVE_ERRORS or (type(code) is str and code.startswith(DEFERRED))
 
 
 def taking_a_new_key(code: object) -> bool:

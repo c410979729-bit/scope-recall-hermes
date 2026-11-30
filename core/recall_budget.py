@@ -13,10 +13,33 @@ import math
 import re
 import unicodedata
 from collections import Counter
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from .retrieval import CandidateRef
+
+if TYPE_CHECKING:
+    from .retrieval import RetrievedObject, SearchLimits
 
 # Complete saturated host output, including the largest supported briefing,
 # entry guidance, private hints and localized timestamps. Uses the same estimator as release.
 DEFAULT_INJECTION_TOKEN_CAP = 12687
+
+
+@dataclass(frozen=True)
+class RerankedCandidate(CandidateRef):
+    """A candidate in a scored batch, carrying raw relevance for admission checks."""
+
+    rerank_score: float | None = None
+
+
+def rerank_fallback(candidate: CandidateRef) -> bool:
+    """Reserve the leading relevance tier for scored matches and explicit references."""
+    return (
+        isinstance(candidate, RerankedCandidate)
+        and candidate.source != "exact_ref"
+        and (candidate.rerank_score is None or candidate.rerank_score < 0.25)
+    )
 
 
 def release_reserve_seconds(
@@ -107,7 +130,9 @@ def _admitted(costs, order, limits, used):
     return taken, (count, units)
 
 
-def event_admission_order(ranked, limits):
+def event_admission_order(
+    ranked: list[tuple[CandidateRef, RetrievedObject]], limits: SearchLimits
+) -> list[tuple[CandidateRef, RetrievedObject]]:
     """Rank ordinary event runs by relevance per bounded size cost when admission must choose.
 
     Use a fixed reference quantum rather than the requested budget, so growing
@@ -124,6 +149,10 @@ def event_admission_order(ranked, limits):
     this with the request's effective limits; what retrieval kept always fits
     them, so the compiler keeps retrieval's order rather than re-deciding it.
     """
+    # A score from the model already compares the bounded candidate views.
+    # Keep that order while the caller checks whether each delivered body fits.
+    if any(isinstance(candidate, RerankedCandidate) for candidate, _ in ranked):
+        return ranked.copy()
     ordered, run = [], []
     used = (0, 0)
 

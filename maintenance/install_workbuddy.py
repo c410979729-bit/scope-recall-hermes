@@ -271,6 +271,12 @@ def _event_hooks(settings: dict[str, Any]) -> dict[str, Any] | None:
     return hooks
 
 
+def owns_scope_recall_hooks(settings: dict[str, Any], recognise: Callable[[list[str]], bool]) -> bool:
+    """Prove that existing Scope Recall hooks belong to one entry using their commands."""
+    hooks = [hook for _, hook in _every_hook(_event_hooks(settings) or {}) if _scope_recall(hook)]
+    return bool(hooks) and all(_is(hook, recognise) for hook in hooks)
+
+
 def with_hooks(
     settings: dict[str, Any], command: str, timeouts: Mapping[str, int], recognise: Callable[[list[str]], bool]
 ) -> dict[str, Any]:
@@ -332,25 +338,37 @@ def _servers(config: dict[str, Any]) -> dict[str, Any] | None:
     return servers
 
 
+def _server_owned(value: object, recognise: Callable[[object], bool], *, refuse_foreign: bool) -> bool:
+    owned = recognise(value)
+    if not owned and refuse_foreign:
+        raise InstallError(
+            f"WorkBuddy's {MCP_FILENAME} already has an MCP server named {SERVER_NAME} that is not "
+            "this entry's: take it out first"
+        )
+    return owned
+
+
 def with_server(config: dict[str, Any], server: dict[str, Any], recognise: Callable[[object], bool]) -> dict[str, Any]:
     """``config`` with ``server`` as the MCP server ``scope-recall``, every other server and key as it is, and the
     person's own settings on that server (``PERSON_SERVER_KEYS``) kept.  A server of that name ``recognise`` does not
     take for this install's is refused."""
     servers = _servers(config) or {}
     present = servers.get(SERVER_NAME)
-    if present is not None and not recognise(present):
-        raise InstallError(
-            f"WorkBuddy's {MCP_FILENAME} already has an MCP server named {SERVER_NAME} that is not "
-            "this entry's: take it out first"
-        )
+    if present is not None:
+        _server_owned(present, recognise, refuse_foreign=True)
     if isinstance(present, dict):
         server = {**server, **{key: copy.deepcopy(present[key]) for key in PERSON_SERVER_KEYS if key in present}}
     return {**copy.deepcopy(config), "mcpServers": {**copy.deepcopy(servers), SERVER_NAME: server}}
 
 
-def without_server(config: dict[str, Any], recognise: Callable[[object], bool]) -> dict[str, Any]:
+def without_server(
+    config: dict[str, Any], recognise: Callable[[object], bool], *, refuse_foreign: bool = False
+) -> dict[str, Any]:
+    """Remove only this entry's server, optionally rejecting an occupied foreign registration."""
     servers = _servers(config)
-    if not servers or SERVER_NAME not in servers or not recognise(servers[SERVER_NAME]):
+    if not servers or SERVER_NAME not in servers:
+        return config
+    if not _server_owned(servers[SERVER_NAME], recognise, refuse_foreign=refuse_foreign):
         return config
     result = copy.deepcopy(config)
     del result["mcpServers"][SERVER_NAME]

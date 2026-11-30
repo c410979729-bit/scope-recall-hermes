@@ -354,3 +354,266 @@ def test_overflow_refs_do_not_count_as_complete_answers(bench, kind):
         content="Excerpt: Orchard staging database port is 6543.",
     )
     assert bench.credits(item, (GOLD,), {"event-gold": GOLD}, {}) == frozenset()
+
+
+_LIVE_RECALL_CASES = (
+    (
+        "third-chat-status",
+        "codex",
+        "现在状态怎么样？",
+        (
+            ("human_direct", "现在状态怎么样？", False),
+            ("assistant_visible", "目前状态是部分可用，存在超时和不相关的历史记录。", False),
+            ("assistant_visible", "状态仍然不稳定，可能带回旧问句和其他项目内容。", False),
+            ("assistant_visible", "状态部分正常，当前还有超时，也会带来旧诊断。", False),
+        ),
+        0,
+    ),
+    (
+        "agents-and-agent-file",
+        "codex",
+        "各个 agent 还有没有 bug？",
+        (
+            ("human_direct", "把每个 agent 的 AGENTS.md 发给我。", False),
+            ("assistant_visible", "我已整理每个 agent 的 AGENTS.md，下面是给你的文件。", False),
+        ),
+        0,
+    ),
+    (
+        "resumed-antigravity",
+        "antigravity",
+        "进度如何了？",
+        (
+            ("human_direct", "进度如何了？", False),
+            ("assistant_visible", "进度到打包，正在验证，暂时还有问题。", False),
+            ("human_direct", "进度是不是已经跑完了？", False),
+        ),
+        12,
+    ),
+    (
+        "codex-other-project",
+        "codex",
+        "现在还有问题吗？",
+        (
+            ("human_direct", "现在微博工具的授权还有问题吗？", False),
+            ("assistant_visible", "现在还有问题，微博工具的草稿排序接口未装好。", False),
+            ("assistant_visible", "微博发布工具现在还有一个接口问题。", False),
+        ),
+        0,
+    ),
+    (
+        "native-error-quote",
+        "codex",
+        "查 UserPromptSubmit 的 TimeoutError 原文",
+        (
+            ("tool_observation", "UserPromptSubmit TimeoutError: calibration stream closed after 1600 ms", True),
+            ("assistant_visible", "先统计一下后台进展和超时情况，再看配置。", False),
+        ),
+        0,
+    ),
+    (
+        "delegation-takeover",
+        "codex",
+        "你去接手，他那边结束了，该删就删代码，重构也行",
+        (
+            ("human_direct", "你去接手，他那边结束了，该删就删代码，重构也行", False),
+            ("assistant_visible", "我已经梳理了模块并准备删除旧逻辑和重构代码。", False),
+            ("assistant_visible", "当前进展顺畅，代码删减和重构还在持续推进。", False),
+        ),
+        0,
+    ),
+)
+
+
+@pytest.mark.parametrize("case", _LIVE_RECALL_CASES, ids=[case[0] for case in _LIVE_RECALL_CASES])
+def test_redacted_live_recall_cases(bench, case, tmp_path):
+    """Score delivery of named originals alongside abstention on unsupported ambient prompts."""
+    from datetime import UTC, datetime, timedelta
+
+    from bench_world import Entry, Message, Question, World
+
+    name, host, text, records, turns = case
+    reads = frozenset({"test-shared-owner"})
+    (scope,) = reads
+    source = Entry("source", "Source", "codex", "test-owner", reads)
+    reader = Entry("reader", "Reader", host, "test-owner", reads)
+    stamp = datetime(2026, 1, 3, 12, tzinfo=UTC)
+    messages = [
+        Message(
+            str(index), source.id, scope, "old-chat", origin, content, (stamp + timedelta(seconds=index)).isoformat()
+        )
+        for index, (origin, content, _wanted) in enumerate(records)
+    ]
+    messages.extend(
+        Message(
+            f"local-{index}",
+            reader.id,
+            scope,
+            "active-chat",
+            "human_direct",
+            f"Keep the test lamp at temperature step {index} for the cyan sample.",
+            (stamp + timedelta(hours=2, seconds=index)).isoformat(),
+        )
+        for index in range(turns)
+    )
+    gold = tuple(str(index) for index, record in enumerate(records) if record[2])
+    negatives = tuple(("ambient", str(index)) for index, record in enumerate(records) if not record[2])
+    query = Question(name, "live_recall", name, "zh", reader.id, reads, text, gold, negatives, session="active-chat")
+    world = World(
+        "live_recall",
+        0,
+        1,
+        UTC,
+        (stamp + timedelta(days=1)).isoformat(),
+        (source, reader),
+        tuple(messages),
+        {},
+        (query,),
+    )
+    store = bench.BenchStore(world, tmp_path)
+    try:
+        # The named error must make it through the same compiler that builds the host packet.
+        # Include excerpts in the forbid check, since they enter the model as well.
+        packet = store.ask(query, "auto").packet
+        cited = set().union(*(store._carried(item) for item in packet["items"]))
+        cited.update(store.key_of.get(item["ref"], "?") for item in packet.get("excerpts", ()))
+        assert not cited.intersection(key for _, key in negatives), (name, sorted(cited))
+        assert set(gold) <= cited, (name, sorted(cited))
+        if not gold:
+            assert not packet["items"]
+    finally:
+        store.close()
+
+
+def test_live_recall_distilled_claims_and_project_isolation(bench, tmp_path):
+    """Verify speaker-owned preference lookup and mature-corpus matched self-information confirmation."""
+    from datetime import UTC, datetime, timedelta
+
+    from bench_world import Claim, Entry, Message, Question, World
+
+    reads = frozenset({"test-shared-owner"})
+    (scope,) = reads
+    source = Entry("source", "Source", "codex", "test-owner", reads)
+    reader = Entry("reader", "Reader", "hermes", "test-owner", reads)
+    stamp = datetime(2026, 1, 3, 12, tzinfo=UTC)
+
+    pref_text = "When traveling for conferences, I prefer a quiet high-floor corner hotel room."
+    messages = [
+        Message("pref-hotel", source.id, scope, "hotel-chat", "human_direct", pref_text, stamp.isoformat()),
+        Message(
+            "ack-fill",
+            source.id,
+            scope,
+            "other-chat",
+            "assistant_visible",
+            "Okay, I'll keep that in mind.",
+            (stamp + timedelta(seconds=1)).isoformat(),
+        ),
+        Message(
+            "bg-0",
+            source.id,
+            scope,
+            "work-chat",
+            "human_direct",
+            "继续完成下一步模块收敛。",
+            (stamp + timedelta(seconds=2)).isoformat(),
+        ),
+        Message(
+            "dpapi-impl",
+            source.id,
+            scope,
+            "work-chat",
+            "assistant_visible",
+            "原生 Windows DPAPI 令牌支持（`token_dpapi_entropy` 与统一 `read_token` 入口）已完成实现。",
+            (stamp + timedelta(seconds=3)).isoformat(),
+        ),
+        Message(
+            "ubiquity-noise",
+            source.id,
+            scope,
+            "noise-chat",
+            "assistant_visible",
+            "ScopeRecall 的旧日志里也有划算的缓存方案。",
+            (stamp + timedelta(seconds=4)).isoformat(),
+        ),
+    ]
+    for index in range(525):
+        day_offset = timedelta(days=1 if index >= 500 else 0, seconds=10 + index)
+        text = (
+            f"Routine ScopeRecall benchmark step {index} with 划算的 buffer calibration."
+            if index < 70
+            else f"Routine benchmark step {index} notes on amber sensor {index % 7}."
+        )
+        messages.append(
+            Message(
+                f"fill-{index}",
+                source.id,
+                scope,
+                f"fill-chat-{index // 10}",
+                "human_direct" if index % 2 == 0 else "assistant_visible",
+                text,
+                (stamp + day_offset).isoformat(),
+            )
+        )
+
+    q_pref = Question(
+        "live-distilled-pref",
+        "preference",
+        "live-distilled-pref",
+        "en",
+        reader.id,
+        reads,
+        "What kind of hotel room do I like?",
+        ("pref-hotel",),
+        (("ambient", "ack-fill"),),
+        session="active-chat",
+    )
+    q_ubiquity = Question(
+        "live-ubiquity-abstain",
+        "abstention",
+        "live-ubiquity-abstain",
+        "zh",
+        reader.id,
+        reads,
+        "ScopeRecall 的 ubiquity_ceiling 怎么计算的？",
+        (),
+        (("ambient", "ubiquity-noise"),),
+        session="active-chat",
+    )
+    q_dpapi = Question(
+        "live-compound-ident",
+        "single_fact",
+        "live-compound-ident",
+        "zh",
+        reader.id,
+        reads,
+        "Antigravity 的 token_dpapi_entropy 是干什么的？",
+        ("dpapi-impl",),
+        (("ambient", "ubiquity-noise"),),
+        session="active-chat",
+    )
+    world = World(
+        "live_recall",
+        0,
+        1,
+        UTC,
+        (stamp + timedelta(days=2)).isoformat(),
+        (source, reader),
+        tuple(messages),
+        {pref_text: (Claim("preference", "user", "preferred hotel room", "quiet high-floor corner hotel room"),)},
+        (q_pref, q_ubiquity, q_dpapi),
+    )
+    store = bench.BenchStore(world, tmp_path, vectors=False)
+    try:
+        pref_packet = store.ask(q_pref, "auto").packet
+        pref_cited = set().union(*(store._carried(item) for item in pref_packet["items"]))
+        assert "pref-hotel" in pref_cited and "ack-fill" not in pref_cited, pref_packet
+
+        ubiq_packet = store.ask(q_ubiquity, "auto").packet
+        assert not ubiq_packet["items"], ubiq_packet
+
+        dpapi_packet = store.ask(q_dpapi, "auto").packet
+        dpapi_cited = set().union(*(store._carried(item) for item in dpapi_packet["items"]))
+        assert "dpapi-impl" in dpapi_cited and "ubiquity-noise" not in dpapi_cited, dpapi_packet
+    finally:
+        store.close()

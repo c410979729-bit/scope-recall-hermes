@@ -24,11 +24,66 @@ the first occurrence wins, so the ranking already made that decision.
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Any, Iterable
 
 #: Gap emitted when copies were folded away.  Deliberately *not* the
 #: ``coverage_truncated`` vocabulary: nothing was cut, so coverage is intact.
 DUPLICATE_GAP_PREFIX = "duplicates_collapsed"
+_OAI_CITATION_OPEN = "<oai-mem-citation>"
+_OAI_CITATION_CLOSE = "</oai-mem-citation>"
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+#: Envelope keys allowed on host checklist/todo tool payloads whose transient status flips repeat the same list.
+_TODO_ENVELOPE_KEYS = frozenset(
+    {"todos", "summary", "count", "completed", "pending", "in_progress", "status", "success", "message"}
+)
+#: Per-item keys permitted in a status-only host checklist entry.
+_TODO_ITEM_KEYS = frozenset({"id", "content", "title", "status", "activeForm", "completed", "done"})
+
+
+def strip_trailing_oai_citations(message: str) -> str:
+    """Remove trailing block-level ``<oai-mem-citation>`` envelopes in O(N) without regex backtracking."""
+    text = message
+    while True:
+        trimmed = text.rstrip(" \t\r\n")
+        lower = trimmed.translate(_ASCII_LOWER)
+        if not lower.endswith(_OAI_CITATION_CLOSE):
+            return text
+        close_pos = len(trimmed) - len(_OAI_CITATION_CLOSE)
+        open_pos = lower.rfind(_OAI_CITATION_OPEN, 0, close_pos)
+        if open_pos < 0 or _OAI_CITATION_CLOSE in lower[open_pos + len(_OAI_CITATION_OPEN) : close_pos]:
+            return text
+        if open_pos > 0 and trimmed[open_pos - 1] not in "\r\n":
+            return text
+        text = trimmed[:open_pos].rstrip(" \t\r\n")
+
+
+def _todo_checklist_key(content: str) -> str | None:
+    """Return a status-invariant digest when ``content`` is a host checklist tool snapshot, else ``None``."""
+    stripped = content.lstrip()
+    if not stripped.startswith("{") or '"todos"' not in stripped or len(stripped) > 65536:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    if type(parsed) is not dict or not parsed.keys() <= _TODO_ENVELOPE_KEYS:
+        return None
+    todos = parsed.get("todos")
+    if type(todos) is not list or not todos:
+        return None
+    items: list[tuple[str, str]] = []
+    for entry in todos:
+        if type(entry) is not dict or not entry.keys() <= _TODO_ITEM_KEYS:
+            return None
+        label = entry.get("content") if isinstance(entry.get("content"), str) else entry.get("title")
+        if not isinstance(label, str) or not label.strip():
+            return None
+        raw_id = entry.get("id")
+        item_id = "" if raw_id is None else str(raw_id).strip()
+        items.append((item_id, label.strip()))
+    canonical = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    return "todo_checklist:" + hashlib.sha256(canonical.encode("utf-8", "replace")).hexdigest()
 
 
 def content_key(obj: Any) -> tuple[str, str]:
@@ -37,13 +92,22 @@ def content_key(obj: Any) -> tuple[str, str]:
     Kind is part of the key so a claim is never folded into an event that
     happens to quote it verbatim -- they carry different authority.
     Leading/trailing whitespace is stripped so dual-captured copies differing
-    only by a leading or trailing newline still fold together.
+    only by a leading or trailing newline still fold together.  Host checklist
+    tool observations carrying identical items across status transitions fold
+    to their highest-ranked snapshot.
     """
     kind = getattr(obj, "kind", "") or ""
     content = getattr(obj, "content", "") or ""
     if type(content) is not str:
         content = str(content)
-    body = hashlib.sha256(content.strip().encode("utf-8", "replace")).hexdigest()
+    if kind == "event" and getattr(obj, "origin", "") == "tool_observation":
+        checklist_key = _todo_checklist_key(content)
+        if checklist_key is not None:
+            return str(kind), checklist_key
+    normalized = content
+    if kind == "event" and getattr(obj, "origin", "") == "assistant_visible" and _OAI_CITATION_OPEN in content.lower():
+        normalized = strip_trailing_oai_citations(content)
+    body = hashlib.sha256(normalized.strip().encode("utf-8", "replace")).hexdigest()
     return str(kind), body
 
 

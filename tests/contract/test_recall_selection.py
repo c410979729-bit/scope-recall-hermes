@@ -11,6 +11,8 @@ from scope_recall.contracts import TrustedSourcePrincipal
 from scope_recall.core import CoreConfig, MemoryCore
 from scope_recall.core.background_context import background_candidates
 from scope_recall.core.recall import RetrievalPipeline
+from scope_recall.core.recall_budget import estimate_tokens
+from scope_recall.core.recall_gatekeeper import is_clue_applicability
 from scope_recall.core.recall_packet import render_recall_packet_context
 from scope_recall.core.retrieval import CandidateRef, RetrievedObject, SearchContext, SearchLimits
 
@@ -772,7 +774,13 @@ def test_restatement_with_additional_information_is_labelled(restatement_store, 
     assert "restatement_of" not in item, packet
     assert item["basis"] == "derived_summary", packet
     assert item["entries"] == [{"id": "entry-b", "name": "entry-b"}], packet
-    assert "银色" in item["content"]
+    if mode == "current":
+        assert "银色" in item["content"]
+    else:
+        assert is_clue_applicability(item["applicability"])
+        assert item["expandable"] is True
+        assert f'inspect("{repeat.ref}@1")' in item["content"]
+        assert item["evidence_refs"] == [f"{repeat.ref}@1"]
     rendered = render_recall_packet_context(packet, installation_id="TEST-installation", session_id="TEST-render")
     assert rendered.canonical_text and '"derived_summary"' in rendered.canonical_text
     assert '"restatement_of"' not in rendered.canonical_text
@@ -781,14 +789,29 @@ def test_restatement_with_additional_information_is_labelled(restatement_store, 
 
 @pytest.mark.parametrize("mode", ["auto", "current"])
 def test_unrelated_assistant_information_keeps_its_rank(restatement_store, mode):
-    packet, source, repeat = _restatement_packet(
+    packet, _, repeat = _restatement_packet(
         restatement_store,
         mode,
         "TEST-project 配色使用蓝色。",
-        "TEST-project 配色校验器的运行命令是 palette inspect，输出保存到 TEST-samples。",
+        "TEST-project 配色校验器记录了色板流程、环境信息、构建参数以及验收结果。"
+        "配色校验器的运行命令是 palette inspect，输出保存到 TEST-samples。"
+        + "报告附上逐项校验结果及原始色板说明。"
+        * 30,
     )
     item = next(item for item in packet["items"] if item["ref"] == repeat.ref)
-    assert item["basis"] == "observed"
+    assert item["evidence_refs"] == [f"{repeat.ref}@{repeat.revision}"]
+    if mode == "current":
+        assert item["basis"] == "observed"
+        assert item["content"] == repeat.event["content"]
+    else:
+        assert packet["status"] == "partial"
+        assert is_clue_applicability(item["applicability"])
+        assert item["basis"] == "derived_summary" and item["expandable"] is True
+        instruction, provenance, excerpt = item["content"].split("] ", 2)
+        assert f'inspect("{repeat.ref}@{repeat.revision}")' in instruction
+        assert "entry-b" in provenance
+        assert excerpt and estimate_tokens(excerpt) <= 30
+        assert repeat.event["content"] not in item["content"]
 
 
 @pytest.mark.parametrize("mode", ["auto", "current"])

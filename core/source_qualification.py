@@ -165,6 +165,7 @@ _FIRST_PERSON = re.compile(r"\bI\b|\bmy\b|我", re.I)
 #: A line of three or more backticks or tildes, which opens or closes a fenced block of pasted text (Markdown), with
 #: whatever follows it on the line.
 FENCE = re.compile(r"(?m)^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+_PASTED_TAG_NAMES = ("pasted_content", "pasted-text")
 #: A speaker's own framing at the head of a clause, after a list marker too (老实说，一般来说，我跟你说，"That said,"):
 #: what follows it is their own words.  After a name it is someone else's again: 张三跟你说，…, "a message that
 #: said, …".
@@ -267,10 +268,72 @@ def _everyday_self_report(content, left, occurrence):
     )
 
 
+def _iter_pasted_tags(text: str):
+    """Yield ``(start, end, closing)`` spans for host ``<pasted_content>`` / ``<pasted-text>`` tags."""
+    folded = text.lower()
+    pos = 0
+    while (lt := folded.find("<", pos)) != -1:
+        after = lt + 1
+        closing = folded.startswith("/", after)
+        name_at = after + 1 if closing else after
+        matched = next((name for name in _PASTED_TAG_NAMES if folded.startswith(name, name_at)), None)
+        if matched is not None:
+            tail = name_at + len(matched)
+            boundary = tail == len(folded) or not (folded[tail].isalnum() or folded[tail] == "_")
+            gt = text.find(">", tail)
+            nl = text.find("\n", tail)
+            if boundary and gt != -1 and (nl == -1 or gt < nl):
+                yield lt, gt + 1, closing
+                pos = gt + 1
+                continue
+        pos = after
+
+
+iter_pasted_tags = _iter_pasted_tags
+
+
+def _outside_pasted_tags(before: str) -> tuple[bool, str]:
+    """Return whether a host ``<pasted_content>`` block stays open, plus ``before`` without closed blocks."""
+    if "<" not in before:
+        return False, before
+    kept: list[str] = []
+    depth = 0
+    start = 0
+    for tag_start, tag_end, closing in _iter_pasted_tags(before):
+        if not closing:
+            if depth == 0:
+                kept.append(before[start:tag_start])
+                kept.append("\n")
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+            if depth == 0:
+                start = tag_end
+    if depth == 0:
+        kept.append(before[start:])
+    return depth > 0, "".join(kept)
+
+
+def outside_host_paste(content: str) -> str:
+    """Return authored framing, keeping text on either side of a pasted document separate."""
+    return _outside_pasted_tags(content)[1]
+
+
+def in_host_pasted_block(content: str, start: int, end: int | None = None) -> bool:
+    """Whether the span ``[start, end)`` lies inside or wraps a host ``<pasted_content>`` / ``<pasted-text>`` block."""
+    if start < 0 or "<" not in content:
+        return False
+    if _outside_pasted_tags(content[:start])[0]:
+        return True
+    stop = start if end is None else max(start, end)
+    return any(tag_start >= start and tag_end <= stop for tag_start, tag_end, _ in _iter_pasted_tags(content))
+
+
 def _outside_fences(before: str) -> tuple[bool, str]:
-    """Whether a fenced block is open at the end of ``before``, and ``before`` without the blocks in it.  A block
-    opens on a line of three or more backticks or tildes, and closes only on a line of the same character, at least
-    as long, with nothing after it (CommonMark): inside a tilde block a backtick line is text."""
+    """Whether a fenced or host-pasted block is open at the end of ``before``, and ``before`` without the blocks in it.
+    A Markdown block opens on a line of three or more backticks or tildes, and closes only on a line of the same
+    character, at least as long, with nothing after it (CommonMark): inside a tilde block a backtick line is text."""
+    pasted_open, before = _outside_pasted_tags(before)
     kept, opened, start = [], None, 0
     for match in FENCE.finditer(before):
         marks, rest = match.group(1), match.group(2)
@@ -282,7 +345,7 @@ def _outside_fences(before: str) -> tuple[bool, str]:
             opened, start = None, match.end()
     if opened is None:
         kept.append(before[start:])
-    return opened is not None, "".join(kept)
+    return pasted_open or (opened is not None), "".join(kept)
 
 
 #: The mark that closes each opening quotation mark; straight marks do both.
@@ -464,6 +527,18 @@ def _pasted_at(content: str, position: int) -> bool:
     return quoted_at(content, position) or _SPEAKER_LABEL.search(_outside_fences(content[:position])[1]) is not None
 
 
+def _span_self_enclosed_or_pasted(span_text: str) -> bool:
+    """Detect fenced, host-pasted, blockquoted, speaker-labelled or wholly quoted spans without first-person tokens."""
+    if FENCE.search(span_text) is not None or any(True for _ in _iter_pasted_tags(span_text)):
+        return True
+    if any(line.lstrip().startswith(">") for line in span_text.splitlines()):
+        return True
+    stripped = span_text.strip()
+    if _SPEAKER_LABEL.match(stripped) is not None:
+        return True
+    return len(stripped) >= 2 and stripped[0] in _CLOSING_MARK and stripped[-1] == _CLOSING_MARK[stripped[0]]
+
+
 def in_pasted_text(content: str, quote: str, *, start: int | None = None, end: int | None = None) -> bool:
     """Whether a first person in the quoted words stands in text the owner pasted rather than said, judged in the
     whole message: after a line opening with a speaker's label (``_SPEAKER_LABEL``), inside a fenced block, inside a
@@ -474,7 +549,9 @@ def in_pasted_text(content: str, quote: str, *, start: int | None = None, end: i
     stop = end if end is not None else at + len(quote)
     if at < 0:
         return False
-    persons = [match.start() for match in _FIRST_PERSON.finditer(content, at, stop)] or [at]
+    persons = [match.start() for match in _FIRST_PERSON.finditer(content, at, stop)]
+    if not persons:
+        return _pasted_at(content, at) or _span_self_enclosed_or_pasted(content[at:stop])
     return any(_pasted_at(content, position) for position in persons)
 
 
@@ -487,15 +564,58 @@ def _after_a_label(content: str) -> bool:
     return label is not None and _FIRST_PERSON.search(content, label.end()) is not None
 
 
-def self_report_bound(content, value_text, *, kind=None):
+def _match_opening_preference_end(content: str) -> int | None:
+    """Return value offset for a subjectless leading Chinese preference clause, or ``None``."""
+    idx = len(content) - len(content.lstrip())
+    for adverb in ("平时", "通常", "一向", "向来", "更"):
+        if content.startswith(adverb, idx):
+            idx += len(adverb)
+            while idx < len(content) and content[idx].isspace():
+                idx += 1
+            break
+    verb = next((candidate for candidate in ("习惯", "偏好") if content.startswith(candidate, idx)), None)
+    if verb is None:
+        return None
+    idx += len(verb)
+    if content.startswith(("使用", "选择"), idx):
+        idx += 2
+    elif content.startswith("用", idx) and not content.startswith("用法", idx):
+        idx += 1
+    else:
+        return None
+    while idx < len(content) and content[idx] in " \t":
+        idx += 1
+    return idx
+
+
+def _opening_preference_value(content, value_text, bounds: tuple[int, int]) -> bool:
+    """Identify a standalone opening preference whose complete value lies in the cited span."""
+    start = _match_opening_preference_end(content)
+    if start is None:
+        return False
+    end = start + len(value_text)
+    if not bounds[0] <= start < end <= bounds[1] or not content.startswith(value_text, start):
+        return False
+    # A partial value must not cut a relative clause or leave a qualifier outside the evidence.
+    tail = content[end:].lstrip(" \t")
+    if tail and CLAUSE_BREAK.match(tail) is None:
+        return False
+    _, sentence_end = sentence_bounds(content, start, end)
+    return not content[sentence_end:].strip()
+
+
+def self_report_bound(content, value_text, *, kind=None, opening_evidence: tuple[int, int] | None = None):
     """Bind singular self-report to the value's clause, never to a third party.
 
     This deliberately does not equate a team, a possessive third-party noun,
-    or a quoted first-person sentence with the current user.
+    or a quoted first-person sentence with the current user. Positioned evidence from the full source also
+    allows a self-report that begins with a preference verb and omits its subject.
     """
     unframed = _OWN_FRAMING.sub("", content)
     if not value_text or _REPORTED_SELF.search(unframed) or _after_a_label(unframed):
         return False
+    if opening_evidence is not None:
+        return kind == "preference" and _opening_preference_value(content, value_text, opening_evidence)
     for occurrence in literal_spans(content, value_text):
         before = list(CLAUSE_BREAK.finditer(content, 0, occurrence.start()))
         left = before[-1].end() if before else 0

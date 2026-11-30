@@ -67,6 +67,7 @@ from .schema import (
     upgrade_1132,
     upgrade_1133,
     upgrade_1134,
+    upgrade_1135,
 )
 from .source_records import clear_body_scan_receipts
 from .store_upgrade import UPGRADE_LOCK, recover_upgrade_snapshot, upgrade_in_progress, upgrade_store
@@ -119,6 +120,7 @@ SCHEMA_MIGRATIONS = dict(
             upgrade_1132,
             upgrade_1133,
             upgrade_1134,
+            upgrade_1135,
         ),
         strict=True,
     )

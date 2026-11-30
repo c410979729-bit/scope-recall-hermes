@@ -45,10 +45,67 @@ def normalize_fact_component(
 
 _WORD_RE = re.compile(r"[^\W_]+")
 
+_FUNCTIONAL_PREDICATES = {
+    "公网IP": ("公网IP", "IP地址", "IP", "public IP", "IP address", "public IP address"),
+    "所在机房": ("所在机房", "机房", "datacenter", "data center"),
+    "所在地区": ("所在地区", "地区", "区域", "region"),
+    "当前版本": ("当前版本", "运行版本", "已安装版本", "版本", "current version", "running version", "version"),
+    "运行状态": ("运行状态", "服务状态", "运行状况", "running status", "runtime status", "service status"),
+}
+_MEMBER_PREDICATES = frozenset(
+    {
+        "拥有",
+        "名下有",
+        "包含",
+        "包括",
+        "开放端口",
+        "支持",
+        "成员",
+        "安装了",
+        "owns",
+        "contains",
+        "includes",
+        "open port",
+        "open ports",
+        "supports",
+        "member",
+        "members",
+        "installed",
+    }
+)
+FACT_REPLACEMENT = re.compile(r"改为|改成|换成|更新为|迁移到|切换为|\b(?:changed|updated|switched|moved)\s+to\b", re.I)
+
 
 def _words(label: Any) -> list[str]:
     """A label's runs of letters and digits, case and width folded."""
     return _WORD_RE.findall(unicodedata.normalize("NFKC", str(label or "")).casefold())
+
+
+_FUNCTIONAL_LABELS = {
+    "".join(_words(prefix + label)): canonical
+    for canonical, labels in _FUNCTIONAL_PREDICATES.items()
+    for label in labels
+    for prefix in ("", "当前", "目前", "现", "current ")
+}
+_MEMBER_LABELS = {"".join(_words(label)): label for label in _MEMBER_PREDICATES}
+
+
+def functional_predicate(predicate: Any) -> str | None:
+    """Read a known single-valued label, including a current or transition wrapper."""
+    label = FACT_REPLACEMENT.sub("", unicodedata.normalize("NFKC", str(predicate or "")))
+    return _FUNCTIONAL_LABELS.get("".join(_words(label)))
+
+
+def functional_predicate_labels(predicate: Any) -> tuple[str, ...]:
+    """Return literal alternative labels for the same functional attribute."""
+    canonical = functional_predicate(predicate)
+    return _FUNCTIONAL_PREDICATES.get(canonical, ()) if canonical is not None else ()
+
+
+def member_predicate(predicate: Any) -> str | None:
+    """Identify an additive relation even when its label mentions a transition."""
+    label = FACT_REPLACEMENT.sub("", unicodedata.normalize("NFKC", str(predicate or "")))
+    return _MEMBER_LABELS.get("".join(_words(label)))
 
 
 def fact_frame(subject: Any, predicate: Any) -> str:
@@ -57,8 +114,7 @@ def fact_frame(subject: Any, predicate: Any) -> str:
     An extraction model writes these labels afresh for every message, so one slot comes back as "launch date" and
     "launch_date", divided as ("Atlas beta", "launch date") and ("Atlas", "beta launch date"), or with the words that
     open the relation also closing the subject, ("Atlas beta launch", "launch date"); those words are read once.
-    Equal frames only nominate claims for a same-slot judgement (``claims.slot_reading``).  A frame is never a stored
-    identity: ``claims.claim_slot`` keeps the labels as written.
+    Equal frames only nominate claims for a same-slot judgement (``claims.slot_reading``).
 
     Labels undergo Unicode NFKC then casefold; runs of letters and digits are concatenated. Non-segmented scripts
     are not tokenized by language: overlap removal compares complete runs, never substrings within a run.
@@ -124,7 +180,7 @@ class FactIdentity:
     value_fingerprint: str
 
     @classmethod
-    def from_parts(cls, subject: Any, predicate: Any, value: Any) -> "FactIdentity":
+    def from_parts(cls, subject: Any, predicate: Any, value: Any) -> FactIdentity:
         subject, predicate, value = _subject(subject), _predicate(predicate), _value(value)
         return cls(
             subject=subject,

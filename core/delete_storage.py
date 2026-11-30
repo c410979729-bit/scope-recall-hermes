@@ -7,6 +7,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 from ..contracts import ContractError
 from . import lexical_index, lineage
@@ -406,6 +407,59 @@ class Deletions:
             ).rowcount
         return requeued
 
+    @staticmethod
+    def _purge_capture_staging(conn, partitions, digests, groups, forgotten_texts, versions) -> None:
+        """Purge matching deleted captures from disk staging alongside ``capture_inbox``."""
+        db_file = next(
+            (row[2] for row in conn.execute("PRAGMA database_list").fetchall() if row[1] == "main" and row[2]),
+            "",
+        )
+        if not db_file or db_file == ":memory:":
+            return
+        # Lazy import relies on capture_staging having no edge back to delete_storage.
+        from . import capture_staging
+
+        storedir = Path(db_file).parent
+        frozen_digests = frozenset(digests)
+        frozen_groups = frozenset(groups)
+        frozen_versions = frozenset(versions)
+        for scope, project, branch in partitions:
+            capture_staging.purge_matching(
+                storedir,
+                (scope,),
+                project,
+                branch,
+                lambda payload_json: holds(
+                    payload_json,
+                    frozen_digests,
+                    frozen_groups,
+                    forgotten_texts(),
+                    rekeyed=False,
+                    versions=frozen_versions,
+                ),
+            )
+
+    @classmethod
+    def _purge_pending_captures(cls, conn, targets, digests, groups, forgotten_texts, versions) -> None:
+        partitions = {(t.scope_id, t.project_id, t.branch_id) for t in targets}
+        for scope, project, branch in partitions:
+            for token, code in conn.execute(
+                "SELECT token,last_error_code FROM capture_inbox WHERE scope_id=? AND project_id IS ? AND branch_id IS ?",
+                (scope, project, branch),
+            ).fetchall():
+                # One payload at a time: the inbox holds up to 64 MB.
+                if holds(
+                    conn.execute("SELECT payload_json FROM capture_inbox WHERE token=?", (token,)).fetchone()[0],
+                    frozenset(digests),
+                    frozenset(groups),
+                    forgotten_texts(),
+                    rekeyed=taking_a_new_key(code),
+                    versions=frozenset(versions),
+                ):
+                    conn.execute("DELETE FROM capture_inbox WHERE token=?", (token,))
+        if partitions:
+            cls._purge_capture_staging(conn, partitions, digests, groups, forgotten_texts, versions)
+
     def apply_blocks(self, op, targets, *, delete: bool, now: str | None = None):
         conn = self._tx._check(write=True)
         if now is None:
@@ -458,21 +512,8 @@ class Deletions:
                 )
             return texts[0]
 
-        for scope, project, branch in {(t.scope_id, t.project_id, t.branch_id) for t in targets} if delete else ():
-            for token, code in conn.execute(
-                "SELECT token,last_error_code FROM capture_inbox WHERE scope_id=? AND project_id IS ? AND branch_id IS ?",
-                (scope, project, branch),
-            ).fetchall():
-                # One payload at a time: the inbox holds up to 64 MB.
-                if holds(
-                    conn.execute("SELECT payload_json FROM capture_inbox WHERE token=?", (token,)).fetchone()[0],
-                    frozenset(digests),
-                    frozenset(groups),
-                    forgotten_texts(),
-                    rekeyed=taking_a_new_key(code),
-                    versions=frozenset(versions),
-                ):
-                    conn.execute("DELETE FROM capture_inbox WHERE token=?", (token,))
+        if delete:
+            self._purge_pending_captures(conn, targets, digests, groups, forgotten_texts, versions)
         for target in targets:
             if delete and target.kind == "claim":
                 lexical_index.forget_claim(conn, target.ref)

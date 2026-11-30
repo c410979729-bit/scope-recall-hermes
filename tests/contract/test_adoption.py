@@ -85,6 +85,16 @@ def publish(core, ctx, adoption):
         return publish_adoption(tx, adoption, now=core.clock.utc_now())
 
 
+def mark_important(core, ctx, item):
+    """Make an adopted decision eligible for the opening brief."""
+    from scope_recall.core.management import MemoryManagement
+    from scope_recall.core.restore import InstallationMaintenance
+
+    MemoryManagement(core, InstallationMaintenance(ctx)).importance(
+        item.ref, expected_revision=item.revision, importance=4
+    )
+
+
 def test_paused_entry_rejects_direct_adoption_publication(app):
     from scope_recall.contracts import ContractError
     from scope_recall.core.management import MemoryManagement
@@ -105,6 +115,7 @@ def test_adopted_decision_in_brief_names_owner_adoption(app):
     owner = capture(core, ctx, "好，就用方案二")
     rows, _calls = prepared(core, ctx, owner)
     item = publish(core, ctx, rows[0])
+    mark_important(core, ctx, item)
     brief = core.session_brief(replace(ctx, session_id="TEST-next"))
     assert item.ref in brief["text"]
     assert "owner adopted assistant proposal" in brief["text"]
@@ -513,6 +524,7 @@ def test_adopted_brief_keeps_its_category_in_recall_history(app):
     owner = capture(core, ctx, "好，就用方案二")
     rows, _calls = prepared(core, ctx, owner)
     item = publish(core, ctx, rows[0])
+    mark_important(core, ctx, item)
     reader = replace(ctx, session_id="TEST-adopted-brief-history")
     assert item.ref in core.session_brief(reader, deliver=True)["text"]
     history = MemoryManagement(core, InstallationMaintenance(ctx)).recalls(session=reader.session_id)

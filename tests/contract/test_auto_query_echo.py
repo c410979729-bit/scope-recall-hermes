@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 from scope_recall.contracts import ContractError
 from scope_recall.core import CoreConfig, MemoryCore
+from scope_recall.core.recall_gatekeeper import is_clue_applicability
 
 from tests.contract.test_claims import Clock, capture
 from tests.store_clock import metered_store as metered_store
@@ -158,26 +159,30 @@ def test_automatic_recall_leaves_out_what_the_model_still_holds(app):
     core, ctx = app
     before, after, elsewhere = _session_facts(core, ctx)
     query = "P249 QX-17 KZ-42 VX-9 都是哪台机器？"
-    said = {source.event["content"] for source in (before, after, elsewhere)}
-
     unknown = core.recall_packet(ctx, recall_request(query=query, request_id="TEST-p249-0"), deadline_seconds=5)
-    assert _contents(unknown) >= said, "without the host's word every one is recalled, as before"
+    assert {before.event["content"], after.event["content"]} <= _contents(unknown)
     compacted = core.recall_packet(
         ctx,
         recall_request(query=query, request_id="TEST-p249-1"),
         deadline_seconds=5,
         in_context_since="2026-09-01T11:00:00+00:00",
     )
-    assert _contents(compacted) >= said - {after.event["content"]}, compacted
-    assert after.event["content"] not in _contents(compacted), "said since the compaction: the model has it"
+    assert before.event["content"] in _contents(compacted)
+    assert after.ref not in {item["ref"] for item in compacted["items"]}
     whole = core.recall_packet(
         ctx,
         recall_request(query=query, request_id="TEST-p249-2"),
         deadline_seconds=5,
         in_context_since="2026-09-01T09:00:00Z",
     )
-    assert elsewhere.event["content"] in _contents(whole), "another session's is never the model's"
-    assert not _contents(whole) & {before.event["content"], after.event["content"]}, whole
+    assert not {before.ref, after.ref}.intersection(item["ref"] for item in whole["items"]), whole
+    for packet in (unknown, compacted, whole):
+        clue = next(item for item in packet["items"] if item["ref"] == elsewhere.ref)
+        assert is_clue_applicability(clue["applicability"])
+        assert clue["expandable"] is True and clue["basis"] == "derived_summary"
+        assert clue["evidence_refs"] == [f"{elsewhere.ref}@1"]
+        assert f'inspect("{elsewhere.ref}@1")' in clue["content"]
+    assert whole["status"] == "partial"
     # Asked for, it is answered: only automatic recall leaves anything out.
     for mode in ("current", "history"):
         explicit = core.recall_packet(
@@ -239,6 +244,7 @@ def test_what_the_model_holds_still_leads_to_what_is_related_to_it(app, monkeypa
     }
     stands_on = {"event-held": "event-held", "claim-held": "event-held", "claim-old": "event-old"}
     stands_on["claim-other"] = "event-other"
+    expanded = []
 
     class Source:
         def __init__(self, ref):
@@ -259,6 +265,7 @@ def test_what_the_model_holds_still_leads_to_what_is_related_to_it(app, monkeypa
             return RetrievedObject(candidate.ref, 1, kind, content, "human_direct", "current", "", evidence, "x", True)
 
         def related(self, tx, candidate, *, limit):
+            expanded.append(candidate.ref)
             return tuple(
                 CandidateRef("claim", ref, 1, "relation", rank=index)
                 for index, ref in enumerate(self.links.get(candidate.ref, ()), 1)
@@ -277,8 +284,10 @@ def test_what_the_model_holds_still_leads_to_what_is_related_to_it(app, monkeypa
     seed = CandidateRef("event", "event-held", 1, "lexical", fusion_score=0.9)
     pipeline._hydrate_all(Tx(), hydrated, (seed,), search, [], aside=aside)
     assert hydrated == [] and aside.held == [seed], "held, not delivered"
-    pipeline._hydrate_related(Tx(), search, hydrated, [], held=tuple(aside.held))
+    other_held = tuple(CandidateRef("event", f"event-held-{i}", 1, "lexical") for i in range(5))
+    pipeline._hydrate_related(Tx(), search, hydrated, [], held=(*aside.held, *other_held))
     assert sorted(candidate.ref for candidate, _obj in hydrated) == ["claim-old", "claim-other"]
+    assert len({seed.ref, *(root.ref for root in other_held)}.intersection(expanded)) == 4
 
 
 def test_hits_too_large_for_any_packet_cannot_leave_only_background(tmp_path):

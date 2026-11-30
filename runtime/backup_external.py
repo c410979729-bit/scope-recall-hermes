@@ -52,6 +52,7 @@ def reject_credential_overlap(
         credentials.append(Path(client["token_file"]).resolve())
         roots.append(Path(client["state_dir"]) / "spool")
     roots.extend(directory / "kept-captures" for directory in directories)
+    roots.extend(directory / "capture-staging" for directory in directories)
     copied = [path for root in roots if root.is_dir() for path in real_files(safe_path(root, must_exist=True))]
     copied.extend(path for directory in directories if (path := budget_ledger_source(directory)[0]) is not None)
     copied.extend([*configs, data / "memory.sqlite3"])

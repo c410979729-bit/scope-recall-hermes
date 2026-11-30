@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ..contracts import ContractError, proposal_value_in_evidence, validate_evidence_positions
+from ..contracts import ContractError, proposal_normalized_value_in_evidence, validate_evidence_positions
 from .adoption_dedup import is_bound_duplicate
 from .adoption_schedule import schedule_adoptions
 from .candidate_lifecycle import CandidateSnapshot, candidate_model_subject
@@ -115,7 +115,7 @@ def consolidation_messages(
     if len(set(refs)) != len(refs):
         raise ContractError("INPUT_INVALID", "consolidation_duplicates")
     records = []
-    for ref, source in zip(refs, sources):
+    for ref, source in zip(refs, sources, strict=True):
         record = dict(
             ref=ref,
             source_ref=source.ref,
@@ -137,7 +137,7 @@ def consolidation_messages(
             record["source_principal"] = principal
         records.append(record)
     chunked = False
-    for record, source in zip(records, sources):
+    for record, source in zip(records, sources, strict=True):
         window = getattr(source, "consolidation_window", None)
         if window is not None:
             chunked = True
@@ -451,7 +451,10 @@ def _unproven_model_claim(proposal, contents) -> bool:
             # A paraphrase, an uncertain judgement or a capability failure
             # still follows Core's existing qualification and candidate rules.
             return False
-    return not proposal_value_in_evidence(proposal, (span["quote"] for span in proposal["evidence_spans"]))
+    # Admission already checked literal boundaries in the full cited sources.
+    # Quotes are slices and may end inside a token, so use them only for the
+    # normalized whole-value fallback when no semantic verdict is available.
+    return not proposal_normalized_value_in_evidence(proposal, (span["quote"] for span in proposal["evidence_spans"]))
 
 
 def accept_consolidation(

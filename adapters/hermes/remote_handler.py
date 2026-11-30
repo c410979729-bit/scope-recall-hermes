@@ -17,7 +17,13 @@ from starlette.concurrency import run_in_threadpool
 
 from ..clients.config import load_server_entry
 from ..clients.hermes_queue import encode
-from .identity import HermesIdentityError, SessionUnbound, bind_hermes_identity, switch_hermes_identity
+from .identity import (
+    HermesIdentityError,
+    LocalSurfaceUnapproved,
+    SessionUnbound,
+    bind_hermes_identity,
+    switch_hermes_identity,
+)
 from .provider import ScopeRecallHermesAdapter
 from .remote_wire import MAX_FACT_BYTES, META_KEY, METHODS, READ_TOOLS, facts
 from .tool_surface import tool_schemas
@@ -155,32 +161,50 @@ def bound_adapter(home: Path, payload: dict, *, replay: bool = True):
         adapter.shutdown()
 
 
-def handle_hook(home: Path, body: dict) -> dict:
+def _unprincipaled_error(exc: BaseException) -> bool:
+    return isinstance(exc, (SessionUnbound, LocalSurfaceUnapproved)) or (
+        isinstance(exc, HermesIdentityError) and "user principal required" in str(exc)
+    )
+
+
+def _unprincipaled_identity(home: Path, payload: dict):
+    """Bind the remote route, settling userless non-CLI sessions as ungranted without masking store errors."""
+    try:
+        return _identity(home, payload)
+    except (SessionUnbound, LocalSurfaceUnapproved, HermesIdentityError) as exc:
+        if _unprincipaled_error(exc):
+            return None
+        raise
+
+
+def handle_hook(home: Path, body: dict, *, hook_started_at: float | None = None) -> dict:
     """Capture or recall with native Hermes rules; ungranted chats settle without blocking the spool."""
     payload = checked_payload(body.get("payload"))
-    try:
-        identity = _identity(home, payload)
-    except SessionUnbound:
-        return _refusal()
-    if not identity.runtime_audience.allowed_scope_ids:
+    identity = _unprincipaled_identity(home, payload)
+    if identity is None or not identity.runtime_audience.allowed_scope_ids:
         return _refusal()
     read = payload.get("read")
-    with bound_adapter(home, payload, replay=not isinstance(read, dict)) as adapter:
-        if adapter._unbound_session or not adapter._require_identity().runtime_audience.allowed_scope_ids:
+    try:
+        with bound_adapter(home, payload, replay=not isinstance(read, dict)) as adapter:
+            if adapter._unbound_session or not adapter._require_identity().runtime_audience.allowed_scope_ids:
+                return _refusal()
+            context = adapter.prefetch(**facts(read), hook_started_at=hook_started_at) if isinstance(read, dict) else ""
+            return {
+                "context": context,
+                "result": {},
+                "retry": bool(adapter._retry.pending_identities()),
+                "reason": "hermes",
+                "through": None,
+                "source_fence": {
+                    "refs": list(adapter._current_source_refs),
+                    "overflow": adapter._current_source_refs_overflow,
+                },
+                "private_rules": core_private(adapter, [])["private_rules"],
+            }
+    except (SessionUnbound, LocalSurfaceUnapproved, HermesIdentityError) as exc:
+        if _unprincipaled_error(exc):
             return _refusal()
-        context = adapter.prefetch(**facts(read)) if isinstance(read, dict) else ""
-        return {
-            "context": context,
-            "result": {},
-            "retry": bool(adapter._retry.pending_identities()),
-            "reason": "hermes",
-            "through": None,
-            "source_fence": {
-                "refs": list(adapter._current_source_refs),
-                "overflow": adapter._current_source_refs_overflow,
-            },
-            "private_rules": core_private(adapter, [])["private_rules"],
-        }
+        raise
 
 
 def core_private(adapter, times: list) -> dict:
@@ -199,11 +223,8 @@ def _decisions(core, identity, times: list) -> tuple[list, dict]:
 def check_private(home: Path, body: dict) -> dict:
     """Check event times and each historical row's original time without receiving its content."""
     payload = checked_payload(body.get("hermes"))
-    try:
-        identity = _identity(home, payload)
-    except SessionUnbound:
-        return _refusal()
-    if not identity.runtime_audience.allowed_scope_ids:
+    identity = _unprincipaled_identity(home, payload)
+    if identity is None or not identity.runtime_audience.allowed_scope_ids:
         return _refusal()
     core = MemoryCore(CoreConfig(identity.binding))
     original = identity
@@ -211,7 +232,12 @@ def check_private(home: Path, body: dict) -> dict:
     for event in payload.get("events", []):
         if event["method"] == "on_session_switch":
             values = event["values"]
-            identity = switch_hermes_identity(identity, values["new_session_id"], **facts(values, binding=True))
+            try:
+                identity = switch_hermes_identity(identity, values["new_session_id"], **facts(values, binding=True))
+            except (SessionUnbound, LocalSurfaceUnapproved, HermesIdentityError) as exc:
+                if _unprincipaled_error(exc):
+                    return _refusal()
+                raise
         if not identity.runtime_audience.allowed_scope_ids:
             return _refusal()
         context = identity.trusted_context(session_id=event["values"].get("session_id") or identity.session_id)

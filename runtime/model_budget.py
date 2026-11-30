@@ -8,7 +8,7 @@ import os
 import sqlite3
 import time
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -16,7 +16,7 @@ from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
-from typing import Mapping, TypedDict
+from typing import TypedDict
 from weakref import finalize
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -318,10 +318,9 @@ def _set_ledger_timeout(db: sqlite3.Connection, deadline: float | None) -> None:
 
 @contextmanager
 def _ledger_progress(db: sqlite3.Connection, deadline: float | None) -> Iterator[None]:
-    """Interrupt bounded reconciliation inside SQLite, including DELETE and index creation.
+    """Interrupt ledger statements at the caller's deadline.
 
-    The connection owner installs this callback only for reconciliation. SQLite checks between VM instructions;
-    a single running user function cannot be preempted. Python work retains its own batch checkpoints.
+    SQLite checks between VM instructions. Python work retains its own batch checkpoints.
     """
     if deadline is None:
         yield
@@ -590,9 +589,9 @@ class AuxiliaryBudgetLedger:
         self.policy = policy
         self.covered_historical_breaches = tuple(dict(entry) for entry in covered_historical_breaches)
 
-    def provider_hold_until(self, model: str) -> float | None:
-        """The hold on ``model`` in this ledger; see the module function."""
-        return provider_hold_until(self.path, model)
+    def provider_hold_until(self, model: str, *, deadline: float | None = None) -> float | None:
+        """Read a provider hold, optionally under an absolute monotonic deadline."""
+        return provider_hold_until(self.path, model, deadline=deadline)
 
     def _connect_rw(self, *, deadline: float | None = None) -> sqlite3.Connection:
         if not self.path.is_file():
@@ -664,35 +663,38 @@ class AuxiliaryBudgetLedger:
         timeout_seconds: float | None = None,
     ) -> int:
         """Commit a reservation row before any network call; refuse when a cap would be crossed."""
+        deadline = None if timeout_seconds is None else time.monotonic() + float(timeout_seconds)
         pricing = self._pricing_for_request(model, body, reserved_input, reserved_output)
         amount = pricing.charge_micro_usd(reserved_input, reserved_output)
-        deadline = None if timeout_seconds is None else time.monotonic() + float(timeout_seconds)
+        body_sha256 = hashlib.sha256(body).hexdigest()
         _await_ledger_lock(deadline)
         with self._write_transaction(deadline=deadline) as db:
             db.row_factory = sqlite3.Row
             zones = prepare_budget_totals(db, self.policy, deadline=deadline)
-            _set_ledger_timeout(db, deadline)
-            started_ns = time.time_ns()
-            self._assert_headroom(db, model, amount, reserved_input, reserved_output, started_ns)
-            request_id = db.execute(
-                "INSERT INTO requests(batch,model,body_sha256,request_bytes,reserved_input,"
-                "reserved_output,charge_micro_usd,status,started_ns) VALUES (?,?,?,?,?,?,?,?,?)",
-                (
-                    self.policy.batch,
-                    model,
-                    hashlib.sha256(body).hexdigest(),
-                    len(body),
-                    reserved_input,
-                    reserved_output,
-                    amount,
-                    _RESERVED,
-                    started_ns,
-                ),
-            ).lastrowid
-            if request_id is None:
-                raise RuntimeError("ledger_request_id_unavailable")
-            _adjust_budget_totals(db, zones, started_ns, model, (1, amount, reserved_input, reserved_output))
-            return int(request_id)
+            with _ledger_progress(db, deadline):
+                _set_ledger_timeout(db, deadline)
+                started_ns = time.time_ns()
+                self._assert_headroom(db, model, amount, reserved_input, reserved_output, started_ns)
+                _set_ledger_timeout(db, deadline)
+                request_id = db.execute(
+                    "INSERT INTO requests(batch,model,body_sha256,request_bytes,reserved_input,"
+                    "reserved_output,charge_micro_usd,status,started_ns) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        self.policy.batch,
+                        model,
+                        body_sha256,
+                        len(body),
+                        reserved_input,
+                        reserved_output,
+                        amount,
+                        _RESERVED,
+                        started_ns,
+                    ),
+                ).lastrowid
+                if request_id is None:
+                    raise RuntimeError("ledger_request_id_unavailable")
+                _adjust_budget_totals(db, zones, started_ns, model, (1, amount, reserved_input, reserved_output))
+                return int(request_id)
 
     def _pricing_for_request(self, model: str, body: bytes, reserved_input: int, reserved_output: int) -> ModelPricing:
         if model not in self.policy.approved_models:
@@ -975,12 +977,15 @@ def _held_refusal(status: object) -> bool:
     return code in CAPACITY_REFUSALS or code in ACCOUNT_REFUSALS
 
 
-def provider_hold_until(ledger_path, model: object, *, now: float | None = None) -> float | None:
+def provider_hold_until(
+    ledger_path, model: object, *, now: float | None = None, deadline: float | None = None
+) -> float | None:
     """Epoch seconds before which ``model`` should not be asked again, or ``None``.
 
     Read from the shared ledger, so every process of the installation -- worker
     passes, the planner, recall in the gateway -- honours one hold per model, and
-    a healthy model is never held for another's refusals.
+    a healthy model is never held for another's refusals. A deadline-bound read
+    propagates ledger errors so a foreground recall can fall back without sending.
     """
     if ledger_path is None or type(model) is not str or not model:
         return None
@@ -988,12 +993,24 @@ def provider_hold_until(ledger_path, model: object, *, now: float | None = None)
         path = Path(ledger_path)
         if not path.is_file():
             return None
-        with closing(sqlite3.connect(_readonly_uri(path), uri=True, timeout=5)) as db:
+        _await_ledger_lock(deadline)
+        remaining = _remaining_seconds(deadline)
+        timeout = 5.0 if remaining is None else max(0, min(5.0, remaining))
+        with (
+            closing(sqlite3.connect(_readonly_uri(path), uri=True, timeout=timeout)) as db,
+            _ledger_progress(db, deadline),
+        ):
+            _set_ledger_timeout(db, deadline)
             rows = db.execute(
                 "SELECT status,started_ns FROM requests WHERE model=? ORDER BY id DESC LIMIT ?",
                 (model, _HOLD_LOOKBACK_ROWS),
             ).fetchall()
-    except (sqlite3.Error, OSError, ValueError):
+            _await_ledger_lock(deadline)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        if deadline is not None:
+            if (isinstance(exc, sqlite3.OperationalError) and _is_locked(exc)) or str(exc) == "ledger_busy_timeout":
+                raise TimeoutError("ledger_busy_timeout") from exc
+            raise
         return None
     streak, latest, counted = 0, None, None
     for status, started_ns in rows:
@@ -1026,7 +1043,7 @@ def _route_model(auxiliary, role: str) -> str | None:
     if role == "embedding":
         try:
             return route.space().get("model")
-        except Exception:
+        except Exception:  # noqa: BLE001 - status reporting can still use the optional route's declared model
             return getattr(route, "model", None)
     return getattr(route, "model", None)
 
@@ -1086,15 +1103,7 @@ def pre_request_refusals(auxiliary) -> list[str]:
         if getattr(route, "kind", None) != "codex_cli":
             routes.append(("consolidation", getattr(route, "model", None) if route else None))
     if getattr(auxiliary, "external_embedding", False):
-        route = getattr(auxiliary, "embedding", None)
-        try:
-            # ``space()`` is what resolves an omitted model to the shipped
-            # default, so asking it keeps this from disagreeing with the name
-            # the adapter will really send.
-            name = route.space().get("model") if route is not None else None
-        except Exception:
-            name = getattr(route, "model", None) if route is not None else None
-        routes.append(("embedding", name))
+        routes.append(("embedding", _route_model(auxiliary, "embedding")))
     return [
         f"model_not_approved:{role}:{name[:64]}"
         for role, name in routes

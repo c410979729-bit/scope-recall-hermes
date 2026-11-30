@@ -8,7 +8,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import tomllib
 import zipfile
 from email.parser import Parser
@@ -65,14 +64,6 @@ def _build_wheel(dist_dir: Path) -> Path:
 
 def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-
-
-def _outside_repo_cwd() -> Path:
-    outside = Path(tempfile.gettempdir()) / "scope-recall-packaging-probe"
-    outside.mkdir(parents=True, exist_ok=True)
-    resolved = outside.resolve()
-    assert not resolved.is_relative_to(REPO_ROOT.resolve())
-    return resolved
 
 
 def _run_clean_child(
@@ -141,7 +132,7 @@ def installed_venv(built_wheel: Path, tmp_path_factory: pytest.TempPathFactory) 
         "python": python,
         "venv_dir": venv_dir,
         "wheel": built_wheel,
-        "outside_cwd": _outside_repo_cwd(),
+        "probe_cwd": tmp_path_factory.mktemp("clean-cwd"),
     }
 
 
@@ -234,7 +225,7 @@ def test_clean_v11_wheel_has_no_private_or_legacy_artifacts(built_wheel: Path) -
 def test_clean_v11_wheel_entrypoint_and_register_delegate(installed_venv: dict[str, Path]) -> None:
     probe = _run_clean_child(
         installed_venv["python"],
-        cwd=installed_venv["outside_cwd"],
+        cwd=installed_venv["probe_cwd"],
         args=[
             "-c",
             (
@@ -273,7 +264,7 @@ def test_clean_v11_wheel_runtime_loads_no_host_adapter(installed_venv: dict[str,
     a worker builds its instance, never while the runtime loads: loading it loads no adapter module."""
     probe = _run_clean_child(
         installed_venv["python"],
-        cwd=installed_venv["outside_cwd"],
+        cwd=installed_venv["probe_cwd"],
         args=[
             "-c",
             (
@@ -292,7 +283,7 @@ def test_clean_v11_wheel_installed_runtime_recall(installed_venv: dict[str, Path
     data_dir = tmp_path / "runtime-data"
     probe = _run_clean_child(
         installed_venv["python"],
-        cwd=installed_venv["outside_cwd"],
+        cwd=installed_venv["probe_cwd"],
         args=[
             "-c",
             (
@@ -363,7 +354,7 @@ def test_clean_v11_wheel_installed_runtime_recall(installed_venv: dict[str, Path
 def test_clean_v11_wheel_installed_http_worker_protocol(installed_venv: dict[str, Path]) -> None:
     resolve = _run_clean_child(
         installed_venv["python"],
-        cwd=installed_venv["outside_cwd"],
+        cwd=installed_venv["probe_cwd"],
         args=[
             "-c",
             (
@@ -381,7 +372,7 @@ def test_clean_v11_wheel_installed_http_worker_protocol(installed_venv: dict[str
     assert resolve.returncode == 0, resolve.stderr.decode("utf-8", errors="replace")
     worker_path = Path(json.loads(resolve.stdout.decode("utf-8"))["http_worker"])
     assert worker_path.is_file()
-    assert not worker_path.resolve().is_relative_to(REPO_ROOT.resolve())
+    assert worker_path.resolve().is_relative_to(installed_venv["venv_dir"].resolve())
 
     malformed = json.dumps(
         {
@@ -395,7 +386,7 @@ def test_clean_v11_wheel_installed_http_worker_protocol(installed_venv: dict[str
     ).encode("utf-8")
     completed = subprocess.run(
         [str(installed_venv["python"]), "-I", "-B", str(worker_path)],
-        cwd=str(installed_venv["outside_cwd"]),
+        cwd=str(installed_venv["probe_cwd"]),
         input=malformed,
         capture_output=True,
         check=False,
@@ -412,7 +403,7 @@ def test_clean_v11_wheel_installed_http_worker_protocol(installed_venv: dict[str
 def test_clean_v11_wheel_installed_worker_bootstrap_gate(installed_venv: dict[str, Path], tmp_path: Path) -> None:
     resolve = _run_clean_child(
         installed_venv["python"],
-        cwd=installed_venv["outside_cwd"],
+        cwd=installed_venv["probe_cwd"],
         args=[
             "-c",
             (
@@ -430,13 +421,13 @@ def test_clean_v11_wheel_installed_worker_bootstrap_gate(installed_venv: dict[st
     assert resolve.returncode == 0, resolve.stderr.decode("utf-8", errors="replace")
     bootstrap_path = Path(json.loads(resolve.stdout.decode("utf-8"))["worker_bootstrap"])
     assert bootstrap_path.is_file()
-    assert not bootstrap_path.resolve().is_relative_to(REPO_ROOT.resolve())
+    assert bootstrap_path.resolve().is_relative_to(installed_venv["venv_dir"].resolve())
 
     missing_config = tmp_path / "missing-worker-config.json"
     assert not missing_config.exists()
     completed = subprocess.run(
         [str(installed_venv["python"]), "-I", "-B", str(bootstrap_path), str(missing_config)],
-        cwd=str(installed_venv["outside_cwd"]),
+        cwd=str(installed_venv["probe_cwd"]),
         input=b"",
         capture_output=True,
         check=False,
@@ -485,13 +476,13 @@ assert "{schema}" not in messages[0]["content"] and '"properties"' in messages[0
 print(json.dumps({"prompts": sorted(PROMPT_NAMES), "examples": len(names), "formatted": True,
                   "package": str(Path(scope_recall.__file__).resolve())}))
 """
-    result = _run_clean_child(installed_venv["python"], cwd=_outside_repo_cwd(), args=["-c", script])
+    result = _run_clean_child(installed_venv["python"], cwd=installed_venv["probe_cwd"], args=["-c", script])
     assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
     report = json.loads(result.stdout)
     assert set(report["prompts"]) == {p.stem for p in (REPO_ROOT / "prompts").glob("*.txt")}
     assert report["examples"] == 9
     assert report["formatted"]
-    assert not Path(report["package"]).is_relative_to(REPO_ROOT)
+    assert Path(report["package"]).is_relative_to(installed_venv["venv_dir"].resolve())
 
 
 @pytest.mark.parametrize("dotted", [False, True])

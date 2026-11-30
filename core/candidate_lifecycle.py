@@ -118,9 +118,13 @@ class CandidateEvaluator(Protocol):
     ) -> str: ...
 
 
-def _verified_human_principal_refs(sources: tuple[StoredSource, ...]) -> frozenset[str]:
+def verified_human_principal_refs(sources: tuple[StoredSource, ...]) -> frozenset[str]:
+    """Verified human principal references attested across ``sources``."""
     refs = (verified_human_principal_ref(source.event.get("source_principal")) for source in sources)
     return frozenset(ref for ref in refs if ref is not None)
+
+
+_verified_human_principal_refs = verified_human_principal_refs
 
 
 def candidate_model_subject(
@@ -301,4 +305,5 @@ __all__ = [
     "candidate_identity_restored",
     "candidate_name_matches",
     "candidate_subject_matches",
+    "verified_human_principal_refs",
 ]

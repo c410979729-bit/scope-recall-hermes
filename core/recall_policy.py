@@ -9,7 +9,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from ..contracts import ContractError
@@ -56,6 +56,8 @@ BUILTIN_VECTOR_NEAR_RANK = 6
 BUILTIN_VECTOR_MARGIN = 0.10
 #: Minimum source count before mature-corpus statistical rules engage; smaller stores keep young-instance floors.
 MATURE_CORPUS_SIZE = 512
+#: A compact topic may exceed the rare-anchor ceiling without being corpus-wide vocabulary.
+COMMON_TOPIC_MAX_SHARE = 0.08
 #: Corpus size at which ``BUILTIN_VECTOR_THRESHOLD`` was calibrated before extreme-value cosine drift sets in.
 VECTOR_CALIBRATION_CORPUS_SIZE = 2048
 #: Minimum self-information ratio relative to a query's rarest specific term for primary anchor membership.
@@ -67,13 +69,49 @@ AUTO_STRONG_VECTOR_MARGIN = 0.06
 #: Minimum specific or total self-information (nats) to anchor cross-session raw event recall on a mature store.
 AUTO_ONGOING_SPECIFIC_INFO_FLOOR = 11.5
 AUTO_ONGOING_PEAK_INFO_FLOOR = 8.2
-AUTO_ONGOING_TOTAL_INFO_FLOOR = 45.0
 
 _WEAK_QUERY = frozenset({"那次", "那件", "那个", "这个", "怎样", "如何", "what", "that", "it"})
+_DEICTIC_CHARS = frozenset("我你您他她它咱这那")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{1,239}")
 _HARD_IDENTIFIER = re.compile(
-    r"(?<![A-Za-z0-9_])(?:[A-Za-z]{1,12}\d[A-Za-z0-9._/-]*|\d+[A-Za-z][A-Za-z0-9._/-]*)(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z]{1,24}\d[A-Za-z0-9._/-]*|\d+[A-Za-z][A-Za-z0-9._/-]*)(?![A-Za-z0-9_])"
 )
+
+
+def code_identifiers(text: str) -> frozenset[str]:
+    """Return explicit structural file, symbol, path, or alphanumeric identifiers in ``text``."""
+    found: set[str] = set()
+    cleaned = _HTTP_LINK.sub(" ", text) if "://" in text else text
+    normalized = unicodedata.normalize("NFKC", cleaned)
+    for match in _IDENTIFIER.finditer(normalized):
+        token = match.group().strip("._/-")
+        if len(token) < 2:
+            continue
+        has_sep = any(ch in "._/-" for ch in token)
+        has_alpha = any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in token)
+        has_digit = any("0" <= ch <= "9" for ch in token)
+        inner_upper = any("A" <= ch <= "Z" for ch in token[1:]) and any("a" <= ch <= "z" for ch in token)
+        if has_sep or (has_alpha and has_digit) or inner_upper:
+            found.add(token.casefold())
+    return frozenset(found)
+
+
+def compound_code_identifiers(text: str) -> frozenset[str]:
+    """Return compound symbol/path/file identifiers excluding PascalCase proper nouns and short tokens."""
+    found: set[str] = set()
+    cleaned = _HTTP_LINK.sub(" ", text) if "://" in text else text
+    normalized = unicodedata.normalize("NFKC", cleaned)
+    for match in _IDENTIFIER.finditer(normalized):
+        token = match.group().strip("._/-")
+        if len(token) < 6:
+            continue
+        has_sep = any(ch in "._/-" for ch in token)
+        camel_case = "a" <= token[0] <= "z" and any("A" <= ch <= "Z" for ch in token[1:])
+        if has_sep or camel_case:
+            found.add(token.casefold())
+    return frozenset(found)
+
+
 _CJK_TEXT = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _IDENTIFIER_JOINT = re.compile(r"(?<=[A-Za-z])[ \t_-](?=\d)")
 _CLAUSE_BOUNDARY = re.compile(r"[，,；;。！？!?\n]+")
@@ -372,23 +410,25 @@ class RecallPolicy:
         term_frequencies: dict[str, int] | None,
         corpus_size: int,
     ) -> bool:
-        """Admit strong vector hits directly; require primary-anchor coherence in the large-corpus marginal band."""
+        """Admit strong paraphrases of anchored topics and marginal hits with matching evidence."""
         score = _finite_score(candidate.vector_score)
         if score is None or score + VECTOR_SCORE_TOLERANCE < self.auto_vector_threshold:
             return False
         margin = extreme_value_vector_margin(corpus_size)
         if term_frequencies is None or margin <= 0.0:
             return True
+        asked = asked_terms(query)
+        present, specific, anchors = query_term_information(asked, query, term_frequencies, corpus_size)
         base = self.vector_threshold if self.vector_threshold is not None else BUILTIN_VECTOR_THRESHOLD
-        if score + VECTOR_SCORE_TOLERANCE >= base + margin:
-            return True
-        present, specific, anchors = query_term_information(
-            meaningful_query_terms(query), query, term_frequencies, corpus_size
-        )
+        strong = score + VECTOR_SCORE_TOLERANCE >= base + margin
+        matched = set(candidate.matched_query_terms or ())
         if not specific:
-            asked = set(asked_terms(query))
-            return candidate.kind in {"claim", "procedure"} and bool(asked - set(present))
-        return bool(anchors.intersection(candidate.matched_query_terms or ()))
+            if _observed_common_topic(query, term_frequencies, corpus_size):
+                return strong or (score + VECTOR_SCORE_TOLERANCE >= base and matched.issuperset(asked))
+            if _unindexed_script(query):
+                return strong
+            return candidate.kind in {"claim", "procedure"} and bool(set(asked) - present.keys())
+        return strong or bool(anchors.intersection(matched))
 
     def _idf_lexical_admission(
         self,
@@ -399,6 +439,7 @@ class RecallPolicy:
         corpus_size: int,
         *,
         dated: bool = False,
+        allow_common_topic: bool = False,
     ) -> bool:
         """Evaluate self-information coverage and primary-anchor presence for one query or substantive clause."""
         present, specific, anchors = query_term_information(scope_terms, query, term_frequencies, corpus_size)
@@ -406,7 +447,11 @@ class RecallPolicy:
             return dated or corpus_size < MATURE_CORPUS_SIZE
         if corpus_size >= MATURE_CORPUS_SIZE and not dated:
             if not specific or not matched.intersection(anchors):
-                return False
+                return (
+                    allow_common_topic
+                    and matched.issuperset(scope_terms)
+                    and _observed_common_topic(query, term_frequencies, corpus_size)
+                )
             floor = self.auto_lexical_min_coverage
         else:
             if specific and not matched.intersection(specific):
@@ -423,6 +468,7 @@ class RecallPolicy:
         *,
         term_frequencies: dict[str, int] | None = None,
         corpus_size: int = 0,
+        allow_common_topic: bool = False,
     ) -> bool:
         """Whether a channel's evidence is strong enough for automatic injection.
 
@@ -432,7 +478,8 @@ class RecallPolicy:
         corpus document frequencies are supplied, CJK boundary bigrams are
         de-artifacted by character-cover monotonicity, mature stores require
         primary-anchor coherence for lexical and marginal vector hits, and
-        queries composed solely of high-frequency terms cannot admit noise.
+        complete matches of compact, moderately frequent topics can reach a
+        gatekeeper or qualify as evidence from a claim or procedure.
         """
         if candidate.source in {"exact_ref", "scoped", "relation"}:
             return True
@@ -440,9 +487,18 @@ class RecallPolicy:
             return self._vector_automatic_admission(
                 candidate, query, term_frequencies=term_frequencies, corpus_size=corpus_size
             )
+        is_dated = candidate.source == "dated"
         terms = set(meaningful_query_terms(query))
+        if term_frequencies is not None and not is_dated:
+            asked = set(asked_terms(query))
+            if asked or corpus_size >= MATURE_CORPUS_SIZE:
+                terms = asked
         matched = terms.intersection(candidate.matched_query_terms or ())
-        if not terms or len(matched) < min(len(terms), self.auto_lexical_min_terms):
+        single_anchor_hits = bool(matched.intersection(compound_code_identifiers(query))) or _single_atomic_anchor_ok(
+            query, terms, matched, term_frequencies, corpus_size
+        )
+        min_terms = 1 if single_anchor_hits else min(len(terms), self.auto_lexical_min_terms)
+        if not terms or len(matched) < min_terms:
             return False
         substantive_clauses = [
             clause
@@ -451,12 +507,28 @@ class RecallPolicy:
             >= max(5, _specificity_required(len(clause)), min(len(clause), self.auto_lexical_min_terms))
             and hits / len(clause) >= self.auto_lexical_min_coverage
         ]
-        if not substantive_clauses and len(matched) / len(terms) < self.auto_lexical_min_coverage:
+        coverage_terms = terms
+        if term_frequencies is not None:
+            observed = {term for term in terms if term_frequencies.get(term, 0) > 0 or not _is_cjk_bigram(term)}
+            if len(observed) >= min_terms:
+                coverage_terms = observed
+        if (
+            not single_anchor_hits
+            and not substantive_clauses
+            and len(matched) / len(coverage_terms) < self.auto_lexical_min_coverage
+        ):
             return False
         if term_frequencies is not None and corpus_size >= 64:
-            is_dated = candidate.source == "dated"
-            whole_ok = len(matched) / len(terms) >= self.auto_lexical_min_coverage and self._idf_lexical_admission(
-                terms, matched, query, term_frequencies, corpus_size, dated=is_dated
+            whole_ok = (
+                single_anchor_hits or len(matched) / len(coverage_terms) >= self.auto_lexical_min_coverage
+            ) and self._idf_lexical_admission(
+                terms,
+                matched,
+                query,
+                term_frequencies,
+                corpus_size,
+                dated=is_dated,
+                allow_common_topic=allow_common_topic or candidate.kind in {"claim", "procedure"},
             )
             return whole_ok or any(
                 self._idf_lexical_admission(clause, matched, query, term_frequencies, corpus_size, dated=is_dated)
@@ -530,7 +602,15 @@ class RecallPolicy:
             # a synonym reported as itself adds nothing.
             matched = set(meaningful_query_terms(query)).intersection(candidate.matched_query_terms)
             score = min(score, float(len(matched)))
-        if score < self.lexical_min_terms:
+        compact = compact_topic_terms(query)
+        min_terms = (
+            min(self.lexical_min_terms, len(compact))
+            if compact
+            and candidate.matched_query_terms is not None
+            and set(compact).issubset(candidate.matched_query_terms)
+            else self.lexical_min_terms
+        )
+        if score < min_terms:
             return False, "lexical_below_minimum"
         if not query_is_specific(
             query,
@@ -548,7 +628,7 @@ def parse_time(value: str) -> datetime:
         raise ContractError("INPUT_INVALID", "timestamp") from exc
     if stamp.tzinfo is None or stamp.utcoffset() is None:
         raise ContractError("INPUT_INVALID", "timestamp")
-    return stamp.astimezone(timezone.utc)
+    return stamp.astimezone(UTC)
 
 
 def in_time_window(value: str | None, context: SearchContext) -> bool:
@@ -598,13 +678,25 @@ def _specificity_required(term_count: int) -> int:
 def _substantive_chinese_clauses(query: str) -> tuple[tuple[str, ...], ...]:
     if _CJK_TEXT.search(query) is None:
         return ()
-    clauses = tuple(
-        meaningful_query_terms(clause)
-        for clause in _CLAUSE_BOUNDARY.split(query)
-        if clause.strip() and _CJK_TEXT.search(clause) is not None
-    )
-    substantive = tuple(terms for terms in clauses if len(terms) >= 5)
-    return substantive if len(substantive) >= 2 else ()
+    clauses = []
+    for raw in _CLAUSE_BOUNDARY.split(query):
+        clause = raw.strip()
+        if not clause or _CJK_TEXT.search(clause) is None:
+            continue
+        terms = meaningful_query_terms(clause)
+        if len(terms) < 5:
+            continue
+        # Short deictic steering clauses ("你自己看着办") are contextual framing,
+        # not standalone subject clauses that can bypass global query coverage.
+        if (
+            any(ch in _DEICTIC_CHARS for ch in clause)
+            and len(terms) < 10
+            and not hard_identifiers(clause)
+            and not code_identifiers(clause)
+        ):
+            continue
+        clauses.append(terms)
+    return tuple(clauses) if len(clauses) >= 2 else ()
 
 
 def _matched_substantive_clauses(query: str, matches: Iterable[str]) -> tuple[tuple[int, int], ...]:
@@ -615,6 +707,18 @@ def _matched_substantive_clauses(query: str, matches: Iterable[str]) -> tuple[tu
         for terms in _substantive_chinese_clauses(query)
         if (hits := len(held.intersection(terms))) >= max(5, _specificity_required(len(terms)))
     )
+
+
+def _has_cjk_trigram_anchor(query: str, matches: Iterable[str]) -> bool:
+    """Whether two matched bigrams form a contiguous 3-character CJK span in the asked text."""
+    held = [term for term in matches if len(term) == 2 and CJK_RUN.fullmatch(term) is not None]
+    if len(held) < 2:
+        return False
+    asked = unicodedata.normalize("NFKC", _asked_text(query)).casefold()
+    by_first: dict[str, list[str]] = {}
+    for term in held:
+        by_first.setdefault(term[0], []).append(term)
+    return any(first + second[1] in asked for first in held for second in by_first.get(first[1], ()))
 
 
 def query_is_specific(
@@ -628,13 +732,22 @@ def query_is_specific(
     terms = meaningful_query_terms(query)
     if not terms:
         return False
+    # Automatic lexical admission checks compound identifiers against the
+    # candidate's matched terms. A project name alone cannot qualify this hit.
     if hard_identifiers(query):
         return True
     if len(terms) == 1:
         return matched_terms >= 1.0
+    compact = compact_topic_terms(query)
+    if compact and matched_query_terms is not None and set(compact).issubset(matched_query_terms):
+        return True
     required = _specificity_required(len(terms))
     if matched_terms >= required and matched_terms / len(terms) >= 0.30:
         return True
+    if matched_terms >= 2.0 and asks_without_answering(query):
+        effective = asked_terms(query) or terms
+        if matched_terms / len(effective) >= 0.30 and _has_cjk_trigram_anchor(query, matched_query_terms or ()):
+            return True
     return any(hits / count >= 0.30 for hits, count in _matched_substantive_clauses(query, matched_query_terms or ()))
 
 
@@ -740,17 +853,31 @@ _FRAMING_ENGLISH = frozenset(
 _FRAMING_PHRASES = re.compile(
     "|".join(
         (
+            "(?:(?:(?:我们?|咱们?)(?:家里|公司|手头|名下)?|家里|公司|手头|名下)(?:一共|总共|现在|目前|当前)?)?"
+            "(?:有|是)(?:多少[台个套条项次种名位部块张份路]?|几[台个套条项次种名位部块张份路]|哪些)",
+            "(?:多少|几)[台个套条项次种名位部块张份路]|哪些",
+            "什么时候|是?什么(?!情况下)",
+            "目前|当前|现在|刚才|刚刚|下一步|应该",
+            r"(?:^|(?<=[，,。；;\n]))\s*(?:开始|继续)(?=[吧吗呢嘛\s，,。！!？?；;]|$)",
+            r"进度了?(?=是多少|如何|[吗呢吧呀嘛]|\W|$)",
+            "进展",
             *sorted(_RETRIEVAL_ASKING_WORDS),
             "怎么样",
+            "(?:给我|跟我|帮我|替我)(?:查查|查一?下|看一?下|确认一?下|回忆一?下|数一?下|数数|算一?下|算算)",
             "(?:给我|跟我|帮我)?(?:介绍|说说|讲讲|谈谈|聊聊|看看)",
+            "(?:顺便|另外|对了)[，,\\s]*(?:想|再|先)?问(?:你)?(?:一?下|问)?",
+            "(?:请问|想问|敢问|借问)(?:你)?(?:一?下)?",
+            "(?:我想|我再|先)问(?:你)?(?:一?下|问)?",
             "告诉我?",
             "一下",
             "关于",
+            "(?:有没有|有不有|有无)(?:记录|印象|存档)?",
+            "知不知道",
+            "记不记得",
             "知道",
             "还记得",
             "记得",
             "情况(?!下)",
-            "进展",
             "消息",
             "最新",
             "动态",
@@ -763,22 +890,46 @@ _FRAMING_PHRASES = re.compile(
 )
 
 
+def _asked_text(question: str) -> str:
+    """Strip whole framing spans so indexing cannot form a bigram across a removed span."""
+    return _FRAMING_PHRASES.sub(" ", question)
+
+
 def asked_terms(question: str) -> tuple[str, ...]:
     """The terms a question asks an answer to say (``recall_needs.answering``): its meaningful terms
     (``meaningful_query_terms``) read without what asks or only frames a request (``_FRAMING_PHRASES``,
     ``_FRAMING_ENGLISH``).  "Tell me about Orchard" asks nothing past its name, as "What is Orchard?" does; "What do you
     know about Orchard's port?" asks for its port."""
-    return tuple(
-        term for term in meaningful_query_terms(_FRAMING_PHRASES.sub(" ", question)) if term not in _FRAMING_ENGLISH
-    )
+    return tuple(term for term in meaningful_query_terms(_asked_text(question)) if term not in _FRAMING_ENGLISH)
+
+
+def compact_topic_terms(question: str) -> tuple[str, ...]:
+    """Return the indexed terms of a short CJK topic label after stripping request framing.
+
+    A connected run of two to five characters can name an entity with overlapping
+    bigrams. Longer or multi-clause requests still need rare-anchor evidence.
+    """
+    label = _asked_text(question).strip(" \t\r\n,，:：;；、").rstrip("了吧吗呢嘛呀。！!？?").strip(" \t\r\n,，:：;；、")
+    if 2 <= len(label) <= 5 and CJK_RUN.fullmatch(label) and not _DEICTIC_CHARS.intersection(label):
+        return asked_terms(question)
+    return ()
 
 
 #: Longest text still read as a bare question rather than a message that also
 #: says something.  Replies, reports and tool output run far longer.
 QUESTION_MAX_CHARS = 120
 #: A question either carries a question mark or ends on an asking particle or word.
-_QUESTION_MARK = re.compile(r"[？?]")
-_QUESTION_ENDING = re.compile(r"(?:吗|呢|么|呀|没|多少|是否|如何|哪|哪里|哪儿)$")
+_QUESTION_ENDING = re.compile(r"(?:吗|呢|么|呀|没|多少|是否|(?:如何|怎样|怎么样)了?|哪|哪里|哪儿)$")
+_QUESTION_SENTENCE = re.compile(r"(?:[^。！!；;\n？?.]|\.(?!\s|$))+[？?]*")
+_QUESTION_STRUCTURE = re.compile(
+    r"(?:^|[,，\s])为什么|什么|多少|(?<![好十百千万廿卅第这那某前近头上下一二两三四五六七八九])几[台个套条项次种名位部块张份路]|"
+    r"是不是|有没有|有不有|是也不是|知不知道|记不记得|能不能|会不会|对不对|行不行|好不好|可不可以|存不存在"
+)
+_EMBEDDED_QUESTION = re.compile(r"不知道|不清楚|不确定|不管|无论|没有什么|(?:去|先)看(?:一?下|看)")
+_DECLARATIVE_QUANTITY = re.compile(
+    r"(?:已经|一共|总共|足足|整整|至少|差不多|大概|约)[^，,。？?]*几[台个套条项次种名位部块张份路]|"
+    r"几[台个套条项次种名位部块张份路][^,，]*[都均各]|什么[都也]|多少(?:有点|有些)"
+)
 #: Marks a question may trail off with before the mark or particle that makes it one.
 _TRAILING_MARKS = frozenset("。！!~～…,.，、)）]】\"'”’")
 #: Marks that may close a message without changing what it says, question marks included (a question mark does change
@@ -795,21 +946,39 @@ def _without_closing(text: str, marks: frozenset[str] = _CLOSING_MARKS) -> str:
     return text[:end]
 
 
+def _is_question_sentence(sentence: str) -> bool:
+    """Recognize explicit questions and bare interrogatives outside reported speech or instructions."""
+    if sentence.endswith(("?", "？")):
+        return True
+    marker = _QUESTION_STRUCTURE.search(sentence) or _QUESTION_ENDING.search(sentence)
+    if marker is None:
+        return False
+    embedded = _EMBEDDED_QUESTION.search(sentence)
+    if embedded is not None and embedded.start() < marker.start():
+        return False
+    return _DECLARATIVE_QUANTITY.search(sentence) is None
+
+
 def asks_without_answering(text: str) -> bool:
     """Whether a message only asks.
 
     Asked again, a question can return five earlier questions like it and not
     the reply that answered one: a question shares every content word with
-    a later one and is short, so it outranks its own answer.  A short message
-    with a question mark, or ending on an asking particle, is such a question.
-    "去看下那台机器怎么了" is a request, and "不管什么情况都要先备份" a rule.
+    a later one and is short, so it outranks its own answer. Every sentence
+    must ask. A statement followed by a question still supplies evidence.
     """
     if type(text) is not str:
         return False
-    body = _without_closing(unicodedata.normalize("NFKC", text).strip(), _TRAILING_MARKS)
+    cleaned = _HTTP_LINK.sub(" ", text) if "://" in text else text
+    body = _without_closing(unicodedata.normalize("NFKC", cleaned).strip(), _TRAILING_MARKS)
     if not body or len(body) > QUESTION_MAX_CHARS:
         return False
-    return _QUESTION_MARK.search(body) is not None or _QUESTION_ENDING.search(body) is not None
+    sentences = tuple(
+        sentence
+        for match in _QUESTION_SENTENCE.finditer(body)
+        if (sentence := _without_closing(match[0].strip(), _TRAILING_MARKS)) and _without_closing(sentence)
+    )
+    return bool(sentences) and all(map(_is_question_sentence, sentences))
 
 
 def _ends_asking(text: str) -> bool:
@@ -817,6 +986,9 @@ def _ends_asking(text: str) -> bool:
     its end only, whatever its length: a long statement asked back with a question mark still asks."""
     body = _without_closing(text, _TRAILING_MARKS)
     return body.endswith(("?", "？")) or _QUESTION_ENDING.search(_without_closing(body)) is not None
+
+
+ends_asking = _ends_asking
 
 
 def same_message(text: str, other: str) -> bool:
@@ -838,6 +1010,71 @@ def same_message(text: str, other: str) -> bool:
     if not words and not other_words:
         return plain == other_plain
     return words == other_words and _ends_asking(plain) == _ends_asking(other_plain)
+
+
+_PURE_ACK_LINE = re.compile(
+    r"^(?:好的?|收到|明白|了解|嗯+|行|没问题|ok|okay|sure|got\s+it)[，,。.!！~～]*$",
+    re.I,
+)
+_LEADING_ACK_PREFIX = re.compile(r"^(?:好的?|收到|明白|了解|嗯+|行|没问题|ok|okay|sure)[，,\s]+", re.I)
+_EXPLICIT_DEFERRAL_HANDOFF = re.compile(
+    r"(?:再(?:回答|告诉|回复|答复|汇报)|稍等|马上查|这就去查|我帮[你您]查|"
+    r"^\s*(?:我去|我先|我来|我会)(?:只读)?(?:查|看|核对|确认|检索|检查|测试|翻|搜|读)[^，,。！？!?\n]{0,24}"
+    r"[，,]\s*(?:先)?(?:确认|核实|查看|看看|查明|找找|定位|弄清|排查)(?:一?下)?[^，,。！？!?\n]*[。！!~～…]*$|"
+    r"\b(?:let\s+me\s+check|checking\s+now|one\s+moment|i(?:'ll|\s+will)\s+check)\b)",
+    re.I,
+)
+_DEFERRAL_STUB = re.compile(
+    r"(?:(?:我去|我先|我来|我会|正在)(?:只读)?(?:查|看|核对|确认|检索|检查|测试)|"
+    r"^\s*先(?:只读)?(?:查|看|核对|确认|检索|检查|测试|摸清|翻|搜)(?:一?下)?|"
+    r"再(?:回答|告诉|回复|答复|汇报)你?[。！!~～…]*$|"
+    r"我(?:查|看|核对|确认|检查)一?下|"
+    r"稍等|马上查|这就去查|我帮您查|我帮你查|"
+    r"\b(?:let\s+me\s+check|checking\s+now|one\s+moment|i(?:'ll|\s+will)\s+check)\b)",
+    re.I,
+)
+_SUBSTANTIVE_OUTCOME = re.compile(
+    r"(?:已核实|查到了|核实结果|结果是|位于|一共|总共|当前为|地址是|地址为|"
+    r"\b(?:verified|located\s+in|is\s+\d)\b)",
+    re.I,
+)
+
+
+def is_deferral_stub(text: str) -> bool:
+    """Whether a short assistant turn is only a bare acknowledgment or interim deferral."""
+    stripped = text.strip()
+    if not stripped or len(stripped) >= 64 or "\n" in stripped:
+        return False
+    if _PURE_ACK_LINE.fullmatch(stripped) is not None:
+        return True
+    body = stripped.rstrip("。！!~～…")
+    if _SUBSTANTIVE_OUTCOME.search(stripped) is not None or any(sep in body for sep in ("。", "！", "!", "；", ";")):
+        return False
+    unprefixed = _LEADING_ACK_PREFIX.sub("", body)
+    if any(sep in unprefixed for sep in ("，", ",")) and _EXPLICIT_DEFERRAL_HANDOFF.search(stripped) is None:
+        return False
+    return _DEFERRAL_STUB.search(stripped) is not None
+
+
+_MEMORY_META_QUERY = re.compile(
+    r"(?:scope[-_\s]?recall|recall\.sqlite3|memory\.sqlite3|记忆库|共享库|自动召回|记忆召回|"
+    r"召回率|召回情况|记忆污染|乱召回|盲测|目录线索|出题测试)",
+    re.I,
+)
+_MEMORY_META_BODY = re.compile(
+    r"(?:(?:scope[-_\s]?recall|recall\.sqlite3|memory\.sqlite3)[\s\S]{0,160}"
+    r"(?:自动召回|记忆召回|召回|目录线索|盲测|自动塞进|自动发给|找对了话题|展开的原始记录|找到了这些)"
+    r"|(?:那轮自动召回|在刚才的实测预检中|真实\s*Agent\s*出题问答测试|合成回归测试|"
+    r"偏好背景查询每轮|打包好最新轮子|盲测\s*Agent\s*问答联考))",
+    re.I,
+)
+
+
+def is_memory_diagnostic_meta(text: str, *, query: str) -> bool:
+    """Whether an assistant reply is diagnosing memory-recall mechanics while the query asks a domain question."""
+    if not text or _MEMORY_META_QUERY.search(query) is not None:
+        return False
+    return _MEMORY_META_BODY.search(text) is not None
 
 
 def meaningful_query_terms(query: str) -> tuple[str, ...]:
@@ -885,9 +1122,9 @@ def word_document_frequencies(query: str, raw_frequencies: dict[str, int]) -> di
         count = len(run) - 1
         vals = [raw_frequencies.get(run[index : index + 2], 0) for index in range(count)]
         bound = list(vals)
-        if vals[1] >= 4 * max(vals[0], vals[2], 1):
+        if vals[1] >= 4 * max(vals[0], 1):
             bound[0] = max(bound[0], vals[1])
-        if vals[-2] >= 4 * max(vals[-1], vals[-3], 1):
+        if vals[-2] >= 4 * max(vals[-1], 1):
             bound[-1] = max(bound[-1], vals[-2])
         for index in range(1, count - 1):
             bound[index] = max(bound[index], min(vals[index - 1], vals[index + 1]))
@@ -956,7 +1193,11 @@ def query_term_information(
         df = adjusted.get(term, 0)
         if df > 0:
             present[term] = math.log((corpus_size + 1) / (df + 1)) + smoothing
-    specific = {term for term in present if adjusted.get(term, 0) < ceiling}
+    specific = {
+        term
+        for term in present
+        if adjusted.get(term, 0) < ceiling and not (_is_cjk_bigram(term) and any(ch in _DEICTIC_CHARS for ch in term))
+    }
     peak = max((present[term] for term in specific), default=0.0)
     intrinsic = min(AUTO_INTRINSIC_ANCHOR_INFO, 0.58 * math.log(max(2, corpus_size + 1)))
     anchor_floor = min(intrinsic, AUTO_ANCHOR_INFO_RATIO * peak)
@@ -964,25 +1205,68 @@ def query_term_information(
     return present, specific, anchors
 
 
+def _observed_common_topic(query: str, frequencies: dict[str, int], corpus_size: int) -> bool:
+    """Require each term of a compact topic to occur below the corpus-wide noise limit."""
+    dfs = [frequencies.get(term, 0) for term in compact_topic_terms(query)]
+    return (
+        bool(dfs) and ubiquity_ceiling(corpus_size) <= max(dfs) < corpus_size * COMMON_TOPIC_MAX_SHARE and min(dfs) > 0
+    )
+
+
+def _unindexed_script(query: str) -> bool:
+    """Distinguish text in unindexed scripts from an indexed query with its framing removed."""
+    return not meaningful_query_terms(query) and any(
+        char.isalpha() and not char.isascii() and CJK_RUN.fullmatch(char) is None for char in query
+    )
+
+
 def query_has_specific_anchor(query: str, term_frequencies: dict[str, int] | None, corpus_size: int) -> bool:
     """Whether ``query`` carries sufficient scale-normalized self-information to anchor cross-session raw events."""
+    if code_identifiers(query):
+        return True
     if term_frequencies is None or corpus_size < MATURE_CORPUS_SIZE:
         return True
-    all_terms = meaningful_query_terms(query)
-    if not all_terms:
-        return any(char.isalpha() and not char.isascii() and CJK_RUN.fullmatch(char) is None for char in query)
-    content_terms = asked_terms(query) or all_terms
+    if _unindexed_script(query) or _observed_common_topic(query, term_frequencies, corpus_size):
+        return True
+    content_terms = asked_terms(query)
     present, specific, _anchors = query_term_information(content_terms, query, term_frequencies, corpus_size)
     spec_sum = _independent_specific_sum(query, present, specific)
     spec_peak = max((present[term] for term in specific), default=0.0)
-    all_present, _all_spec, _all_anc = query_term_information(all_terms, query, term_frequencies, corpus_size)
-    total_info = sum(all_present.values())
     scale = math.log(corpus_size + 1)
-    return (
-        spec_sum >= min(AUTO_ONGOING_SPECIFIC_INFO_FLOOR, 0.89 * scale)
-        or spec_peak >= min(AUTO_ONGOING_PEAK_INFO_FLOOR, 0.63 * scale)
-        or total_info >= min(AUTO_ONGOING_TOTAL_INFO_FLOOR, 3.5 * scale)
+    return spec_sum >= min(AUTO_ONGOING_SPECIFIC_INFO_FLOOR, 0.89 * scale) or spec_peak >= min(
+        AUTO_ONGOING_PEAK_INFO_FLOOR, 0.63 * scale
     )
+
+
+def rare_atomic_anchors(query: str, term_frequencies: dict[str, int] | None, corpus_size: int) -> frozenset[str]:
+    """Non-CJK tokens (length >= 3) whose store self-information meets the mature anchor floor."""
+    if term_frequencies is None or corpus_size < MATURE_CORPUS_SIZE:
+        return frozenset()
+    terms = meaningful_query_terms(query)
+    if not terms:
+        return frozenset()
+    present, _specific, anchors = query_term_information(terms, query, term_frequencies, corpus_size)
+    return frozenset(
+        term
+        for term in anchors
+        if len(term) >= 3 and not _is_cjk_bigram(term) and present.get(term, 0.0) >= AUTO_ONGOING_PEAK_INFO_FLOOR
+    )
+
+
+def _single_atomic_anchor_ok(
+    query: str,
+    terms: set[str],
+    matched: set[str],
+    term_frequencies: dict[str, int] | None,
+    corpus_size: int,
+) -> bool:
+    """Whether a matched rare atomic anchor covers all specific and unseen non-CJK query terms."""
+    rare_anchors = rare_atomic_anchors(query, term_frequencies, corpus_size)
+    if term_frequencies is None or not rare_anchors or not matched.intersection(rare_anchors):
+        return False
+    present, specific, _anchors = query_term_information(terms, query, term_frequencies, corpus_size)
+    unseen_non_cjk = {term for term in terms if term not in present and not _is_cjk_bigram(term)}
+    return not unseen_non_cjk and specific.issubset(matched)
 
 
 #: Chinese words that agent-operations conversations use interchangeably.
@@ -1114,6 +1398,12 @@ def identifiers_compatible(query: str, content: str, *, numbered_urls: bool = Fa
     requested = _written_forms(query)
     if not requested:
         return True
+    if any(len(item) >= 10 and not _is_hex_digest(item) for item in requested):
+        specific_requested = frozenset(
+            item for item in requested if len(item) >= 4 or any(item in other for other in requested if other != item)
+        )
+        if specific_requested:
+            requested = specific_requested
     offered = _spelled_out_forms(content)
     if requested.intersection(offered):
         return True

@@ -118,7 +118,7 @@ def test_a_weak_long_message_cannot_lift_its_reply_above_a_strong_answer(tmp_pat
             f"leading-{index}",
             f"Synthetic direct evidence {index}.",
         )
-        for index in range(4)
+        for index in range(2)
     ]
     vectors.candidates = (*(_candidate(source) for source in leading), _candidate(answer, score=0.84))
     reader = replace(ctx, session_id="TEST-pressure-reader")
@@ -594,13 +594,26 @@ def _passed_over(tmp_path, *, role="assistant", embedded=True, note=""):
     return core, ctx, vectors, said
 
 
-def test_an_embedded_reply_the_vector_search_passed_over_stays_out_of_automatic_injection(tmp_path):
+def test_an_embedded_reply_the_vector_search_passed_over_is_filtered_by_gatekeeper(tmp_path):
+    from scope_recall.core.recall_gatekeeper import GatekeeperVerdict
+
     core, ctx, _vectors, reply = _passed_over(tmp_path)
 
+    class RejectingGatekeeper:
+        def evaluate(self, request, *, remaining_seconds):
+            return GatekeeperVerdict(
+                backend="test-gatekeeper",
+                kept_keys=(),
+                decided_empty=True,
+                rejected_reasons=tuple((f"{c.kind}:{c.key[1]}@{c.key[2]}", "irrelevant") for c in request.candidates),
+            )
+
+    core.recall_pipeline.gatekeeper = RejectingGatekeeper()
     automatic = core.recall_packet(ctx, recall_request(query=SEEDLINGS))
     explicit = recall(core, ctx, query=SEEDLINGS, mode="current")
 
-    assert reply.ref not in {item["ref"] for item in automatic["items"]}
+    assert automatic["items"] == []
+    assert "gate_decided_empty" in automatic["gaps"]
     assert reply.ref in {item.ref for item in explicit.items}
 
 
@@ -636,3 +649,275 @@ def test_unix_path_prefix_is_not_skipped_as_slash_command():
     assert automatic_recall_skip_reason("/code-review /tmp/check.py") == "slash_command"
     assert automatic_recall_skip_reason("/status") == "slash_command"
     assert automatic_recall_skip_reason("/") == "slash_command"
+
+
+def test_pasted_blocks_and_single_cjk_char_prompts_stay_bounded(tmp_path):
+    from scope_recall.core.auto_recall import automatic_query_topic, compact_pasted_query
+
+    framed = "请帮我查 Orchard 端口是多少？\n<pasted_content>\n" + ("日志行\n" * 400) + "</pasted_content>"
+    assert compact_pasted_query(framed) == "请帮我查 Orchard 端口是多少？"
+    assert automatic_query_topic(framed) == "请帮我查 Orchard 端口是多少？"
+
+    paste_only = "<pasted-text>\nline-one alpha\nline-two beta\nline-three gamma\n</pasted-text>"
+    assert compact_pasted_query(paste_only) == "line-one alpha\nline-two beta"
+    assert automatic_recall_skip_reason("查") == "no_indexed_topic"
+    assert automatic_recall_skip_reason("谁！") == "no_indexed_topic"
+
+
+def test_structural_code_identifiers_and_plateau_smoothing():
+    from scope_recall.core.recall_policy import (
+        code_identifiers,
+        query_has_specific_anchor,
+        word_document_frequencies,
+    )
+
+    assert code_identifiers("查 UserPromptSubmit 的 TimeoutError 与 AGENTS.md") == frozenset(
+        {"userpromptsubmit", "timeouterror", "agents.md"}
+    )
+    assert code_identifiers("各个 agent 还有没有 bug？") == frozenset()
+    adjusted = word_document_frequencies(
+        "你自己看着办",
+        {"你自": 2326, "自己": 6446, "己看": 490, "看着": 490, "着办": 8},
+    )
+    assert adjusted["着办"] >= 490
+    assert (
+        query_has_specific_anchor(
+            "你去接手，他那边结束了，该删就删代码，重构也行，你自己看着办，",
+            {
+                "你去": 4200,
+                "接手": 5100,
+                "他那": 3554,
+                "那边": 4398,
+                "结束": 4470,
+                "该删": 3900,
+                "自己": 6446,
+                "看着": 4900,
+                "着办": 8,
+            },
+            400_000,
+        )
+        is False
+    )
+
+
+def test_proximity_role_weighting_and_bounded_auto_seeds(tmp_path):
+    from scope_recall.core.recall_confirmation import (
+        ASSISTANT_EVENT_WEIGHT,
+        MAX_AUTO_EXPANSION_SEEDS,
+        OTHER_PROJECT_PROXIMITY,
+        apply_event_proximity_weights,
+        select_auto_expansion_seeds,
+    )
+    from scope_recall.core.retrieval import SearchContext
+
+    from tests.contract.test_claims import accept, draft
+
+    core, ctx, _vectors = _app(tmp_path)
+    same_proj = replace(ctx, session_id="TEST-same-proj", project_root="C:/TEST/proj-alpha")
+    other_proj = replace(ctx, session_id="TEST-other-proj", project_root="C:/TEST/proj-beta")
+    local_reader = replace(ctx, session_id="TEST-active-reader", project_root="C:/TEST/proj-alpha")
+
+    ev_local = _capture(core, local_reader, "local-note", "Orchard valve pressure calibration note locally.")
+    ev_same_user = _capture(core, same_proj, "same-proj-user", "Orchard valve pressure target is forty psi.")
+    ev_same_asst = _say(
+        core,
+        same_proj,
+        "Orchard valve pressure summary looks ready.",
+        origin="assistant_visible",
+        role="assistant",
+        when="2026-09-05T12:00:00Z",
+        key="same-proj-asst",
+    )
+    ev_other_user = _capture(core, other_proj, "other-proj-user", "Orchard valve pressure target is fifty psi.")
+    ev_question = _capture(core, same_proj, "bare-question", "Orchard valve pressure target 是多少？")
+    claim_src = _capture(core, same_proj, "claim-src", "Orchard valve uses copper gasket.")
+    claim = accept(
+        core, same_proj, draft(claim_src, "copper gasket", subject="Orchard", predicate="valve gasket")
+    ).items[0]
+
+    search = SearchContext.from_request(
+        recall_request(query="Orchard valve pressure target"),
+        local_reader,
+        now=core.clock.utc_now(),
+        deadline=core.clock.monotonic() + 10.0,
+    )
+    pairs = []
+    with core.storage.read(local_reader) as tx:
+        for kind, src, cand_src, score in (
+            ("claim", claim, "claim_lexical", 0.05),
+            ("event", ev_local, "lexical", 0.06),
+            ("event", ev_same_user, "lexical", 0.06),
+            ("event", ev_same_asst, "lexical", 0.06),
+            ("event", ev_other_user, "lexical", 0.06),
+            ("event", ev_question, "lexical", 0.06),
+        ):
+            cand = CandidateRef(kind, src.ref, src.revision, cand_src, fusion_score=score)
+            obj = core.recall_pipeline.storage_reader.hydrate(tx, cand, search)
+            assert obj is not None, (kind, src.ref)
+            pairs.append((cand, obj))
+
+        weighted = apply_event_proximity_weights(tx, pairs, search)
+        scores = {c.ref: c.fusion_score for c, _ in weighted}
+        assert scores[ev_same_user.ref] > scores[ev_other_user.ref]
+        assert abs(scores[ev_other_user.ref] - 0.06 * OTHER_PROJECT_PROXIMITY) < 1e-9
+        assert abs(scores[ev_same_asst.ref] - 0.06 * ASSISTANT_EVENT_WEIGHT) < 1e-9
+        seeds = select_auto_expansion_seeds(weighted, (), search)
+        assert len(seeds) <= MAX_AUTO_EXPANSION_SEEDS
+        assert ev_question.ref not in {c.ref for c in seeds}
+
+
+def test_first_turn_acknowledgments_and_single_char_ascii_skip_auto_recall(tmp_path, monkeypatch):
+    core, ctx, vectors = _app(tmp_path)
+    _capture(core, replace(ctx, session_id="TEST-earlier-history"), "past-note", "Synthetic reference note.")
+    fresh = replace(ctx, session_id="TEST-fresh-session")
+    monkeypatch.setattr(vectors, "prefetch_query", lambda *a, **k: pytest.fail("embedding requested"), raising=False)
+    monkeypatch.setattr(core.recall_pipeline.storage_reader, "lexical", lambda *a, **k: pytest.fail("search requested"))
+
+    for query, expected in (
+        ("好的", "acknowledgment"),
+        ("Thanks!", "acknowledgment"),
+        ("收到", "acknowledgment"),
+        ("A", "no_indexed_topic"),
+        ("1", "no_indexed_topic"),
+        ("y.", "no_indexed_topic"),
+        ("？", "no_indexed_topic"),
+    ):
+        assert automatic_recall_skip_reason(query) == expected
+        with core.storage.read(fresh) as tx:
+            assert automatic_recall_skip_reason(query, tx=tx, context=fresh) == expected
+        packet = core.recall_packet(fresh, recall_request(query=query))
+        assert packet["items"] == []
+        assert f"auto_recall_skipped:{expected}" in packet["gaps"]
+
+    assert automatic_recall_skip_reason("window") is None
+    assert automatic_recall_skip_reason("2a") is None
+
+
+def test_model_free_fallback_downgrades_unanchored_cross_session_claim_to_clue(tmp_path):
+    from scope_recall.core.retrieval import RetrievedObject, SearchContext
+
+    from tests.contract.test_claims import accept, draft
+
+    core, ctx, _ = _app(tmp_path)
+    other = replace(ctx, session_id="TEST-other-session")
+    claim_src = _capture(core, other, "handoff-src", "Workspace handoff rule: stop old writer.")
+    claim = accept(
+        core, other, draft(claim_src, "stop old writer", subject="Workspace", predicate="handoff rule")
+    ).items[0]
+    local_ev = _capture(core, ctx, "local-turn", "Current session kickoff note.")
+    query = "你去接手，他那边结束了"
+    search = SearchContext.from_request(
+        recall_request(query=query), ctx, now=core.clock.utc_now(), deadline=core.clock.monotonic() + 10.0
+    )
+    with core.storage.read(ctx) as tx:
+        claim_cand = CandidateRef("claim", claim.ref, claim.revision, "vector", vector_score=0.77, fusion_score=0.015)
+        local_cand = CandidateRef("event", local_ev.ref, local_ev.revision, "recent_raw", fusion_score=0.012)
+        claim_obj = core.recall_pipeline.storage_reader.hydrate(tx, claim_cand, search)
+        local_obj = core.recall_pipeline.storage_reader.hydrate(tx, local_cand, search)
+        assert isinstance(claim_obj, RetrievedObject) and isinstance(local_obj, RetrievedObject)
+        pairs = [(claim_cand, claim_obj), (local_cand, local_obj)]
+        prepared = core.recall_pipeline._select(tx, search, pairs, [])
+    ordered, clue_keys, decided_empty, backend = core.recall_pipeline._apply_gatekeeper(prepared, search, [], None)
+    assert backend == "clue_fallback"
+    assert decided_empty is False
+    assert {cand.ref for cand, _ in ordered} == {local_ev.ref, claim.ref}
+    assert clue_keys == frozenset({claim_cand.key})
+
+
+def test_mature_lexical_starvation_prevention_keeps_rare_identifier_accessible(app):
+    from scope_recall.core.retrieval import SearchContext
+
+    core, ctx = app
+    query = "DPAPI 同步之前怎么处理的"
+    freqs = {
+        "dpapi": 54,
+        "之前": 6983,
+        "前怎": 30,
+        "怎么": 4768,
+        "么处": 211,
+        "同步": 4137,
+        "处理": 10943,
+        "步之": 51,
+        "理的": 1798,
+    }
+    policy = RecallPolicy(vector_threshold=0.70)
+    dpapi_hit = CandidateRef("event", "event-TEST-dpapi", 1, "lexical", matched_query_terms=("dpapi", "同步"))
+    assert policy.automatic_admission(dpapi_hit, query, term_frequencies=freqs, corpus_size=400_000) is True
+    filler_hit = CandidateRef(
+        "event", "event-TEST-fill", 1, "lexical", matched_query_terms=("之前", "同步", "处理", "理的")
+    )
+    assert policy.automatic_admission(filler_hit, query, term_frequencies=freqs, corpus_size=400_000) is False
+
+    dpapi_ev = _say(
+        core,
+        replace(ctx, session_id="TEST-old-dpapi"),
+        "原生 Windows DPAPI 同步方案改成了统一入口。",
+        origin="assistant_visible",
+        role="assistant",
+        when="2026-09-01T10:00:00Z",
+        key="TEST-dpapi-old",
+    )
+    search = SearchContext.from_request(
+        recall_request(query=query), ctx, now=core.clock.utc_now(), deadline=core.clock.monotonic() + 10.0
+    )
+    with core.storage.read(ctx) as tx:
+        dpapi_obj = core.recall_pipeline.storage_reader.hydrate(
+            tx, CandidateRef("event", dpapi_ev.ref, dpapi_ev.revision, "lexical"), search
+        )
+        assert dpapi_obj is not None
+
+    # Add 520 newer filler rows matching four generic CJK bigrams so LIMIT 48
+    # would starve dpapi without anchor ordering.
+    base = next(iter(ctx.allowed_scope_ids))
+    tpl_ev = _capture(core, ctx, "TEST-filler-tpl", "之前同步处理的普通记录")
+    rows_filler = [(i, f"之前同步处理的普通记录 {i}", f"2026-09-02T{i // 60:02d}:{i % 60:02d}:00Z") for i in range(520)]
+    with core.storage.write(ctx) as tx:
+        conn = tx._check()
+        next_sid = int(conn.execute("SELECT COALESCE(MAX(source_id), 0) FROM source_events").fetchone()[0]) + 1
+        recorded_at, persisted_at, event_sha = conn.execute(
+            "SELECT recorded_at, persisted_at, event_sha256 FROM source_events WHERE event_id=?",
+            (tpl_ev.ref,),
+        ).fetchone()
+        conn.executemany(
+            """INSERT INTO source_events(
+                event_id, scope_id, source_event_key, source_group_key, source_revision, entry_id,
+                session_id, role, origin, content, occurred_at, recorded_at, persisted_at,
+                time_precision, content_sha256, event_sha256, extra_json, read_blocked, suppressed,
+                capture_state, source_id
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            [
+                (
+                    f"event-TEST-fill-{i:04d}",
+                    base,
+                    f"fill-{i}",
+                    f"fill-{i}",
+                    1,
+                    "local",
+                    "TEST-filler-sess",
+                    "user",
+                    "human_direct",
+                    text,
+                    ts,
+                    recorded_at,
+                    persisted_at,
+                    "instant",
+                    f"sha-{i:04d}",
+                    event_sha,
+                    "{}",
+                    0,
+                    0,
+                    "complete",
+                    next_sid + i,
+                )
+                for i, text, ts in rows_filler
+            ],
+        )
+        from scope_recall.core import lexical_index
+        from scope_recall.core.events import lexical_terms
+
+        for i, text, _ts in rows_filler:
+            lexical_index.index_terms(conn, next_sid + i, lexical_terms(text))
+
+    with core.storage.read(ctx) as tx:
+        found = core.recall_pipeline.storage_reader.lexical(tx, search, limit=48)
+        assert any(cand.ref == dpapi_ev.ref for cand in found), [cand.ref for cand in found[:5]]

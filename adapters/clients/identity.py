@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Literal
 
 from scope_recall.adapters.audiences import LOCAL_USER_ID
 from scope_recall.adapters.host_identity import context_ref as _opaque_context
@@ -23,7 +24,7 @@ from scope_recall.adapters.host_identity import (
 )
 from scope_recall.contracts import ContractError, Origin, TrustedContext, TrustedSourcePrincipal
 from scope_recall.core.entry_control import local_account_matches, require_local_account
-from scope_recall.core.private import normalize_project_path
+from scope_recall.core.private import normalize_project_path, project_contains
 from scope_recall.runtime.remote_clock import stored_session_id as session_identity
 
 from .config import CodexInstallationConfig, SharedClientConfig
@@ -49,9 +50,9 @@ def _norm(path: Path) -> str:
 
 
 def _shared_principal(config: SharedClientConfig, origin: Origin) -> TrustedSourcePrincipal | None:
-    # Attachment approves one OS account, never an arbitrary process with file access.
+    # Attachment approves one OS account; remote entries attest owner speech only when both approved and configured.
     if origin == "human_direct":
-        if not config.local_account_attested or not local_account_matches(config.manifest.local_account_id):
+        if not config.owner_attested or not local_account_matches(config.manifest.local_account_id):
             return TrustedSourcePrincipal("human", "unresolved")
         return TrustedSourcePrincipal(
             "human", "verified", principal_ref("human", config.installation_id, config.host, LOCAL_USER_ID)
@@ -162,6 +163,22 @@ def project_root_of(value: object, *, resolve_links: bool = True) -> str | None:
         return None
 
 
+def resolve_remote_project(
+    cwd: object,
+    allowed_roots: tuple[str, ...] = (),
+    *,
+    project_unverified: bool = False,
+) -> tuple[str | None, Literal["remote", "unverified"]]:
+    """Verify a remote-reported cwd only when matched against server-bound project roots."""
+    reported = project_root_of(cwd, resolve_links=False)
+    if project_unverified or reported is None:
+        return reported, "unverified"
+    for root in allowed_roots:
+        if project_contains(root, reported):
+            return reported, "remote"
+    return reported, "unverified"
+
+
 def trusted_context(
     config: CodexInstallationConfig | SharedClientConfig,
     audience: CodexRuntimeAudience,
@@ -170,6 +187,7 @@ def trusted_context(
     actor_origin: Origin = "human_direct",
     mutation: bool = False,
     project_root: str | None = None,
+    project_identity: Literal["local", "remote", "unverified"] | None = None,
 ) -> TrustedContext:
     """Bind a host request with owner equivalences, without a current-person fallback or additional scope grants."""
     if not session_id.strip():
@@ -190,6 +208,11 @@ def trusted_context(
         if shared
         else _opaque_context("codex-task", config.installation_id, session_id)
     )
+    resolved_identity = (
+        project_identity
+        if project_identity is not None
+        else ("unverified" if shared and not config.local_account_attested else "local")
+    )
     return TrustedContext(
         config.to_binding(),
         stored,
@@ -202,4 +225,5 @@ def trusted_context(
         subject_resolver=partial(owner_subjects, config.to_binding(), config.entry_id) if shared else None,
         project_root=project_root_of(project_root, resolve_links=False)
         or project_root_of(audience.matched_project_root),
+        project_identity=resolved_identity,
     )

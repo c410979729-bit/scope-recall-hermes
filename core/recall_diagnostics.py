@@ -26,13 +26,14 @@ class RecallTimings:
     stages: dict[str, float] = field(default_factory=dict)
 
     @contextmanager
-    def measure(self, phase: str):
-        """Accumulate repeated rounds of one phase, including interrupted work."""
-        started = self.monotonic()
+    def measure(self, phase: str, *, clock: Callable[[], float] | None = None):
+        """Accumulate one phase's duration without changing its budget clock."""
+        measure_time = self.monotonic if clock is None else clock
+        started = measure_time()
         try:
             yield
         finally:
-            self.stages[phase] = self.stages.get(phase, 0.0) + max(0.0, (self.monotonic() - started) * 1000)
+            self.stages[phase] = self.stages.get(phase, 0.0) + max(0.0, (measure_time() - started) * 1000)
 
     def snapshot(self) -> tuple[tuple[str, str], ...]:
         """Return the bounded timing vocabulary carried by retrieval diagnostics."""
@@ -197,6 +198,18 @@ def attempt_record(trace, result: dict | RetrievalResult) -> dict:
         deadline_remaining_ms=None,
     )
     metrics.update(trace.metrics)
+    if trace.gatekeeper and "gatekeeper" not in metrics:
+        metrics["gatekeeper"] = dict(trace.gatekeeper)
+    if not isinstance(result, dict):
+        if result.gatekeeper_backend is not None:
+            metrics.setdefault("gatekeeper_backend", result.gatekeeper_backend)
+        if result.gate_decided_empty:
+            metrics.setdefault("gate_decided_empty", True)
+    gate = metrics.get("gatekeeper")
+    if isinstance(gate, dict):
+        metrics.setdefault("gatekeeper_backend", gate.get("backend"))
+        metrics.setdefault("gatekeeper_elapsed_ms", gate.get("elapsed_ms", 0))
+        metrics.setdefault("gate_decided_empty", bool(gate.get("decided_empty", False)))
     # Candidate identities live only in the visibility-checked item list. Gap
     # payloads can also contain references, so only their fixed names persist.
     for name in ("retrieval_gaps", "compile_gaps"):
@@ -241,6 +254,8 @@ def attempt_reasons(trace, items, gaps) -> list[str]:
             reasons.add("prompt_skipped")
         elif gap == "source_ref_limit":
             reasons.add("source_ref_limit")
+        elif gap == "gate_decided_empty":
+            reasons.add("gate_decided_empty")
         elif gap.startswith("auto_relevance_below_floor"):
             reasons.add("threshold")
         elif gap.startswith("auto_recall_skipped"):

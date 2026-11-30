@@ -20,6 +20,7 @@ _COPY_IGNORE = shutil.ignore_patterns(
     ".git",
     ".pytest_cache",
     ".ruff_cache",
+    ".tmp",
     "__pycache__",
     ".hermes-agent-src",
     ".execution",

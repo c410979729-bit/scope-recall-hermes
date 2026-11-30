@@ -49,6 +49,10 @@ scope-recall = "scope_recall.distribution.hermes:register"
 
 [project.optional-dependencies]
 vectors = []
+rerank-onnx = [
+  "onnxruntime>=1.19,<2; sys_platform != 'android'",
+  "tokenizers>=0.20,<1; sys_platform != 'android'",
+]
 lancedb = [
   "lancedb>=0.30.2,<=0.37.1; sys_platform != 'android'",
   "pyarrow>=24,<25; sys_platform != 'android'",

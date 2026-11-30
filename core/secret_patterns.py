@@ -64,9 +64,16 @@ class SecretTextMatch:
 
 
 #: From the first backslash of a run only: from every one, a long run with no break after it would be tried to its
-#: end again and again, 1.4 s for 20 kB of backslashes.
-_ESCAPED_BREAK_RE = re.compile(r"(?<!\\)\\+([nrt])")
+#: end again and again, 1.4 s for 20 kB of backslashes.  ``\r`` counts as a break only in CRLF or at the end of the
+#: text so Windows path segments such as ``\runtime`` or ``\\runtime`` do not split inline literals across lines.
+_ESCAPED_BREAK_RE = re.compile(r"(?<!\\)\\+([nt]|r(?=\\*n|[\r\n]|$))")
 _ESCAPED_BREAKS = {"n": "\n", "r": "\r", "t": "\t"}
+
+
+def _raw_scan_shadow(value: Any) -> str:
+    """NFKC text with format controls removed before escaped-break substitution."""
+    normalized = unicodedata.normalize("NFKC", str(value or ""))
+    return "".join(character for character in normalized if unicodedata.category(character) != "Cf")
 
 
 def secret_scan_shadow(value: Any) -> str:
@@ -84,9 +91,10 @@ def secret_scan_shadow(value: Any) -> str:
     substitution keeps the length, so every match position stays valid.
     """
 
-    normalized = unicodedata.normalize("NFKC", str(value or ""))
-    normalized = _ESCAPED_BREAK_RE.sub(lambda match: _ESCAPED_BREAKS[match.group(1)] * len(match.group(0)), normalized)
-    return "".join(character for character in normalized if unicodedata.category(character) != "Cf")
+    return _ESCAPED_BREAK_RE.sub(
+        lambda match: _ESCAPED_BREAKS[match.group(1)] * len(match.group(0)),
+        _raw_scan_shadow(value),
+    )
 
 
 def normalize_secret_mapping_key(value: Any) -> str:
@@ -337,8 +345,9 @@ class _ShadowIndex:
     structure cost their number times a logarithm, never a rescan of the rest of the text.
     """
 
-    def __init__(self, shadow: str) -> None:
+    def __init__(self, shadow: str, raw_shadow: str | None = None) -> None:
         self.shadow = shadow
+        self.raw_shadow = shadow if raw_shadow is None else raw_shadow
         breaks = list(_LINE_BREAK_RE.finditer(shadow))
         self._break_starts = [found.start() for found in breaks]
         self._break_ends = [found.end() for found in breaks]
@@ -447,12 +456,41 @@ def _quoted_value_end(index: _ShadowIndex, closing: int, after: int) -> int | No
         following += 1
     end = closing
     if following < line_end:
-        if shadow[following] in _ITEM_DELIMITERS:
-            return end
-        prose = (following > after and shadow[following].isalnum()) or _ends_sentence(shadow, following, line_end)
+        if shadow[following] in _ITEM_DELIMITERS or _ends_sentence(shadow, following, line_end):
+            return None if continued[0] else end
+        prose = following > after and shadow[following].isalnum()
         if not prose or index.first(index.quotes, following, line_end) is not None:
             end = line_end
+    if end != closing and line_end < len(index.raw_shadow) and index.raw_shadow[line_end] == "\\":
+        return None
     return None if continued[0] else end
+
+
+def _escaped_break_quote_end(index: _ShadowIndex, quote: str, match_end: int) -> int | None:
+    """Find the closing ``quote`` on the same real line when only an escaped ``\\n`` split the scan shadow.
+
+    A Windows path such as ``C:\\\\Projects\\\\...\\\\newsroom\\\\file.md`` inside Markdown backticks or quotes carries
+    ``\\\\n``, which ``secret_scan_shadow`` turns into line breaks. When the raw shadow has no real line break before
+    the closing quote, redacting through that closing quote masks the whole literal without rejecting the document.
+    """
+    raw = index.raw_shadow
+    if match_end >= len(raw) or raw[match_end] != "\\":
+        return None
+    pos = match_end
+    while pos < len(raw) and raw[pos] not in "\r\n":
+        if raw[pos] == quote:
+            if quote != "`":
+                slashes = 0
+                back = pos - 1
+                while back >= 0 and raw[back] == "\\":
+                    slashes += 1
+                    back -= 1
+                if slashes % 2 == 1:
+                    pos += 1
+                    continue
+            return _quoted_value_end(index, pos, pos + 1)
+        pos += 1
+    return None
 
 
 def _assignment_redaction_span(index: _ShadowIndex, match: SecretTextMatch, structured: bool) -> tuple[int, int] | None:
@@ -475,6 +513,9 @@ def _assignment_redaction_span(index: _ShadowIndex, match: SecretTextMatch, stru
     line_end, continued = index.line(match.start)
     if quote:
         if match.end >= len(shadow) or shadow[match.end] != quote:
+            recovered = _escaped_break_quote_end(index, quote, match.end)
+            if recovered is not None:
+                return (start, recovered)
             return (start, line_end) if line_end == len(shadow) else None
         end = _quoted_value_end(index, match.end, match.end + 1)
         return None if end is None else (start, end)
@@ -501,8 +542,12 @@ def secret_redaction_spans(text: str) -> tuple[tuple[int, int], ...]:
     # A normalized PEM marker can evade original-text block framing; its body must never remain readable.
     if any(match.name == "pem_private_key_begin" for match in matches):
         return ((0, len(text)),)
-    shadow = secret_scan_shadow(text)
-    index = _ShadowIndex(shadow)
+    raw_shadow = _raw_scan_shadow(text)
+    shadow = _ESCAPED_BREAK_RE.sub(
+        lambda match: _ESCAPED_BREAKS[match.group(1)] * len(match.group(0)),
+        raw_shadow,
+    )
+    index = _ShadowIndex(shadow, raw_shadow)
     spans = []
     for match, structured in zip(matches, _structure_flags(shadow, matches), strict=True):
         span = (

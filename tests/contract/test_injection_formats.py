@@ -85,7 +85,12 @@ def test_formats_preserve_final_authority_and_notice_delivery(app, style, change
     owner.revise(item.ref, expected_revision=1, value="TEST green")
     core.config = replace(core.config, session_token_cap=0)
     update = core.prepare_session_injection(ctx, "")
-    assert item.ref in update["_injection"]["text"] and "TEST green" in update["_injection"]["text"]
+    text = update["_injection"]["text"]
+    assert item.ref in text
+    if style == "outline":
+        assert "inspect current version" in text and "TEST green" not in text
+    else:
+        assert "TEST green" in text
     assert core.confirm_session_brief(ctx, update, remaining_seconds=1) == "brief_delivered"
     assert not core.prepare_session_injection(ctx, "")["_injection"]["notices"]
     if change == "budget":
@@ -264,7 +269,7 @@ def test_brief_usage_fallback_keeps_canonical_reference_kinds(app, monkeypatch):
     from scope_recall.core.session_brief import rebuild_scope
 
     core, ctx = app
-    initial(core, ctx)
+    initial(core, ctx, importance=4)
     with core.storage.write(ctx) as tx:
         rebuild_scope(tx, "TEST-scope", core.clock.utc_now())
     brief = core.session_brief(ctx, deliver=True, defer_confirmation=True)

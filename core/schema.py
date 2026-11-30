@@ -7,7 +7,7 @@ from .injection_schema import STATEMENTS as INJECTION_STATEMENTS
 from .injection_schema import install as install_injection_schema
 from .retractions import SAFETY_RETRACTIONS
 
-SCHEMA_VERSION = 1135
+SCHEMA_VERSION = 1136
 #: Schemas a store may carry and be brought forward from, oldest first. Any
 #: other version is unsupported and never touched.
 UPGRADE_CHAIN = tuple(range(1105, SCHEMA_VERSION))
@@ -127,7 +127,8 @@ MANAGEMENT_STATEMENT = """CREATE TABLE management_actions (
 
 WORK_ITEMS_STATEMENT = """CREATE TABLE work_items (
         work_id INTEGER PRIMARY KEY,
-        work_type TEXT NOT NULL CHECK(work_type IN ('consolidate','embed','rebuild_projection','purge','evaluate_candidate')),
+        work_type TEXT NOT NULL CHECK(work_type IN (
+            'consolidate','embed','rebuild_projection','purge','evaluate_candidate')),
         subject_ref TEXT NOT NULL, subject_revision INTEGER NOT NULL CHECK(subject_revision>=1),
         scope_id TEXT NOT NULL REFERENCES instance_scopes(scope_id),
         project_id TEXT, branch_id TEXT,
@@ -188,7 +189,7 @@ ADOPTION_PROCESSING_STATEMENTS = (
 # The cached manifest holds object versions, never copied source text. The
 # reader rechecks each version through the ordinary authority boundary.
 
-SESSION_BRIEF_STATEMENTS = (
+_SESSION_BRIEF_BASE_STATEMENTS = (
     SAFETY_RETRACTIONS,
     """CREATE TABLE session_briefs (
         scope_id TEXT PRIMARY KEY NOT NULL REFERENCES instance_scopes(scope_id),
@@ -222,6 +223,12 @@ INJECTION_DELIVERY_STATEMENTS = (
     "CHECK(source IN ('brief','question'))",
     "ALTER TABLE session_brief_injections ADD COLUMN notice_marker TEXT",
 )
+
+_ADD_BRIEF_DELIVERY_LEVEL = (
+    "ALTER TABLE session_brief_injections ADD COLUMN delivery_level TEXT NOT NULL DEFAULT 'full' "
+    "CHECK(delivery_level IN ('clue','full'))"
+)
+SESSION_BRIEF_STATEMENTS = (*_SESSION_BRIEF_BASE_STATEMENTS, *INJECTION_DELIVERY_STATEMENTS, _ADD_BRIEF_DELIVERY_LEVEL)
 
 
 #: Tool-output vectors the retention window expired (``runtime/vector_retention.py``).
@@ -373,7 +380,8 @@ CANDIDATE_STATEMENTS = (
         PRIMARY KEY(candidate_ref,candidate_revision),
         FOREIGN KEY(candidate_ref,candidate_revision) REFERENCES claim_versions(claim_id,revision)
     ) STRICT, WITHOUT ROWID""",
-    "CREATE INDEX candidate_state_wait ON candidate_lifecycle(processing_state,updated_at,candidate_ref,candidate_revision)",
+    "CREATE INDEX candidate_state_wait ON candidate_lifecycle("
+    "processing_state,updated_at,candidate_ref,candidate_revision)",
     """CREATE TABLE candidate_evidence (
         candidate_ref TEXT NOT NULL, candidate_revision INTEGER NOT NULL,
         source_ref TEXT NOT NULL, source_revision INTEGER NOT NULL CHECK(source_revision>=1),
@@ -384,7 +392,8 @@ CANDIDATE_STATEMENTS = (
         FOREIGN KEY(source_ref,source_revision)
             REFERENCES source_events(event_id,source_revision)
     ) STRICT, WITHOUT ROWID""",
-    "CREATE INDEX candidate_evidence_source ON candidate_evidence(source_ref,source_revision,candidate_ref,candidate_revision)",
+    "CREATE INDEX candidate_evidence_source ON candidate_evidence("
+    "source_ref,source_revision,candidate_ref,candidate_revision)",
     """CREATE TABLE candidate_trigger_terms (
         term TEXT NOT NULL, candidate_ref TEXT NOT NULL, candidate_revision INTEGER NOT NULL,
         PRIMARY KEY(term,candidate_ref,candidate_revision),
@@ -711,17 +720,20 @@ STATEMENTS = (
         pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
         importance_assigned INTEGER NOT NULL DEFAULT 0 CHECK(importance_assigned IN (0,1)),
         importance_owner INTEGER NOT NULL DEFAULT 0 CHECK(importance_owner IN (0,1)),
-        FOREIGN KEY(claim_id,current_revision) REFERENCES claim_versions(claim_id,revision) DEFERRABLE INITIALLY DEFERRED
+        FOREIGN KEY(claim_id,current_revision) REFERENCES claim_versions(claim_id,revision)
+            DEFERRABLE INITIALLY DEFERRED
     ) STRICT""",
         "CREATE INDEX claim_scope_subject ON claims(scope_id,subject,predicate,project_id,branch_id)",
         """CREATE TABLE claim_versions (
         claim_id TEXT NOT NULL REFERENCES claims(claim_id), revision INTEGER NOT NULL CHECK(revision>=1),
         payload_json TEXT NOT NULL CHECK(length(payload_json)<=131072 AND json_valid(payload_json)),
         state TEXT NOT NULL CHECK(state IN ('proposed','active','disputed','superseded','retracted')),
-        basis TEXT NOT NULL CHECK(basis IN ('direct_report','observed','derived_summary','inferred_suggestion','unknown')),
+        basis TEXT NOT NULL CHECK(basis IN (
+            'direct_report','observed','derived_summary','inferred_suggestion','unknown')),
         qualification_reason TEXT NOT NULL,
         valid_from TEXT, valid_to TEXT, recorded_from TEXT NOT NULL, recorded_to TEXT,
-        replaces_revision INTEGER, conflict_revisions_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(conflict_revisions_json)),
+        replaces_revision INTEGER,
+        conflict_revisions_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(conflict_revisions_json)),
         entity_resolved INTEGER NOT NULL DEFAULT 0 CHECK(entity_resolved IN (0,1)),
         PRIMARY KEY(claim_id,revision),
         FOREIGN KEY(claim_id,replaces_revision) REFERENCES claim_versions(claim_id,revision),
@@ -737,7 +749,8 @@ STATEMENTS = (
         PRIMARY KEY(object_kind,object_ref,object_revision,source_ref,source_revision,relation,quote),
         FOREIGN KEY(source_ref,source_revision) REFERENCES source_events(event_id,source_revision)
     ) STRICT, WITHOUT ROWID""",
-        "CREATE INDEX evidence_dependents ON evidence_links(source_ref,source_revision,object_kind,object_ref,object_revision)",
+        "CREATE INDEX evidence_dependents ON evidence_links("
+        "source_ref,source_revision,object_kind,object_ref,object_revision)",
         """CREATE TABLE unresolved_updates (
         update_id TEXT PRIMARY KEY NOT NULL,
         source_ref TEXT NOT NULL, source_revision INTEGER NOT NULL,
@@ -806,7 +819,8 @@ STATEMENTS = (
     ) STRICT, WITHOUT ROWID""",
         """CREATE TABLE episode_events (
         sequence INTEGER PRIMARY KEY,
-        episode_id TEXT NOT NULL REFERENCES episodes(episode_id),source_ref TEXT NOT NULL,source_revision INTEGER NOT NULL,
+        episode_id TEXT NOT NULL REFERENCES episodes(episode_id),
+        source_ref TEXT NOT NULL,source_revision INTEGER NOT NULL,
         membership TEXT NOT NULL CHECK(membership IN ('anchored','provisional')),environment_revision TEXT,
         UNIQUE(source_ref,source_revision),
         FOREIGN KEY(source_ref,source_revision) REFERENCES source_events(event_id,source_revision)
@@ -822,19 +836,23 @@ STATEMENTS = (
         """CREATE TABLE artifact_versions (
         artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id),revision INTEGER NOT NULL CHECK(revision>=1),
         label TEXT NOT NULL,media_type TEXT NOT NULL,sha256 TEXT,size_bytes INTEGER,
-        retention_state TEXT NOT NULL CHECK(retention_state IN ('reference_only','retained_artifact','described_artifact')),
-        relative_path TEXT,blob_json TEXT CHECK(blob_json IS NULL OR json_valid(blob_json)),description_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(description_json)),
+        retention_state TEXT NOT NULL CHECK(retention_state IN (
+            'reference_only','retained_artifact','described_artifact')),
+        relative_path TEXT,blob_json TEXT CHECK(blob_json IS NULL OR json_valid(blob_json)),
+        description_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(description_json)),
         recorded_at TEXT NOT NULL,PRIMARY KEY(artifact_id,revision)
     ) STRICT, WITHOUT ROWID""",
         """CREATE TABLE reference_bindings (
         reference_id TEXT PRIMARY KEY NOT NULL,
         scope_id TEXT NOT NULL REFERENCES instance_scopes(scope_id),project_id TEXT,branch_id TEXT,
-        episode_id TEXT NOT NULL REFERENCES episodes(episode_id),current_revision INTEGER NOT NULL CHECK(current_revision>=1),
+        episode_id TEXT NOT NULL REFERENCES episodes(episode_id),
+        current_revision INTEGER NOT NULL CHECK(current_revision>=1),
         read_blocked INTEGER NOT NULL DEFAULT 0 CHECK(read_blocked IN (0,1)),
         suppressed INTEGER NOT NULL DEFAULT 0 CHECK(suppressed IN (0,1))
     ) STRICT""",
         """CREATE TABLE reference_versions (
-        reference_id TEXT NOT NULL REFERENCES reference_bindings(reference_id),revision INTEGER NOT NULL CHECK(revision>=1),
+        reference_id TEXT NOT NULL REFERENCES reference_bindings(reference_id),
+        revision INTEGER NOT NULL CHECK(revision>=1),
         payload_json TEXT NOT NULL CHECK(json_valid(payload_json) AND length(payload_json)<=32768),
         qualification_reason TEXT NOT NULL,recorded_at TEXT NOT NULL,
         PRIMARY KEY(reference_id,revision)
@@ -860,7 +878,6 @@ STATEMENTS = (
     + ADOPTION_PROCESSING_STATEMENTS
     + SESSION_BRIEF_STATEMENTS
     + HANDOFF_STATEMENTS
-    + INJECTION_DELIVERY_STATEMENTS
     + REFLECTION_STATEMENTS
     + REFLECTION_POLICY_STATEMENTS
     + ENTRY_CONTROL_STATEMENTS
@@ -945,7 +962,8 @@ def upgrade_1105(connection):
     transaction before calling. Normal reads never migrate a database.
     """
     connection.execute(
-        "ALTER TABLE work_items ADD COLUMN consolidation_offset INTEGER NOT NULL DEFAULT 0 CHECK(consolidation_offset>=0)"
+        "ALTER TABLE work_items ADD COLUMN consolidation_offset INTEGER NOT NULL DEFAULT 0 "
+        "CHECK(consolidation_offset>=0)"
     )
     connection.execute("UPDATE instance_meta SET schema_version=1106 WHERE singleton=1")
     connection.execute("PRAGMA user_version=1106")
@@ -1034,13 +1052,18 @@ def upgrade_1108(connection):
     # evidence_dependents index: four seconds for 180,000 rows on a 1.4 GB store,
     # where a row-value NOT IN over the grouped minimum took eight minutes.
     connection.execute("""DELETE FROM evidence_links WHERE object_kind='episode' AND EXISTS (
-        SELECT 1 FROM evidence_links k WHERE k.source_ref=evidence_links.source_ref AND k.source_revision=evidence_links.source_revision
-        AND k.object_kind='episode' AND k.object_ref=evidence_links.object_ref AND k.object_revision<evidence_links.object_revision
+        SELECT 1 FROM evidence_links k WHERE k.source_ref=evidence_links.source_ref
+        AND k.source_revision=evidence_links.source_revision
+        AND k.object_kind='episode' AND k.object_ref=evidence_links.object_ref
+        AND k.object_revision<evidence_links.object_revision
         AND k.relation=evidence_links.relation AND k.quote=evidence_links.quote)""")
     connection.execute("""DELETE FROM object_dependencies WHERE object_kind='episode' AND EXISTS (
-        SELECT 1 FROM object_dependencies k WHERE k.object_kind='episode' AND k.object_ref=object_dependencies.object_ref
-        AND k.dependency_kind=object_dependencies.dependency_kind AND k.dependency_ref=object_dependencies.dependency_ref
-        AND k.dependency_revision=object_dependencies.dependency_revision AND k.object_revision<object_dependencies.object_revision)""")
+        SELECT 1 FROM object_dependencies k WHERE k.object_kind='episode'
+        AND k.object_ref=object_dependencies.object_ref
+        AND k.dependency_kind=object_dependencies.dependency_kind
+        AND k.dependency_ref=object_dependencies.dependency_ref
+        AND k.dependency_revision=object_dependencies.dependency_revision
+        AND k.object_revision<object_dependencies.object_revision)""")
     connection.execute(EXPIRED_VECTORS_STATEMENT)
     connection.execute("CREATE INDEX source_content ON source_events(scope_id,role,content_sha256)")
     for statement in AUTHORIZATION_STATEMENTS:
@@ -1284,7 +1307,7 @@ def upgrade_1123(connection):
 
 def upgrade_1124(connection):
     """Add the rebuildable briefing manifests and safety retractions."""
-    for statement in SESSION_BRIEF_STATEMENTS:
+    for statement in _SESSION_BRIEF_BASE_STATEMENTS:
         connection.execute(statement)
     connection.execute("UPDATE instance_meta SET schema_version=1125 WHERE singleton=1")
     connection.execute("PRAGMA user_version=1125")
@@ -1372,3 +1395,13 @@ def upgrade_1134(connection):
     connection.execute(MODEL_REVISION_STATEMENT)
     connection.execute("UPDATE instance_meta SET schema_version=1135 WHERE singleton=1")
     connection.execute("PRAGMA user_version=1135")
+
+
+def upgrade_1135(connection):
+    """Keep legacy delivery marks, classifying brief task goals as clues."""
+    connection.execute(_ADD_BRIEF_DELIVERY_LEVEL)
+    connection.execute(
+        "UPDATE session_brief_injections SET delivery_level='clue' WHERE source='brief' AND object_kind='episode'"
+    )
+    connection.execute("UPDATE instance_meta SET schema_version=1136 WHERE singleton=1")
+    connection.execute("PRAGMA user_version=1136")

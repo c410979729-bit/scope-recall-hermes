@@ -8,7 +8,7 @@ import re
 
 from ..contracts import ContractError
 from .claims import canonical_time
-from .source_qualification import AUTHORITY_QUESTION, CONDITIONAL, preserves_qualifiers
+from .source_qualification import AUTHORITY_QUESTION, CONDITIONAL, outside_host_paste, preserves_qualifiers
 from .source_records import source_origin as source_origin
 
 TOPIC_BREAK = re.compile(r"换个话题|另一个话题|转去|转到|接下来讨论|switch (?:topic|to)|new topic", re.I)
@@ -54,15 +54,22 @@ EPISODE_COMPLETED = re.compile(
 )
 
 
+def _resume_text(source) -> str:
+    """Only the author's framing can attest work; a host-pasted document is source material."""
+    content = source.event["content"]
+    return outside_host_paste(content) if source_origin(source) == "human_direct" else content
+
+
 def supported_work_goal(proposal, sources):
     goal = proposal["goal"]
     return any(
         f"{s.ref}@{s.revision}" in goal["evidence_refs"]
         and source_origin(s) == "human_direct"
         and not s.capture_gaps
-        and not UNSETTLED.search(s.event["content"])
-        and not AUTHORITY_QUESTION.search(s.event["content"])
-        and WORK_REQUEST.search(s.event["content"])
+        and goal["text"] in (text := _resume_text(s))
+        and not UNSETTLED.search(text)
+        and not AUTHORITY_QUESTION.search(text)
+        and WORK_REQUEST.search(text)
         for s in sources
     )
 
@@ -109,7 +116,7 @@ def state_from_sources(sources, *, has_goal=False, previous="unknown") -> str:
         # a result would turn the open task failed, and resume offers only an open or an interrupted one.
         if source_origin(source) == "tool_observation" and source.event.get("capture_state") != "complete":
             continue
-        raw = source.event["content"]
+        raw = _resume_text(source)
         if UNSETTLED.search(raw):
             continue
         if source_origin(source) == "host_generated":
@@ -133,10 +140,10 @@ def state_from_sources(sources, *, has_goal=False, previous="unknown") -> str:
 def _quoted_sources(by_ref, refs, text: str, missing: str, omitted: str) -> list:
     """The cited sources that quote ``text`` with its qualifiers: ``missing`` when none quotes it, ``omitted`` when
     every quote drops a qualifier."""
-    candidates = [by_ref[ref] for ref in refs if ref in by_ref and text in by_ref[ref].event["content"]]
+    candidates = [by_ref[ref] for ref in refs if ref in by_ref and text in _resume_text(by_ref[ref])]
     if not candidates:
         raise ContractError("DERIVATION_INVALID", missing)
-    candidates = [s for s in candidates if preserves_qualifiers(s.event["content"], text)]
+    candidates = [s for s in candidates if preserves_qualifiers(_resume_text(s), text)]
     if not candidates:
         raise ContractError("DERIVATION_INVALID", omitted)
     return candidates
@@ -151,8 +158,8 @@ def _states_goal(source) -> bool:
     return (
         source_origin(source) == "human_direct"
         and source.event["capture_state"] == "complete"
-        and not AUTHORITY_QUESTION.search(source.event["content"])
-        and not UNSETTLED.search(source.event["content"])
+        and not AUTHORITY_QUESTION.search(text := _resume_text(source))
+        and not UNSETTLED.search(text)
     )
 
 
@@ -169,9 +176,10 @@ def _authorizes_entry(field: str, text: str, source) -> bool:
         return False
     # Include local comma clause to catch trimmed negation while
     # permitting one sentence's separate finished/open clauses.
-    clauses = [c for c in re.split(r"[，,;；。.!?！？\n]", source.event["content"]) if text.rstrip("。.!") in c]
-    contexts = clauses or [source.event["content"]]
-    if UNSETTLED.search(source.event["content"]) or AUTHORITY_QUESTION.search(source.event["content"]):
+    authored = _resume_text(source)
+    clauses = [c for c in re.split(r"[，,;；。.!?！？\n]", authored) if text.rstrip("。.!") in c]
+    contexts = clauses or [authored]
+    if UNSETTLED.search(authored) or AUTHORITY_QUESTION.search(authored):
         return False
     return not (field == "verified_progress" and any(UNFINISHED.search(c) or not FINISHED.search(c) for c in contexts))
 
@@ -183,8 +191,8 @@ def _asks_step(source) -> bool:
         source_origin(source) == "human_direct"
         and source.event["capture_state"] == "complete"
         and not source.capture_gaps
-        and not UNSETTLED.search(source.event["content"])
-        and not AUTHORITY_QUESTION.search(source.event["content"])
+        and not UNSETTLED.search(text := _resume_text(source))
+        and not AUTHORITY_QUESTION.search(text)
     )
 
 

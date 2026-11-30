@@ -58,7 +58,8 @@ def _read_compaction(path: Path) -> dict | None:
 
 def _write_compaction(path: Path, value: dict) -> None:
     """Publish a complete counter or pending mark atomically."""
-    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    # A pending mark already carries a UUID. Keep the same-directory staging name short on Windows.
+    temporary = path.with_name(f"{uuid.uuid4().hex}.tmp")
     temporary.write_text(json.dumps(value, separators=(",", ":")), encoding="utf-8")
     os.replace(temporary, path)
 

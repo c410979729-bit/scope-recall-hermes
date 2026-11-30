@@ -325,7 +325,9 @@ def test_notice_rechecks_native_review_marker_before_rendering(app):
         core, ctx, draft(capture(core, ctx, "TEST-project palette green."), "green", predicate="palette")
     ).items[0]
     replacement = SimpleNamespace(kind="claim", ref=held.ref, revision=held.revision, temporal_status="current")
-    row = dict(object_kind="claim", object_ref=held.ref, revision=held.revision, notice_marker=None)
+    row = dict(
+        object_kind="claim", object_ref=held.ref, revision=held.revision, notice_marker=None, delivery_level="full"
+    )
     with core.storage.read(ctx) as tx:
         assert session_injection._make_notice(tx, row, "claim:" + held.ref + "@1", replacement) is None
 

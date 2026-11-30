@@ -141,6 +141,13 @@ HOSTS: Mapping[str, HostProfile] = MappingProxyType(
             record_directory=("payload", "cwd"),
             record_directory_events=frozenset({"session_meta", "turn_context"}),
             thread_meta="threadId",
+            prompt_prefixes=(
+                "# AGENTS.md instructions",
+                "<environment_context>",
+                "<permissions instructions>",
+                "<collaboration_mode>",
+                "<app-context>",
+            ),
             suggestion_frame=(
                 r"This is an app-generated request for a suggested next user message\.\s+"
                 r"The user did not write this message\."

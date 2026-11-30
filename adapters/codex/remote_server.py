@@ -9,11 +9,11 @@ configure_numeric_threads()
 from ..clients import remote_server as server  # noqa: E402
 
 
-def _hermes_hook(config, body, **kwargs):
+def _hermes_hook(config, body, *, started=None, recaller=None):
     from ..hermes.remote_handler import HermesRemoteError, handle_hook
 
     try:
-        return handle_hook(config.home, body)
+        return handle_hook(config.home, body, hook_started_at=started)
     except HermesRemoteError as exc:
         raise server.RemoteServerError("invalid Hermes facts") from exc
 

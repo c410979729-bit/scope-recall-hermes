@@ -32,12 +32,14 @@ from ..core.index_rebuild import IMPORT_EMBED_QUEUE_CEILING
 from ..core.recall_log_storage import LogPolicy
 from ..core.retrieval import SearchContext
 from ..core.storage import SQLiteStorage
+from ..core.vector_failure import vector_phase
 from ..vector.store import build_vector_store
-from .auxiliary import build_auxiliary_runtime, summary_budget_enabled
+from .auxiliary import build_auxiliary_runtime, build_gatekeeper, summary_budget_enabled
 from .backup_upkeep import mirror_if_due
 from .codex_cli import CodexCliConsolidationAdapter
 from .embedding_retry import embed_with_one_retry
 from .instance_config import RuntimeInstanceConfig, VectorRuntimeConfig
+from .local_reranker import make_runtime_local_scorer
 from .model_budget import provider_holds
 from .models import AuxiliaryModelError, CredentialGetter
 from .recall_log_state import worker_observation
@@ -104,7 +106,7 @@ class _QueryEmbedding:
                 if len(vectors) != len(self.queries):
                     raise AuxiliaryModelError("unsupported_response_shape")
                 self._vectors = vectors
-        except BaseException as exc:  # the recall that waits for it reports it
+        except BaseException as exc:  # noqa: BLE001 - the recall waiting on this thread reports its failure
             self._error = exc
         finally:
             self._done.set()
@@ -122,7 +124,8 @@ class _QueryEmbedding:
 
 def _taken(prefetched: Any, deadline: float, query: str) -> Any:
     """The vector asked for early for ``query``; one asked for the question alone answers ``result(deadline)``."""
-    return prefetched.result(deadline) if query == prefetched.query else prefetched.result(deadline, query)
+    with vector_phase("embedding", "wait"):
+        return prefetched.result(deadline) if query == prefetched.query else prefetched.result(deadline, query)
 
 
 class _LazyVectorPort:
@@ -164,7 +167,10 @@ class _LazyVectorPort:
         """Check the current conversation at each actual query embedding request."""
         from ..core.private import using_outbound_check
 
-        with using_outbound_check(lambda: self._instance.core.private_mode(context.trusted_context) == "full"):
+        with (
+            using_outbound_check(lambda: self._instance.core.private_mode(context.trusted_context) == "full"),
+            vector_phase("embedding", "request"),
+        ):
             return route(texts, seconds)
 
     def prefetch_query(self, context: SearchContext, *, also: tuple[str, ...] = ()) -> _QueryEmbedding | None:
@@ -200,6 +206,17 @@ class _LazyVectorPort:
         ).start()
         return pending
 
+    def _search_deadline(self, context: SearchContext, limit: int, remaining_seconds: float) -> RequestDeadline:
+        if not isinstance(context, SearchContext):
+            raise TypeError("context must be SearchContext")
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        if type(remaining_seconds) not in (int, float) or not math.isfinite(float(remaining_seconds)):
+            raise ValueError("remaining_seconds must be finite")
+        return RequestDeadline.within(
+            context.deadline, budget_seconds=remaining_seconds, clock=self._instance.core.clock.monotonic
+        )
+
     def search(
         self,
         context: SearchContext,
@@ -210,17 +227,9 @@ class _LazyVectorPort:
         searched_scopes: set[str] | None = None,
     ):
         """Search the configured query route and report only fully checked logical scopes."""
-        if not isinstance(context, SearchContext):
-            raise TypeError("context must be SearchContext")
-        if type(limit) is not int or not 1 <= limit <= 200:
-            raise ValueError("limit must be between 1 and 200")
-        if type(remaining_seconds) not in (int, float) or not math.isfinite(float(remaining_seconds)):
-            raise ValueError("remaining_seconds must be finite")
+        deadline = self._search_deadline(context, limit, remaining_seconds)
         if prefetched is not None and context.query not in getattr(prefetched, "queries", (prefetched.query,)):
             prefetched = None
-        deadline = RequestDeadline.within(
-            context.deadline, budget_seconds=remaining_seconds, clock=self._instance.core.clock.monotonic
-        )
         remaining = deadline.remaining(deadline.started_monotonic)
         if remaining <= 0.0:
             return ()
@@ -253,7 +262,7 @@ class _LazyVectorPort:
                     )
                 )
                 return True
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - arbitrary vector adapters can fail while opening
                 failed.append(exc)
                 return False
 
@@ -308,7 +317,7 @@ def _close_quietly(resource: Any) -> None:
     if callable(closer):
         try:
             closer()
-        except Exception:
+        except Exception:  # noqa: BLE001 - an optional adapter's teardown must not block the remaining closes
             pass
 
 
@@ -814,7 +823,7 @@ class RuntimeInstance:
                                 break
                 if importer["outcome"] != "complete":
                     return ("vector_import_pending:" + importer["outcome"],)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - optional index implementations signal different failures
             from ..core.vector_failure import vector_failure_label  # only when the vector store fails to open
 
             record_vector_failure(self.config.vector, type(exc).__name__)
@@ -977,6 +986,24 @@ def build_runtime_instance(
         if config.auxiliary is not None
         else None
     )
+    # Shared-store consumers use the resident HTTP endpoint instead of opening their own ONNX sessions.
+    local_scorer = make_runtime_local_scorer(
+        config.binding.data_directory,
+        allow_in_process=config.binding.installation_kind == "local" or config.session_id.startswith("resident"),
+    )
+    gatekeeper = (
+        build_gatekeeper(
+            config.gatekeeper,
+            auxiliary=auxiliary,
+            local_scorer=local_scorer,
+            credential_getter=credential_getter,
+        )
+        if config.gatekeeper.mode != "auto"
+        or local_scorer is not None
+        or config.gatekeeper.reranker is not None
+        or auxiliary is not None
+        else None
+    )
     core = MemoryCore(
         CoreConfig(
             config.binding,
@@ -995,6 +1022,7 @@ def build_runtime_instance(
         vectors=vectors,
         consolidation=consolidation if consolidation is not None else getattr(auxiliary, "consolidation", None),
         retrieval_policy=config.recall_policy(),
+        gatekeeper=gatekeeper,
     )
     core.recall_diagnostics.writer.observe = lambda: worker_observation(config.binding)
     ingress_authorizer = owner_proof = None
@@ -1006,14 +1034,14 @@ def build_runtime_instance(
         # runtime up into adapters, kept to the call (it would add about twenty modules to every worker start).
         from ..adapters.hermes.authorization import build_ingress_authorizer, build_owner_proof
 
-        ingress_authorizer = build_ingress_authorizer(config.binding)
+        ingress_authorizer = build_ingress_authorizer(config.binding)  # pyright: ignore[reportArgumentType]
         # The adapters name the installed package's ``InstanceBinding``, which pyright reads as another class than
         # this module's.
         owner_proof = build_owner_proof(config.binding)  # pyright: ignore[reportArgumentType]
     elif config.host_adapter == "codex":
         from ..adapters.clients.authorization import build_ingress_authorizer
 
-        ingress_authorizer = build_ingress_authorizer(config.binding)
+        ingress_authorizer = build_ingress_authorizer(config.binding)  # pyright: ignore[reportArgumentType]
     instance = RuntimeInstance(
         config=config,
         core=core,

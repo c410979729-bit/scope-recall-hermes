@@ -409,6 +409,7 @@ def test_truncated_host_entry_is_not_a_complete_statement(tmp_path, host):
     home.mkdir()
     project.mkdir()
     if host == "claude-code":
+        (project / ".git").mkdir()
         memory = home / "memory" / "MEMORY.md"
         memory.parent.mkdir()
         settings = home / "settings.json"
@@ -445,6 +446,8 @@ def test_claude_default_project_directory_and_project_overrides(tmp_path_factory
     project = tmp_path / "TEST-project"
     home.mkdir()
     (project / ".claude").mkdir(parents=True)
+    # The test boundary can be inside another Git worktree.
+    (project / ".git").mkdir()
     (home / "settings.json").write_text(json.dumps({"autoMemoryEnabled": False}), encoding="utf-8")
     (project / ".claude" / "settings.local.json").write_text(json.dumps({"autoMemoryEnabled": True}), encoding="utf-8")
     slug = "".join(c if c.isascii() and c.isalnum() else "-" for c in str(project.resolve()))
@@ -466,6 +469,7 @@ def test_claude_project_policy_precedence_and_invalid_settings(tmp_path, monkeyp
     policy_root = tmp_path / "TEST-program-files"
     home.mkdir()
     (project / ".claude").mkdir(parents=True)
+    (project / ".git").mkdir()
     policy = policy_root / "ClaudeCode" / "managed-settings.json"
     policy.parent.mkdir(parents=True)
     (home / "settings.json").write_text(json.dumps({"autoMemoryEnabled": True}), encoding="utf-8")
@@ -514,6 +518,7 @@ def test_claude_managed_dropins_override_project_settings(tmp_path, monkeypatch)
     policy_root = tmp_path / "TEST-program-files"
     home.mkdir()
     project.mkdir()
+    (project / ".git").mkdir()
     dropins = policy_root / "ClaudeCode" / "managed-settings.d"
     policy_dir = policy_root / "ClaudeCode"
     monkeypatch.setattr("scope_recall.adapters.host_memory._claude_policy_directory", lambda env: policy_dir)

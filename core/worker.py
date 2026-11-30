@@ -25,7 +25,7 @@ from .failure_policy import (
 )
 from .importance import backfill_importance
 from .reflection_storage import queue_reflections
-from .session_brief import rebuild_scope
+from .session_brief import dirty_scopes, rebuild_scope
 from .source_storage import backfill_secret_scans
 from .storage import SQLiteStorage
 from .summary_storage import queue_summaries
@@ -242,6 +242,7 @@ def _resume_admission(
     with storage.write(context, remaining_seconds=min(1.0, left)) as tx:
         tx.candidates.backfill(now=clock.utc_now(), limit=page)
         tx.candidates.retire_unresolved_backlog(now=clock.utc_now())
+        tx.candidates.prune_unreachable_triggers(now=clock.utc_now())
         tx.candidates.archive_dormant(now=clock.utc_now(), limit=page)
         if not candidate_available:
             tx.candidates.mark_capability_unavailable()
@@ -348,6 +349,27 @@ def _other_work_ready(storage, clock, context, started: float, budget: float, ki
         return tx.work.other_work_ready(now=clock.utc_now(), kinds=kinds)
 
 
+def _schedule_settled_chunk(run_chunk, clock, config: WorkerConfig, settled: tuple, stale: tuple, sweep: str | None):
+    """Queue settled candidates and close stale pending rows in one write chunk, clearing ``sweep`` if unscheduled."""
+    if not settled and not stale:
+        return sweep
+    settled_written = False
+
+    def _step(tx) -> int:
+        nonlocal settled_written
+        if settled:
+            tx.candidates.schedule_settled_candidates(
+                now=clock.utc_now(), limit=min(config.candidate_batch_limit, config.max_items), refs=settled
+            )
+            settled_written = True
+        if stale:
+            tx.candidates.settle_stale_pending(stale, now=clock.utc_now())
+        return 0
+
+    run_chunk(_step)
+    return None if (settled and not settled_written) else sweep
+
+
 def _recover_failed_work(
     storage,
     clock,
@@ -380,71 +402,91 @@ def _recover_failed_work(
             stale = tx.candidates.stale_pending(now=clock.utc_now(), limit=STALE_PENDING_PAGE)
     left = budget_left(started, clock, budget)
     if left <= 0:
-        return 0, sweep
-    with storage.write(context, remaining_seconds=left) as tx:
-        recovery_page = min(MAX_RECOVERY_PAGE, config.max_items)
-        backfill_importance(tx, limit=128)
-        backfill_secret_scans(
+        return 0, (None if settled else sweep)
+    recovery_page = min(MAX_RECOVERY_PAGE, config.max_items)
+    recovered = 0
+
+    def _run_write_chunk(step) -> int:
+        rem = budget_left(started, clock, budget)
+        if rem <= 0:
+            return 0
+        chunk_started = clock.monotonic()
+        with storage.write(context, remaining_seconds=rem) as tx:
+            delta = step(tx) or 0
+        if clock.monotonic() - chunk_started >= 0.05 and budget_left(started, clock, budget) > PAGE_TURN_SECONDS:
+            time.sleep(PAGE_TURN_SECONDS)
+        return int(delta)
+
+    _run_write_chunk(lambda tx: backfill_importance(tx, limit=128))
+    _run_write_chunk(
+        lambda tx: backfill_secret_scans(
             tx,
             now=clock.utc_now(),
             limit=min(8, config.max_items),
             remaining=lambda: budget_left(started, clock, budget),
         )
-        recovered = tx.work.recover_invalid_derivations(
-            now=clock.utc_now(), allowed_work_types=allowed, limit=recovery_page
+    )
+    recovered += _run_write_chunk(
+        lambda tx: (
+            tx.work.recover_invalid_derivations(now=clock.utc_now(), allowed_work_types=allowed, limit=recovery_page)
+            + (tx.claims.close_unplaceable_updates(limit=64) and 0)
         )
-        # Corrections recorded with no claim to settle them (``close_unplaceable_updates``).
-        tx.claims.close_unplaceable_updates(limit=64)
-        if "consolidate" in allowed:
-            if callable(getattr(entity_model, "judge", None)):
-                queue_summaries(tx, now=clock.utc_now(), limit=128, enabled=config.summary_capable)
-                queue_entity_backfill(
-                    tx,
-                    now=clock.utc_now(),
-                    limit=min(8, config.max_items),
-                    yield_to=allowed & {"evaluate_candidate"},
-                )
-            recovered += tx.work.recover_oversized_consolidations(
+    )
+    if "consolidate" in allowed:
+        if callable(getattr(entity_model, "judge", None)):
+            _run_write_chunk(
+                lambda tx: (
+                    queue_summaries(tx, now=clock.utc_now(), limit=128, enabled=config.summary_capable),
+                    queue_entity_backfill(
+                        tx,
+                        now=clock.utc_now(),
+                        limit=min(8, config.max_items),
+                        yield_to=allowed & {"evaluate_candidate"},
+                    ),
+                    0,
+                )[-1]
+            )
+        recovered += _run_write_chunk(
+            lambda tx: tx.work.recover_oversized_consolidations(
                 now=clock.utc_now(), formatter=consolidation_messages, limit=min(8, config.max_items)
             )
-        if "evaluate_candidate" in allowed:
-            # Evidence stops arriving silently, so something has to notice.
-            # observe_source does not schedule while a candidate is still
-            # collecting; this is where a settled one finally gets its one
-            # evaluation.  See core/candidate_debounce.py.  A pass queues at
-            # most what it can also evaluate, and stops queueing entirely once
-            # the queue is deeper than passes can reach, so a backlog cannot
-            # grow on its own: what is not queued now waits and is queued later.
-            if settled:
-                tx.candidates.schedule_settled_candidates(
-                    now=clock.utc_now(), limit=min(config.candidate_batch_limit, config.max_items), refs=settled
-                )
-            # Pending with nothing new to ask (``stale_pending``) is returned to waiting for evidence.
-            if stale:
-                tx.candidates.settle_stale_pending(stale, now=clock.utc_now())
-            recovered += tx.candidates.reschedule_budget_blocked_candidates(
-                now=clock.utc_now(), limit=min(8, config.max_items)
-            )
-            # The candidate twin of recover_oversized_consolidations, which
-            # filters work_type='consolidate' and reformats a single source, so
-            # it never reaches these rows.
-            recovered += tx.candidates.recover_oversized_evaluations(
-                now=clock.utc_now(), formatter=candidate_evaluation_messages, limit=min(8, config.max_items)
-            )
-            # An attempt begun and never finished leaves nothing recorded; the
-            # candidate would wait for evidence it already has.
-            recovered += tx.work.recover_interrupted_attempts(
-                now=clock.utc_now(), allowed_work_types=allowed, limit=min(8, config.max_items)
-            )
-        recovered += tx.work.recover_transient_failures(
-            now=clock.utc_now(),
-            allowed_work_types=allowed,
-            cooldown_seconds=config.auto_retry_cooldown_seconds,
-            max_recoveries=config.max_auto_recoveries,
-            limit=recovery_page,
         )
-        if "purge" in allowed:
-            recovered += tx.deletions.requeue_unfinished_purges(now=clock.utc_now(), limit=min(8, config.max_items))
+    if "evaluate_candidate" in allowed:
+        # Evidence stops arriving silently, so something has to notice.
+        # observe_source does not schedule while a candidate is still
+        # collecting; this is where a settled one finally gets its one
+        # evaluation.  See core/candidate_debounce.py.  A pass queues at
+        # most what it can also evaluate, and stops queueing entirely once
+        # the queue is deeper than passes can reach, so a backlog cannot
+        # grow on its own: what is not queued now waits and is queued later.
+        sweep = _schedule_settled_chunk(_run_write_chunk, clock, config, settled, stale, sweep)
+        recovered += _run_write_chunk(
+            lambda tx: (
+                tx.candidates.reschedule_budget_blocked_candidates(now=clock.utc_now(), limit=min(8, config.max_items))
+                + tx.candidates.recover_oversized_evaluations(
+                    now=clock.utc_now(), formatter=candidate_evaluation_messages, limit=min(8, config.max_items)
+                )
+                + tx.work.recover_interrupted_attempts(
+                    now=clock.utc_now(), allowed_work_types=allowed, limit=min(8, config.max_items)
+                )
+            )
+        )
+    recovered += _run_write_chunk(
+        lambda tx: (
+            tx.work.recover_transient_failures(
+                now=clock.utc_now(),
+                allowed_work_types=allowed,
+                cooldown_seconds=config.auto_retry_cooldown_seconds,
+                max_recoveries=config.max_auto_recoveries,
+                limit=recovery_page,
+            )
+            + (
+                tx.deletions.requeue_unfinished_purges(now=clock.utc_now(), limit=min(8, config.max_items))
+                if "purge" in allowed
+                else 0
+            )
+        )
+    )
     return recovered, sweep
 
 
@@ -579,13 +621,31 @@ def _group_request_floor(budget: float, lease_seconds: float) -> float:
 
 
 def _refresh_briefs(storage, clock, context, started, budget):
-    """Backfill manifests at worker wakeup without calling an auxiliary model."""
+    """Backfill changed manifests at worker wakeup, checking signatures in a read first."""
     left = budget_left(started, clock, budget)
-    if left <= 0:
+    if left <= 0 or not context.allowed_scope_ids:
         return
-    with storage.write(context, remaining_seconds=left) as tx:
-        for scope_id in sorted(context.allowed_scope_ids):
-            rebuild_scope(tx, scope_id, clock.utc_now())
+    scopes = sorted(context.allowed_scope_ids)
+    with storage.read(context, remaining_seconds=left) as tx:
+        dirty = dirty_scopes(tx, scopes, clock.utc_now())
+    if not dirty:
+        return
+    for offset in range(0, len(dirty), 16):
+        left = budget_left(started, clock, budget)
+        if left <= 0:
+            break
+        batch = dirty[offset : offset + 16]
+        batch_started = clock.monotonic()
+        with storage.write(context, remaining_seconds=left) as tx:
+            now = clock.utc_now()
+            for scope_id in batch:
+                rebuild_scope(tx, scope_id, now)
+        if (
+            offset + 16 < len(dirty)
+            and clock.monotonic() - batch_started >= 0.05
+            and budget_left(started, clock, budget) > PAGE_TURN_SECONDS
+        ):
+            time.sleep(PAGE_TURN_SECONDS)
 
 
 def _claim_idle(storage, clock, context, config, allowed, fresh_lane, started, budget):

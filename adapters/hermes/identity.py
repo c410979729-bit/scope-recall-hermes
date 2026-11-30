@@ -138,6 +138,8 @@ class HermesIdentity:
     owner_private_scope_id: str
     runtime_audience: RuntimeAudience
     read_only: bool
+    #: Alternate stable sender identifier in a second platform namespace (e.g. Feishu union_id).
+    user_id_alt: str = ""
     #: The user's name as the gateway passes it (Telegram's first and last name); empty where it passes none.
     user_name: str = ""
     #: The remote host's OS-account principal, supplied only by its authenticated forwarding adapter.
@@ -145,7 +147,10 @@ class HermesIdentity:
 
     @property
     def writable_scope_ids(self) -> frozenset[str]:
-        return frozenset() if self.read_only else self.runtime_audience.writable_scope_ids
+        if self.read_only:
+            return frozenset()
+        writable = self.runtime_audience.writable_scope_ids & self.runtime_audience.allowed_scope_ids
+        return writable if self.local_scope_id in writable else frozenset()
 
     @property
     def local_scope_id(self) -> str:
@@ -167,7 +172,7 @@ class HermesIdentity:
         and the session was bound as the person at this machine (``bind_hermes_identity``).
         """
         user = self.scope.user_id
-        if sender_id == user:
+        if sender_id == user or (self.user_id_alt and sender_id == self.user_id_alt):
             return True
         local = self.scope.platform == "cli" or self.scope.platform in LOCAL_PLATFORMS
         return (
@@ -506,6 +511,7 @@ def bind_hermes_identity(session_id: str, **kwargs: object) -> HermesIdentity:
         owner_private_scope_id=owner_private_scope_id,
         runtime_audience=runtime_audience,
         read_only=agent_context in _NON_PRIMARY_CONTEXTS or not runtime_audience.writable_scope_ids,
+        user_id_alt="" if conversation else str(kwargs.get("user_id_alt") or "").strip(),
         user_name=_user_name(kwargs.get("user_name")),
         local_account_principal=str(account) if account is not None else None,
     )
@@ -533,7 +539,9 @@ def switch_hermes_identity(
     A missing principal inherits only on the same platform. An explicit empty
     principal must pass the normal CLI fallback/non-CLI missing-principal gate.
     """
-    values = switched_scope({**asdict(current.scope), "user_name": current.user_name}, kwargs)
+    values = switched_scope(
+        {**asdict(current.scope), "user_id_alt": current.user_id_alt, "user_name": current.user_name}, kwargs
+    )
     fresh = bind_hermes_identity(
         new_session_id,
         hermes_home=current.hermes_home,

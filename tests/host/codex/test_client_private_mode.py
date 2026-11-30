@@ -25,9 +25,9 @@ def _cached_rules(config, value):
     (config["state_dir"] / "private-rules.json").write_text(json.dumps({"private_rules": value}), encoding="utf-8")
 
 
-def _fake_transport(monkeypatch, *, private_rules=False):
+def _fake_transport(monkeypatch, *, private_rules=False, answer=None):
     """Count physical requests and simulate outages without contacting a server."""
-    transport = SimpleNamespace(away=False, connections=0, calls=[], private_rules=private_rules)
+    transport = SimpleNamespace(away=False, connections=0, calls=[], private_rules=private_rules, answer=answer)
 
     class Connection:
         def __init__(self, *args, **kwargs):
@@ -44,15 +44,20 @@ def _fake_transport(monkeypatch, *, private_rules=False):
 
         def getresponse(self):
             if self.path.endswith("/private/check"):
+                blocked = bool(transport.private_rules)
                 answer = dict(
-                    mode="full",
-                    capture_blocked=True,
-                    recall_blocked=True,
-                    decisions=[True] * len(self.body["times"]),
+                    mode="full" if blocked else "none",
+                    capture_blocked=blocked,
+                    recall_blocked=blocked,
+                    decisions=[blocked] * len(self.body["times"]),
                     private_rules=transport.private_rules,
                 )
             else:
-                answer = dict(result={}, private_rules=transport.private_rules)
+                answer = (
+                    transport.answer
+                    if transport.answer is not None
+                    else dict(result={}, private_rules=transport.private_rules)
+                )
             return SimpleNamespace(status=200, read=lambda: json.dumps(answer).encode())
 
         def close(self):
@@ -83,8 +88,14 @@ def test_remote_without_known_rules_spools_offline_and_replays_on_next_hook(tmp_
     remote_client.run_hook(
         config, json.dumps(dict(hook_event_name="SessionStart", session_id="TEST-session-1")).encode()
     )
-    assert [path for path, _body in transport.calls] == ["/hook"] * 3
-    assert [body["payload"].get("last_assistant_message") for _path, body in transport.calls[1:]] == [
+    assert [path for path, _body in transport.calls] == [
+        "/private/check",
+        "/private/check",
+        "/hook",
+        *(["/private/check", "/hook"] * 2),
+    ]
+    hook_bodies = [body for path, body in transport.calls if path == "/hook"]
+    assert [body["payload"].get("last_assistant_message") for body in hook_bodies[1:]] == [
         "TEST offline body",
         "TEST cooldown body",
     ]
@@ -99,13 +110,13 @@ def test_remote_first_content_answer_enables_strict_checks_for_next_process(tmp_
     transport = _fake_transport(monkeypatch, private_rules=True)
     payload = dict(hook_event_name="Stop", session_id="TEST-session-1", last_assistant_message="TEST body")
     remote_client.run_hook(config, json.dumps(payload).encode())
-    assert [path for path, _body in transport.calls] == ["/hook"], "ordinary hooks need no metadata round trips"
+    assert [path for path, _body in transport.calls] == ["/private/check"]
     assert json.loads((config["state_dir"] / "private-rules.json").read_text(encoding="utf-8")) == {
         "private_rules": True
     }
     config = remote_client.load_client_config(config["config"])
     remote_client.run_hook(config, json.dumps(payload).encode())
-    assert [path for path, _body in transport.calls] == ["/hook", "/private/check"]
+    assert [path for path, _body in transport.calls] == ["/private/check", "/private/check"]
     assert list(remote_client._spool_dir(config).glob("*.json")) == []
 
 
@@ -145,8 +156,9 @@ def test_flush_uses_the_rule_answer_received_from_the_preceding_record(tmp_path,
             dict(hook_event_name="Stop", session_id="TEST-session-1", last_assistant_message=f"TEST queued {number}"),
             NOW,
         )
-    assert remote_client.flush_spool(config) == 1
-    assert [path for path, _body in transport.calls] == ["/hook", "/private/check"]
+    assert remote_client.flush_spool(config) == 0
+    assert transport.connections == 3
+    assert [path for path, _body in transport.calls] == ["/private/check", "/private/check"]
     assert list(remote_client._spool_dir(config).glob("*.json")) == []
 
 
@@ -517,15 +529,14 @@ def test_remote_rechecks_after_spooling_before_content_send(tmp_path, monkeypatc
         ]
     )
     monkeypatch.setattr(remote_client, "_private_check", lambda *args: next(states))
-    post = Mock(return_value={})
-    monkeypatch.setattr(remote_client, "_post", post)
+    transport = _fake_transport(monkeypatch, private_rules=True)
     remote_client.run_hook(
         config,
         json.dumps(
             dict(hook_event_name="Stop", session_id="TEST-session-1", last_assistant_message="TEST body")
         ).encode(),
     )
-    assert post.call_count == 0
+    assert transport.connections == 1 and transport.calls == []
     assert list(remote_client._spool_dir(config).glob("*.json")) == []
 
 
@@ -608,12 +619,10 @@ def test_remote_mixed_record_drops_private_lines_and_advances_cursor(tmp_path, m
         )
 
     monkeypatch.setattr(remote_client, "_private_batch", batch)
-    sent = []
-    monkeypatch.setattr(
-        remote_client, "_post", lambda _config, body, _timeout: sent.append(body) or dict(through=20, result={})
-    )
+    transport = _fake_transport(monkeypatch, answer=dict(through=20, result={}))
     remote_client.run_hook(config, json.dumps(dict(hook_event_name="SessionEnd", session_id="TEST-session-1")).encode())
-    assert len(sent) == 1
+    assert [path for path, _body in transport.calls] == ["/hook"]
+    sent = [body for _path, body in transport.calls]
     assert "TEST private" not in json.dumps(sent)
     assert sent[0]["record"]["lines"][0] == [10, None]
     assert sent[0]["record"]["lines"][1][1]["text"] == "TEST public"
@@ -810,6 +819,50 @@ def test_remote_content_connection_rechecks_privacy_after_connect(tmp_path, monk
     assert sent == []
 
 
+@pytest.mark.parametrize("cache_updates", [False, True], ids=["unchanged", "metadata-updates"])
+@pytest.mark.parametrize("replay", [False, True], ids=["foreground", "replay"])
+def test_remote_allowed_hook_checks_after_opening_content_connection(tmp_path, monkeypatch, cache_updates, replay):
+    """The last metadata check uses the same occurrence after the content connection opens."""
+    config = _client(tmp_path, "codex" if replay else "workbuddy", 1)
+    _cached_rules(config, True)
+    calls = []
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            self.sock = SimpleNamespace(settimeout=lambda value: None)
+
+        def connect(self):
+            calls.append("connected")
+            if cache_updates:
+                _cached_rules(config, False)
+
+        def request(self, _method, _path, **_kwargs):
+            calls.append("sent")
+
+        def getresponse(self):
+            return SimpleNamespace(status=200, read=lambda: b'{"result": {}}')
+
+        def close(self):
+            pass
+
+    def check(_config, body, _timeout):
+        assert body["observed_at"] == NOW
+        calls.append("checked")
+        return dict(mode="none", capture_blocked=False, recall_blocked=False)
+
+    monkeypatch.setattr(remote_client.http.client, "HTTPConnection", Connection)
+    monkeypatch.setattr(remote_client, "_private_check", check)
+    monkeypatch.setattr(remote_client, "_now", lambda: NOW)
+    payload = dict(hook_event_name="Stop", session_id="TEST-session-1")
+    if replay:
+        remote_client._spool(config, payload, NOW)
+        assert remote_client.flush_spool(config) == 1
+        assert calls == ["checked", "connected", "checked", "sent"]
+    else:
+        assert remote_client.run_hook(config, json.dumps(payload).encode()) == {}
+        assert calls == ["connected", "checked", "sent"]
+
+
 @pytest.mark.parametrize("mode", ["none", "read-only"])
 def test_server_never_recalls_an_uncalibrated_private_prompt_after_off(client_store, monkeypatch, mode):
     hook, core, ctx, clock, owner = _bound(client_store, "codex")
@@ -868,8 +921,7 @@ def test_read_only_sends_only_questions_that_were_never_full_private(client_stor
             server, remote_client.private_metadata(body, times)
         ),
     )
-    sent = []
-    monkeypatch.setattr(remote_client, "_post", lambda config, body, seconds: sent.append(body) or dict(result={}))
+    transport = _fake_transport(monkeypatch, private_rules=True)
     at = NOW if private else clock.now
     body = dict(
         observed_at=at,
@@ -883,6 +935,6 @@ def test_read_only_sends_only_questions_that_were_never_full_private(client_stor
         client = _client(tmp_path, "codex", 1)
         _cached_rules(client, True)
         remote_client._send_checked(client, body, remote_client.time.monotonic() + 10)
-        assert len(sent) == (0 if private else 1)
+        assert [path for path, _body in transport.calls] == ([] if private else ["/hook"])
     finally:
         hook.close()

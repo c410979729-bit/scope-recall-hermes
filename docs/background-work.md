@@ -235,6 +235,9 @@ or pinned preferences and constraints. A briefing contains at most three tasks, 
 days, and eight preferences or constraints. Each line includes its type, content, time and reference. It uses existing
 facts and task resumes without calling a model. At delivery the current scope, evidence versions, private mode,
 deletion, suppression and source holds are checked again. A changed or unavailable item is omitted.
+In a shared store, opening a conversation includes decisions from that conversation or its bound project and branch.
+Pin an unbound decision to include it across conversations. A working directory alone does not establish a project.
+Questions can still retrieve relevant decisions across conversations.
 
 The runtime settings `session_brief_enabled` and `session_brief_tokens` control delivery; the defaults are enabled
 and 1024 estimated tokens. Claude Code and Codex receive the briefing at session start and after a compaction event.

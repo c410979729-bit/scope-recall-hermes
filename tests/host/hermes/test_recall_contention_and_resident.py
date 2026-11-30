@@ -669,3 +669,91 @@ def test_hermes_resident_handler_reads_profile_dotenv_without_host_secret_scope(
         )
     finally:
         handler.close()
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["socket_late", "server_deadline_exceeded", "resident_incomplete_deadline", "resident_exception_deadline"],
+)
+def test_prefetch_resident_timeout_delivers_brief_without_second_in_process_recall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    """When resident recall times out during prefetch, Hermes does not launch a second 5 s in-process recall."""
+    hermes_home, _attached = _seed_shared_hermes_store(tmp_path)
+    provider = ScopeRecallHermesAdapter()
+    provider.initialize(
+        "TEST-timeout-cli",
+        hermes_home=str(hermes_home),
+        agent_identity="TEST-agent",
+        agent_workspace="default",
+        platform="cli",
+    )
+    budgets_seen: list[float] = []
+
+    class FakeTimeoutRecaller:
+        def __init__(self, _home: Path, _host: str) -> None:
+            self.outcome: str | None = None
+
+        def __call__(self, _payload, _refs, _fences, budget_seconds: float):
+            budgets_seen.append(budget_seconds)
+            if failure_mode == "socket_late":
+                self.outcome = "late"
+                return None
+            self.outcome = "answered"
+            if failure_mode == "resident_incomplete_deadline":
+                return {"packet": None}, {
+                    "last_reason": "recall_incomplete",
+                    "recall_error_detail": "deadline_exceeded_collect",
+                }
+            if failure_mode == "resident_exception_deadline":
+                return {"packet": None}, {
+                    "last_reason": "recall_exception",
+                    "recall_error_detail": "ContractError:DEADLINE_EXCEEDED",
+                }
+            return {"packet": None}, {"last_reason": "deadline_exceeded"}
+
+    try:
+        monkeypatch.setattr(local_endpoint, "Recaller", FakeTimeoutRecaller)
+        monkeypatch.setattr(
+            provider._require_core(),
+            "recall_packet",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not rerun recall_packet after timeout")),
+        )
+        provider.on_turn_start(1, "OrchidVault policy check", session_id="TEST-timeout-cli")
+        text = provider.prefetch("What is the OrchidVault policy?", session_id="TEST-timeout-cli")
+        assert isinstance(text, str)
+        assert len(budgets_seen) == 1
+        assert 5.5 <= budgets_seen[0] <= 6.5
+    finally:
+        provider.shutdown()
+
+
+def test_prefetch_resident_refused_falls_back_to_in_process_recall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fast HTTP 400 refusal (e.g. >64 current_refs) preserves in-process recall fallback."""
+    hermes_home, _attached = _seed_shared_hermes_store(tmp_path)
+    provider = ScopeRecallHermesAdapter()
+    provider.initialize(
+        "TEST-refused-cli",
+        hermes_home=str(hermes_home),
+        agent_identity="TEST-agent",
+        agent_workspace="default",
+        platform="cli",
+    )
+
+    class FakeRefusedRecaller:
+        def __init__(self, _home: Path, _host: str) -> None:
+            self.outcome: str | None = None
+
+        def __call__(self, _payload, _refs, _fences, _budget_seconds: float):
+            self.outcome = "refused"
+            return None
+
+    try:
+        monkeypatch.setattr(local_endpoint, "Recaller", FakeRefusedRecaller)
+        provider.on_turn_start(1, "OrchidVault policy check", session_id="TEST-refused-cli")
+        text = provider.prefetch("What is the OrchidVault policy?", session_id="TEST-refused-cli")
+        assert "private passphrase policy" in text
+    finally:
+        provider.shutdown()

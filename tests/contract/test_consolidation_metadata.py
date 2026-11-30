@@ -34,6 +34,17 @@ def test_batch_sources_come_from_the_request_in_its_order(app, mode):
     validate_payload("consolidation_result", decoded)
 
 
+def test_candidate_verdict_normalizes_optional_conditions_before_strict_validation(app):
+    core, ctx = app
+    source = capture(core, ctx, "TEST-build result ready.")
+    proposal = draft(source, kind="fact", subject="TEST-build", predicate="result", value="ready")
+    candidate = _candidate(source, proposal["evidence_spans"])
+    proposal["conditions"] = None
+    value = consolidation_payload(source, claims=[proposal])
+    decoded = decode_consolidation_result(json.dumps(value), (source,), candidate=candidate)
+    assert decoded["claim_proposals"][0]["conditions"] == []
+
+
 @pytest.mark.parametrize("field", ["evidence_refs", "source_watermark", "episode_ref"])
 @pytest.mark.parametrize("missing", [True, False])
 def test_resume_metadata_is_bound_to_the_request(app, field, missing):
@@ -327,3 +338,51 @@ def test_nested_null_arrays_are_not_defaulted(app, field, nested):
     with pytest.raises(ContractError) as failure:
         decode_consolidation_result(json.dumps(value), (source,))
     assert failure.value.field == f"{field}[0].{nested}"
+
+
+def test_unspanned_candidate_verdict_completes_as_insufficient_evidence(app):
+    from test_candidate_lifecycle import _candidate as stored_candidate
+    from test_candidate_lifecycle import _finish_source_work
+
+    core, ctx = app
+    saved, _source, _proposal, _ = stored_candidate(core, ctx)
+    _finish_source_work(core)
+
+    class UnspannedCandidate:
+        calls = 0
+
+        def evaluate_candidate(self, candidate, sources, **kwargs):
+            self.calls += 1
+            return '{"claim_proposals":[{"value_text":"蓝色","evidence_spans":[]}]}'
+
+    model = UnspannedCandidate()
+    receipt = core.drain_worker(ctx, consolidation=model, max_items=1, remaining_seconds=20)
+    assert model.calls == 1 and receipt.completed == 1 and receipt.retried == receipt.failed == 0
+    assert [claim.state for claim in core.claim_history(ctx, saved.ref)] == ["proposed"]
+
+
+def test_candidate_verdict_normalizes_out_of_taxonomy_entity_type_strings(app):
+    core, ctx = app
+    source = capture(core, ctx, "TEST-service runs on port 8080.")
+    proposal = draft(source, kind="fact", subject="TEST-service", predicate="port", value="8080")
+    candidate = _candidate(source, proposal["evidence_spans"])
+
+    for raw_type, expected in (("software", "unknown"), ("", "unknown"), ("  Project ", "project")):
+        item = dict(proposal, entity_type=raw_type)
+        decoded = decode_consolidation_result(
+            json.dumps(consolidation_payload(source, claims=[item])), (source,), candidate=candidate
+        )
+        assert decoded["claim_proposals"][0]["entity_type"] == expected
+
+    # Non-string structural corruption on entity_type still fails validation, as does strict non-lenient decoding.
+    bad_type = dict(proposal, entity_type=123)
+    with pytest.raises(ContractError) as exc_info:
+        decode_consolidation_result(
+            json.dumps(consolidation_payload(source, claims=[bad_type])), (source,), candidate=candidate
+        )
+    assert exc_info.value.field == "claim_proposals[0].entity_type"
+
+    strict_out_of_enum = dict(proposal, entity_type="software")
+    with pytest.raises(ContractError) as strict_exc:
+        decode_consolidation_result(json.dumps(consolidation_payload(source, claims=[strict_out_of_enum])), (source,))
+    assert strict_exc.value.field == "claim_proposals[0].entity_type"

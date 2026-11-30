@@ -237,3 +237,60 @@ def test_objects_without_a_ref_are_not_treated_as_one_object():
     assert distinct.admits(_Obj("一样的正文")) is True
     assert distinct.admits(_Obj("一样的正文")) is False
     assert distinct.collapsed == 1
+
+
+class _ToolObs(_Obj):
+    def __init__(self, content: str, ref: str, origin: str = "tool_observation") -> None:
+        super().__init__(content, kind="event")
+        self.ref = ref
+        self.origin = origin
+
+
+def test_todo_checklist_status_transitions_collapse_while_distinct_lists_survive():
+    """Repeated host todo snapshots differing only by status fold to one slot without folding distinct checklists."""
+    import json
+
+    snap_pending = json.dumps(
+        {
+            "todos": [
+                {"id": "1", "content": "Inspect recall logs", "status": "in_progress"},
+                {"id": "2", "content": "Run regression suite", "status": "pending"},
+            ],
+            "count": 2,
+        }
+    )
+    snap_done = json.dumps(
+        {
+            "todos": [
+                {"id": "1", "content": "Inspect recall logs", "status": "completed"},
+                {"id": "2", "content": "Run regression suite", "status": "in_progress"},
+            ],
+            "completed": 1,
+            "count": 2,
+        }
+    )
+    snap_other = json.dumps(
+        {
+            "todos": [
+                {"id": "1", "content": "Upgrade remote endpoints", "status": "pending"},
+            ]
+        }
+    )
+    distinct = DistinctContent()
+    assert distinct.admits(_ToolObs(snap_pending, "obs-1")) is True
+    assert distinct.admits(_ToolObs(snap_done, "obs-2")) is False
+    assert distinct.admits(_ToolObs(snap_other, "obs-3")) is True
+    assert distinct.admits(_ToolObs(snap_done, "msg-1", origin="human_direct")) is True
+    snap_zero = json.dumps({"todos": [{"id": 0, "content": "Zero id item", "status": "pending"}]})
+    snap_empty_id = json.dumps({"todos": [{"id": "", "content": "Zero id item", "status": "pending"}]})
+    snap_assigned = json.dumps(
+        {"todos": [{"id": "1", "content": "Inspect recall logs", "status": "pending", "assignee": "Alice"}]}
+    )
+    snap_reassigned = json.dumps(
+        {"todos": [{"id": "1", "content": "Inspect recall logs", "status": "pending", "assignee": "Bob"}]}
+    )
+    assert distinct.admits(_ToolObs(snap_zero, "obs-4")) is True
+    assert distinct.admits(_ToolObs(snap_empty_id, "obs-5")) is True
+    assert distinct.admits(_ToolObs(snap_assigned, "obs-6")) is True
+    assert distinct.admits(_ToolObs(snap_reassigned, "obs-7")) is True
+    assert distinct.collapsed == 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from difflib import SequenceMatcher
 
 from ..contracts import ContractError
@@ -13,6 +14,15 @@ from .subject_binding import names_a_thing
 from .work_storage import _lease_remaining
 
 _FIRST_PERSON_LABELS = SELF_SUBJECTS | frozenset({"i", "me", "my", "mine", "myself"})
+_QUANTIFIED_NOUN_PHRASE = re.compile(
+    r"^(?:同一个|同一批|同一份|同一套|同一条|同一处|同一种|同一台|"
+    r"(?:两|几|多|每|各|某|任一|任何)(?:个|批|份|套|条|处|台|种|类|次|轮|步|项)\s*|"
+    r"(?:一|二|三|四|五|六|七|八|九|十|\d+)(?:个|批|份|套|种|类|次|轮|步|项)\s*|"
+    r"(?:一|二|三|四|五|六|七|八|九|十|\d+)(?:台|条|处)(?:\s|$|(?:机器|服务器|设备|主机|记录|消息|数据|规则|文件|地方|目录))|"
+    r"(?:all|every|each|any|multiple|several|both|two|three)\s+"
+    r"(?:agents?|files?|places?|workspaces?|items?|tasks?|users?|steps?)\b)",
+    re.I,
+)
 
 
 def _is_bare_version_or_hex(cleaned: str) -> bool:
@@ -36,7 +46,12 @@ def eligible_entity_name(name: object) -> bool:
     if not 1 <= len(raw) <= 240 or raw.startswith(("principal:", "summary:", "unresolved-source:")):
         return False
     cleaned = " ".join(raw.strip("`\"'“”‘’").split())
-    if len(cleaned) < 2 or cleaned.casefold() in _FIRST_PERSON_LABELS or not names_a_thing(cleaned):
+    if (
+        len(cleaned) < 2
+        or cleaned.casefold() in _FIRST_PERSON_LABELS
+        or _QUANTIFIED_NOUN_PHRASE.search(cleaned) is not None
+        or not names_a_thing(cleaned)
+    ):
         return False
     if cleaned.startswith("-") and len(cleaned) > 1 and (cleaned[1].isalnum() or cleaned[1] == "-"):
         return False

@@ -337,3 +337,103 @@ def test_hermes_uncommitted_capture_cannot_authorize(native_hermes, monkeypatch,
     w.observe()
     w.seal()
     assert w.invoke()["error"]["field"] == "request_message_binding"
+
+
+def test_repeated_collector_loads_replace_middleware_without_stacking(surface, monkeypatch):
+    """Hermes builds a fresh _ProviderCollector per AIAgent; middleware must replace in place."""
+    if not hasattr(surface.adapter, "handle_tool_call"):
+        pytest.skip("Hermes middleware seam")
+    claim, body = mutation(surface, "revise")
+    adapter = surface.adapter
+    command = "Please correct TEST-project 配色: 银色。"
+    adapter.on_turn_start(1, command)
+    monkeypatch.setattr(hooks, "_iter_hook_callbacks", lambda: ())
+    chains = {"llm_execution": [], "tool_execution": []}
+    latest_hooks = {}
+
+    class Handle:
+        def __init__(self, items, fn):
+            self._items, self._fn = items, fn
+
+        def dispose(self):
+            if self._fn in self._items:
+                self._items.remove(self._fn)
+
+    class Collector:
+        profile_name = "TEST-collector-profile"
+
+        def register_hook(self, name, fn):
+            latest_hooks[name] = fn
+
+        def register_middleware(self, kind, fn):
+            chains[kind].append(fn)
+            return Handle(chains[kind], fn)
+
+    for _ in range(400):
+        latest_hooks.clear()
+        hooks.register_capture_hooks(Collector(), adapter)
+
+    assert len(chains["llm_execution"]) == 1
+    assert len(chains["tool_execution"]) == 1
+
+    class SecondProfileCollector(Collector):
+        profile_name = "TEST-other-profile"
+
+    hooks.register_capture_hooks(SecondProfileCollector(), adapter)
+    assert len(chains["llm_execution"]) == 2
+    assert len(chains["tool_execution"]) == 2
+
+    def run_chain(kind, payload_key, payload, terminal, **kw):
+        callbacks = list(chains[kind])
+
+        def step(index, current):
+            if index >= len(callbacks):
+                return terminal(current)
+            return callbacks[index](
+                **kw,
+                **{payload_key: current},
+                next_call=lambda nxt=None: step(index + 1, current if nxt is None else nxt),
+            )
+
+        return step(0, payload)
+
+    ids = dict(
+        session_id=adapter._identity.session_id,
+        turn_id="TEST-turn-reload",
+        api_request_id="TEST-api-reload",
+        task_id="TEST-task-reload",
+    )
+    row = dict(role="user", content=command, message_uid="TEST-uid-reload", _row_id=1)
+    request = dict(messages=[dict(role="user", content=command)])
+    latest_hooks["pre_api_request"](
+        **ids,
+        user_message=command,
+        conversation_history=[row],
+        request_messages=request["messages"],
+        retry_count=0,
+        started_at=2.0,
+    )
+    with surface.core.storage.read(adapter._tool_context(mutation=True)) as tx:
+        source = tx.sources.source_by_event_key(adapter._native_requests.current.source_key)
+    body["source_evidence_refs"] = [f"{source.ref}@{source.revision}"]
+    response = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    tool_calls=[SimpleNamespace(id="TEST-tool-reload", function=SimpleNamespace(name="revise"))]
+                )
+            )
+        ]
+    )
+    run_chain("llm_execution", "request", request, lambda _: response, **ids)
+    result = run_chain(
+        "tool_execution",
+        "args",
+        body,
+        lambda args: surface.call("revise", args),
+        **ids,
+        tool_name="revise",
+        tool_call_id="TEST-tool-reload",
+    )
+    assert "error" not in result
+    assert surface.core.current_claim(surface.context, claim.ref).revision == 2

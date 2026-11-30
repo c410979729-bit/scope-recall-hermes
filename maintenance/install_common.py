@@ -32,6 +32,15 @@ from scope_recall.host_registry import HostChoice as HostChoice
 from .backup import first_link
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+REMOTE_CLIENT_MODULE = "scope_recall.adapters.codex.remote_client"
+
+
+def remote_client_argv(python: Path, config: Path, *, mcp: bool = False) -> list[str]:
+    """Launch the shared remote hook or stdio proxy using the owner's connection file."""
+    command = ["mcp"] if mcp else []
+    return [python.as_posix(), "-I", "-B", "-m", REMOTE_CLIENT_MODULE, *command, "--config", config.as_posix()]
+
+
 CODEX_SHORT_DESCRIPTION = "Recall and manage shared, source-backed memory in Codex."
 CODEX_LONG_DESCRIPTION = (
     "Scope Recall recalls relevant memories before a Codex turn and captures prompts and replies through turn "

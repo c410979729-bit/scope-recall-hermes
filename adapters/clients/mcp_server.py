@@ -73,6 +73,7 @@ from .tool_schema import host_schema
 
 OUTPUT_ORIGIN = "memory_reinjection"
 RECOMMENDED_EXPLICIT_BUDGET_TOKENS = 4096
+EXPLICIT_RECALL_SECONDS = 8.0
 BUDGET_RETRY_HINT = "retry_once_with_budget_tokens_4096"
 _RECALL_BUDGET_GUIDANCE = (
     "budget_tokens caps the character-calibrated token estimate of the complete canonical "
@@ -495,7 +496,9 @@ class CodexMCPServer:
         # Explicit tool calls get the bounded deep-search ceiling.  Auto
         # mode is still clamped by the trusted CoreConfig budget.  A lookup
         # that finds nothing says so; its lookup intent remains explicit in auto mode.
-        packet = self.core.recall_packet(context, body, deadline_seconds=5.0, background_without_evidence=False)
+        packet = self.core.recall_packet(
+            context, body, deadline_seconds=EXPLICIT_RECALL_SECONDS, background_without_evidence=False
+        )
         original_packet = packet
         packet = fence_epoch(
             packet,

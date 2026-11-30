@@ -8,7 +8,8 @@ from ..contracts import ContractError
 from . import private
 from .injection_guard import held_state
 from .model_content import withhold_secret_items
-from .recall_trace import note_candidate
+from .recall_overflow import query_evidence_roots, visible_evidence, visible_query_object
+from .recall_trace import GATEKEEPER_SUMMARY_FIELDS, note_candidate
 from .reflection_validity import observation_dependencies
 from .retrieval import CandidateRef, SearchContext, SearchLimits
 from .retrieval_storage import RetrievalStorage
@@ -126,12 +127,12 @@ def _reference(tx, reader, context, item):
         # Superseded versions still identify which sessions saw an old value.
         # They never receive an action link or a copied historical body.
         fresh = reader.hydrate(tx, candidate, replace(context, mode="history"))
-    if fresh is not None:
-        sources = [tx.source(*_pair(ref)) for ref in fresh.evidence_refs]
-        intervals = private.active_intervals(tx, context.now)
-        if any(source is None or private.source_blocked(intervals, source) for source in sources):
-            fresh = None
-    if fresh is None or not withhold_secret_items([fresh], []):
+    if (
+        fresh is None
+        or not visible_query_object(tx, candidate.key)
+        or not visible_evidence(tx, query_evidence_roots(tx, candidate, fresh), now=context.now)
+        or not withhold_secret_items([fresh], [])
+    ):
         return dict(rank=item.get("rank"), reason=item["reason"], readable=False)
     return dict(item, readable=current, historical=not current)
 
@@ -182,6 +183,11 @@ def visible_record(core, context, record, *, owner=False):
             ).get("ref"):
                 refs.append(ref)
     capture = dict(record.get("capture", {}), refs=refs)
+    if isinstance(gatekeeper := record.get("gatekeeper"), dict):
+        # Older records stored candidate scores and reasons in the summary too.
+        record = dict(
+            record, gatekeeper={key: gatekeeper[key] for key in GATEKEEPER_SUMMARY_FIELDS if key in gatekeeper}
+        )
     return dict(
         record,
         items=items,

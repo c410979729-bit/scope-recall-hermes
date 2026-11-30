@@ -6,14 +6,27 @@ Owned by the worker drain; model calls stay outside SQLite transactions.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Protocol
 
-from ..contracts import ContractError, decode_payload, partition_consolidation_items, utc_instant, validate_payload
+from ..contracts import (
+    ENTITY_TYPES,
+    ContractError,
+    _check_reference_resolutions,
+    _schema_validator,
+    _validate_model_item,
+    decode_payload,
+    partition_consolidation_items,
+    utc_instant,
+    validate_payload,
+)
 from . import private
+from .admission import is_memory_material
 from .adoption_work import adoption_checkpoint, process_adoption
-from .candidate_lifecycle import candidate_model_subject
+from .candidate_evaluations import restore_candidate_identity
+from .candidate_tables import ECHO_ORIGINS
 from .consolidate import (
     ConsolidationWorkFence,
     RejectedProposal,
@@ -30,6 +43,8 @@ from .evidence_question import DERIVATION_ROOT_ORIGINS, NO_DERIVATION_ROOT_REASO
 from .evidence_quote import QuoteAnchors, align_claim_evidence
 from .evidence_support import using_support
 from .failure_policy import failure_category
+from .retrieval_hydration import recall_echo
+from .secret_patterns import structure_contains_secret_like_text
 from .semantic_proposals import prepare_publication
 from .source_records import StoredSource
 from .worker_outcomes import (
@@ -49,6 +64,12 @@ from .worker_outcomes import (
     work_result,
 )
 
+_PROPOSAL_STAGES = {
+    "claim_proposals": "claim",
+    "resume_proposals": "summary",
+    "reference_proposals": "summary",
+}
+
 
 class ConsolidationModel(Protocol):
     def propose(
@@ -63,40 +84,41 @@ class ConsolidationModel(Protocol):
 
 def _fit_prompt_budget(
     episode_ref: str | None,
-    batch: list[StoredSource],
+    turns: tuple[tuple[StoredSource, ...], ...],
     subject: tuple[str, int],
-) -> tuple[list[StoredSource], list[StoredSource]]:
-    """Keep the consolidation batch inside the serialized model-input budget.
+    *,
+    feedback: dict[str, str] | None,
+) -> tuple[StoredSource, ...]:
+    """Fit the leased turn first, then add whole sources in episode order.
 
-    The subject source is always kept because the acceptance fence requires
-    its coverage.  Other sources are added in episode order only while the
-    exact prompt built by ``consolidation_messages`` still fits; deferred
-    sources stay pending for a later bounded pass.  Without this the whole
-    episode stalls: an over-budget batch raises INPUT_INVALID on every
-    attempt and no work item ever completes.
+    An oversized leased source stays in the batch for pagination. A reply
+    can only occupy space after its first-hand source fits.
     """
-    kept = [stored for stored in batch if (stored.ref, stored.revision) == subject]
-    if not kept:
-        return list(batch), []
-    deferred: list[StoredSource] = []
-    for stored in batch:
-        if (stored.ref, stored.revision) == subject:
+    kept: list[StoredSource] = []
+    selected: dict[int, list[StoredSource]] = {}
+    order = sorted(range(len(turns)), key=lambda index: (turns[index][0].ref, turns[index][0].revision) != subject)
+    for index in order:
+        root, *replies = turns[index]
+        leased = (root.ref, root.revision) == subject
+        if len(kept) == 32:
+            break
+        if _prompt_over_budget((*kept, root), episode_ref, feedback):
+            if leased:
+                return (root,)
             continue
-        candidate = kept + [stored]
-        try:
-            consolidation_messages(tuple(candidate), episode_ref=episode_ref)
-        except ContractError as exc:
-            if exc.code == "INPUT_INVALID" and exc.field == "consolidation_input_budget":
-                deferred.append(stored)
-                continue
-            raise
-        kept.append(stored)
-    order = {id(stored): index for index, stored in enumerate(batch)}
-    kept.sort(key=lambda stored: order[id(stored)])
-    return kept, deferred
+        selected[index] = [root]
+        kept.append(root)
+        for reply in replies:
+            if len(kept) == 32:
+                break
+            if not _prompt_over_budget((*kept, reply), episode_ref, feedback):
+                kept.append(reply)
+                selected[index].append(reply)
+    return tuple(stored for index in sorted(selected) for stored in selected[index])
 
 
 def _episode_batch(tx, source: StoredSource, item, *, now: str):
+    """Read the leased source and ready sibling work in episode order."""
     episode = tx.episodes.source_episode(source.ref, source.revision)
     if episode is None:
         return None, (source,), ()
@@ -137,7 +159,6 @@ def _episode_batch(tx, source: StoredSource, item, *, now: str):
         .fetchall()
     )
     batch, pending = [], []
-    lease_tokens: dict[tuple[str, int], int] = {}
     for row in sorted(batch_rows, key=lambda row: row["sequence"]):
         stored = tx.source(row["source_ref"], row["source_revision"])
         if stored is None:
@@ -147,25 +168,55 @@ def _episode_batch(tx, source: StoredSource, item, *, now: str):
         except ContractError:
             continue
         batch.append(stored)
-        lease_tokens[(stored.ref, stored.revision)] = row["lease_token"]
         if row["work_id"] != item.work_id:
             pending.append((stored.ref, stored.revision, row["lease_token"]))
-    batch, deferred = _fit_prompt_budget(episode.ref, batch, (source.ref, source.revision))
-    if deferred:
-        pending_keys = {(ref, revision) for ref, revision, _token in pending}
-        for stored in deferred:
-            key = (stored.ref, stored.revision)
-            if key not in pending_keys:
-                pending.append((stored.ref, stored.revision, lease_tokens[key]))
     return episode.ref, tuple(batch), tuple(pending)
 
 
+def _episode_reply_keys(
+    tx, episode_ref: str | None, roots: tuple[StoredSource, ...]
+) -> dict[tuple[str, int], list[tuple[str, int]]]:
+    """Pair visible replies with the preceding first-hand source in their session."""
+    if episode_ref is None or not roots:
+        return {}
+    root_keys = {(source.ref, source.revision) for source in roots}
+    rows = tx._check().execute(
+        """SELECT e.event_id,e.source_revision,e.session_id,e.entry_id,e.role,e.origin,e.source_original_origin
+        FROM episode_events ee JOIN source_events e ON e.event_id=ee.source_ref AND e.source_revision=ee.source_revision
+        WHERE ee.episode_id=? ORDER BY ee.sequence""",
+        (episode_ref,),
+    )
+    anchors: dict[tuple[str, str], tuple[str, int]] = {}
+    replies: dict[tuple[str, int], list[tuple[str, int]]] = {}
+    for row in rows:
+        key = (row["event_id"], row["source_revision"])
+        session = (row["entry_id"], row["session_id"])
+        origin = row["origin"]
+        if key in root_keys:
+            anchors[session] = key
+        elif origin in ECHO_ORIGINS:
+            continue
+        elif (
+            row["role"] == "user"
+            or (row["source_original_origin"] if origin == "imported" else origin) in DERIVATION_ROOT_ORIGINS
+        ):
+            # A turn outside the work batch still stops replies from being attached to an older turn.
+            anchors.pop(session, None)
+        elif origin == "assistant_visible" and row["role"] == "assistant" and session in anchors:
+            replies.setdefault(anchors[session], []).append(key)
+    return replies
+
+
 def _root_only_sources(tx, sources: tuple[StoredSource, ...]) -> tuple[StoredSource, ...]:
-    roots: list[StoredSource] = []
+    """Read live, complete roots and admit visible replies only alongside a root."""
+    admitted: list[StoredSource] = []
     seen: set[tuple[str, int]] = set()
+    has_root = False
     for source in sources:
         origin = source_origin(source)
-        if origin not in DERIVATION_ROOT_ORIGINS:
+        is_root = origin in DERIVATION_ROOT_ORIGINS
+        is_reply = source.event["origin"] == "assistant_visible" and source.event["role"] == "assistant"
+        if origin in ECHO_ORIGINS or not (is_root or is_reply):
             continue
         key = (source.ref, source.revision)
         if key in seen:
@@ -179,8 +230,81 @@ def _root_only_sources(tx, sources: tuple[StoredSource, ...]) -> tuple[StoredSou
             tx.claims.require_live_source(source.ref, source.revision)
         except ContractError:
             continue
-        roots.append(source)
-    return tuple(roots)
+        if is_reply and (source.suppressed or is_memory_material(source.event) or recall_echo(tx, source)):
+            continue
+        admitted.append(source)
+        has_root |= is_root
+    return tuple(admitted) if has_root else ()
+
+
+def _model_batch(tx, episode_ref, batch, subject, intervals, feedback):
+    """Fit first-hand work and its reply context, keeping deferred work outside coverage."""
+    roots = _root_only_sources(
+        tx, tuple(source for source in batch if source_origin(source) in DERIVATION_ROOT_ORIGINS)
+    )
+    reply_keys = _episode_reply_keys(tx, episode_ref, roots)
+    tx.prefetch_sources(key for keys in reply_keys.values() for key in keys)
+    turns: list[tuple[StoredSource, ...]] = []
+    for root in roots:
+        replies = tuple(
+            reply for key in reply_keys.get((root.ref, root.revision), ()) if (reply := tx.source(*key)) is not None
+        )
+        if replies:
+            replies = tuple(
+                reply for reply in private.filter_sources(intervals, replies) if not sources_paused(tx, (reply,))
+            )
+        turns.append(_root_only_sources(tx, (root, *replies)) if replies else (root,))
+    model_sources = _fit_prompt_budget(episode_ref, tuple(turns), subject, feedback=feedback)
+    selected = {(source.ref, source.revision) for source in model_sources}
+    deferred = {(root.ref, root.revision) for root in roots} - selected
+    # Skipped work still needs a live-source fence. Context replies have no
+    # work of their own but must be fenced along with the sources they join.
+    covered = {
+        (source.ref, source.revision): source for source in batch if (source.ref, source.revision) not in deferred
+    }
+    covered.update(((source.ref, source.revision), source) for source in model_sources)
+    return tuple(covered.values()), model_sources
+
+
+def _trim_literal_quote(span: dict, source) -> None:
+    """Anchor a padded quote to an exact slice of the source window."""
+    content, quote = source.event["content"], span["quote"]
+    stripped = quote.strip()
+    if not stripped or stripped == quote or quote in content:
+        return
+    first = content.find(stripped)
+    if first < 0:
+        return
+    window = getattr(source, "consolidation_window", None)
+    offset = window.start if window is not None else 0
+    index = first
+    if content.find(stripped, first + 1) >= 0:
+        index = _closest_literal_quote(span, content, stripped, offset)
+        if index is None:
+            return
+    span.update(quote=stripped, start=index + offset, end=index + offset + len(stripped))
+
+
+def _closest_literal_quote(span: dict, content: str, stripped: str, offset: int) -> int | None:
+    """Resolve repeated exact slices using the original offsets as location hints."""
+    if "start" not in span or "end" not in span:
+        return None
+    quote = span["quote"]
+    left_pad = len(quote) - len(quote.lstrip())
+    right_pad = len(quote) - len(quote.rstrip())
+    start = span["start"] + left_pad - offset
+    end = span["end"] - right_pad - offset
+    if not 0 <= start < end <= len(content):
+        return None
+    # Use doubled distances so midpoint ties stay exact for character offsets.
+    midpoint = start + end - len(stripped)
+    before = content.rfind(stripped, 0, midpoint // 2 + len(stripped)) if midpoint >= 0 else -1
+    after = content.find(stripped, max(0, (midpoint + 1) // 2))
+    if before < 0:
+        return after if after >= 0 else None
+    if after < 0 or before == after or before + after > midpoint:
+        return before
+    return after if before + after < midpoint else None
 
 
 def _requote(claim: dict, span: dict, content: str) -> bool:
@@ -203,15 +327,7 @@ def _requote(claim: dict, span: dict, content: str) -> bool:
     return changed
 
 
-def _undecorate_claim(claim: dict, source_text: dict) -> None:
-    """Normalize optional transport decoration before checking item shape."""
-    for kind_field in ("procedure", "intention", "alias"):
-        if claim.get("kind") != kind_field and claim.get(kind_field) in (None, {}):
-            claim.pop(kind_field, None)
-    for time_field in ("valid_from", "valid_to", "occurred_at"):
-        if time_field in claim:
-            claim[time_field] = utc_instant(claim[time_field])
-    spans = claim.get("evidence_spans")
+def _undecorate_spans(spans: object, source_text: dict) -> None:
     if not isinstance(spans, list):
         return
     for span in spans:
@@ -226,6 +342,31 @@ def _undecorate_claim(claim: dict, source_text: dict) -> None:
             # plausible pairs before validating shape and finding the anchor.
             span.pop("start", None)
             span.pop("end", None)
+
+
+def _undecorate_claim(claim: dict, source_text: dict, *, lenient_batch: bool = False) -> None:
+    """Normalize optional transport decoration before checking item shape."""
+    for kind_field in ("procedure", "intention", "alias"):
+        if claim.get("kind") != kind_field and claim.get(kind_field) in (None, {}):
+            claim.pop(kind_field, None)
+    if lenient_batch and "conditions" in claim:
+        conds = claim["conditions"]
+        if conds is None:
+            claim["conditions"] = []
+        elif type(conds) is str:
+            claim["conditions"] = [conds.strip()] if conds.strip() else []
+    for optional_field in ("entity_type", "entity_names", "importance"):
+        if optional_field in claim and claim[optional_field] is None:
+            claim.pop(optional_field, None)
+    if lenient_batch and type(claim.get("entity_type")) is str:
+        # Optional taxonomy labels outside the closed schema enum fall back to "unknown" instead of
+        # discarding a grounded claim or retrying candidate evaluation; non-string types still fail validation.
+        normalized_entity_type = claim["entity_type"].strip().lower()
+        claim["entity_type"] = normalized_entity_type if normalized_entity_type in ENTITY_TYPES else "unknown"
+    for time_field in ("valid_from", "valid_to", "occurred_at"):
+        if time_field in claim:
+            claim[time_field] = utc_instant(claim[time_field])
+    _undecorate_spans(claim.get("evidence_spans"), source_text)
 
 
 def _bare_source_ref(span: dict, source_text: dict) -> None:
@@ -269,6 +410,55 @@ def _normalize_claim_refs(claims: object, unique_revisions: dict[str, int]) -> N
             nested = claim.get(section)
             if isinstance(nested, dict):
                 _normalize_ref_list(nested.get(key), unique_revisions)
+
+
+def _ground_resume_item(item: object, sources) -> object:
+    """Coerce a verbatim string or unreferenced SupportedText dict to grounded evidence_refs when unambiguous."""
+    if type(item) is str and item.strip():
+        text = item.strip()
+        human = [
+            f"{s.ref}@{s.revision}"
+            for s in sources
+            if source_origin(s) == "human_direct" and text in s.event["content"]
+        ]
+        refs = human or [f"{s.ref}@{s.revision}" for s in sources if text in s.event["content"]]
+        return {"text": text, "evidence_refs": refs} if refs else item
+    if (
+        isinstance(item, dict)
+        and type(item.get("text")) is str
+        and item["text"].strip()
+        and not item.get("evidence_refs")
+    ):
+        text = item["text"]
+        human = [
+            f"{s.ref}@{s.revision}"
+            for s in sources
+            if source_origin(s) == "human_direct" and text in s.event["content"]
+        ]
+        refs = human or [f"{s.ref}@{s.revision}" for s in sources if text in s.event["content"]]
+        if refs:
+            return {**item, "evidence_refs": refs}
+    return item
+
+
+def _undecorate_resume(resume: dict, sources, *, lenient_batch: bool = False) -> None:
+    """Normalize benign model shape slips on resume_proposals without inventing missing required fields."""
+    if not sources:
+        return
+    if "goal" in resume:
+        resume["goal"] = _ground_resume_item(resume["goal"], sources)
+    for field in ("decisions", "verified_progress", "open_items", "blockers"):
+        entries = resume.get(field)
+        if lenient_batch and entries is None and field in resume:
+            resume[field] = []
+        elif isinstance(entries, list):
+            resume[field] = [_ground_resume_item(entry, sources) for entry in entries]
+    if "next_step" in resume and isinstance(resume["next_step"], dict):
+        step_obj = resume["next_step"]
+        if set(step_obj).issubset({"text", "evidence_refs"}):
+            step_text = step_obj.get("text")
+            if step_text is None or type(step_text) is str:
+                resume["next_step"] = step_text.strip() or None if type(step_text) is str else None
 
 
 def _normalize_resume_refs(resumes: object, unique_revisions: dict[str, int]) -> None:
@@ -348,7 +538,10 @@ def _filter_batch_references(
 def _restore_request_fields(value, sources, episode_ref, candidate):
     """Rebuild request constants; selected evidence and values remain model choices."""
     # Missing/null arrays express no proposals; other types must reach validation.
-    for field in ("claim_proposals", "resume_proposals", "reference_proposals"):
+    # Older callers send the complete storage envelope. Its identity fields
+    # are request metadata, while an echo in the model's verdict is optional.
+    legacy_envelope = {"protocol_version", "source_refs", "resume_proposals", "reference_proposals"} <= value.keys()
+    for field in _PROPOSAL_STAGES:
         if value.get(field) is None:
             value[field] = []
     value["protocol_version"] = "1.1"
@@ -360,16 +553,27 @@ def _restore_request_fields(value, sources, episode_ref, candidate):
         claims = value.get("claim_proposals")
         for claim in claims if isinstance(claims, list) else ():
             if isinstance(claim, dict):
-                claim.update(
-                    kind=candidate.payload["kind"],
-                    subject=candidate_model_subject(candidate, sources),
-                    predicate=candidate.payload["predicate"],
-                )
+                restore_candidate_identity(candidate, sources, claim, legacy_envelope=legacy_envelope)
     resumes = value.get("resume_proposals")
     watermark = source_watermark(refs)
     for resume in resumes if isinstance(resumes, list) else ():
         if isinstance(resume, dict):
             resume.update(episode_ref=episode_ref, evidence_refs=list(refs), source_watermark=watermark)
+
+
+def _undecorate_envelope(value: dict, sources, source_text: dict, *, lenient_batch: bool = False) -> None:
+    """Normalize optional transport decoration on claims and resumes before item validation."""
+    resumes = value.get("resume_proposals")
+    if sources and isinstance(resumes, list):
+        for resume in resumes:
+            if isinstance(resume, dict):
+                _undecorate_resume(resume, sources, lenient_batch=lenient_batch)
+    _normalize_envelope_refs(value, _unique_source_revisions(sources))
+    claims = value.get("claim_proposals")
+    if isinstance(claims, list):
+        for claim in claims:
+            if isinstance(claim, dict):
+                _undecorate_claim(claim, source_text, lenient_batch=lenient_batch)
 
 
 def decode_consolidation_result(
@@ -392,20 +596,13 @@ def decode_consolidation_result(
         encoded = "\n".join(lines[1:-1]).strip()
     value = decode_payload(encoded)
     _restore_request_fields(value, sources, episode_ref, candidate)
-    _normalize_envelope_refs(value, _unique_source_revisions(sources))
     source_text = {(s.ref, s.revision): s.event["content"] for s in sources}
     available = {(s.ref, s.revision): s for s in sources}
-    claims = value.get("claim_proposals")
-    if isinstance(claims, list):
-        for claim in claims:
-            if isinstance(claim, dict):
-                _undecorate_claim(claim, source_text)
+    # Model batches and single-candidate answers share optional field representations.
+    # The candidate shape, its evidence, and the strict envelope below still have to validate.
+    _undecorate_envelope(value, sources, source_text, lenient_batch=rejected_items is not None or candidate is not None)
     anchors: dict[tuple[str, int], QuoteAnchors] = {}
-    align = (
-        partial(_align_model_claim, available=available, source_text=source_text, anchors=anchors)
-        if available
-        else None
-    )
+    align = partial(_align_model_claim, available=available, anchors=anchors) if available else None
     if rejected_items is None or candidate is not None:
         value = validate_payload("consolidation_result", value, indexed_errors=True)
         if candidate is not None:
@@ -418,9 +615,9 @@ def decode_consolidation_result(
             if changed:
                 return validate_payload("consolidation_result", value, indexed_errors=True)
         return value
-    malformed = partition_consolidation_items(value, align_claim=align)
-    value["claim_proposals"] = _keep_model_items(value, "claim_proposals", "claim", malformed, rejected_items)
-    value["resume_proposals"] = _keep_model_items(value, "resume_proposals", "summary", malformed, rejected_items)
+    malformed = _partition_model_items(value, align)
+    for collection, stage in _PROPOSAL_STAGES.items():
+        value[collection] = _keep_model_items(value, collection, stage, malformed, rejected_items)
     _filter_batch_references(value, available, rejected_items)
     return value
 
@@ -434,11 +631,34 @@ def _check_candidate_shape(value: dict) -> None:
             raise ContractError("INPUT_INVALID", field)
 
 
+def _partition_model_items(value, align_claim):
+    """Keep envelope limits strict while validating reference bindings individually."""
+    refs = value["reference_proposals"]
+    validator = _schema_validator("consolidation_result")
+    root_schema = validator.schema
+    properties = root_schema.get("properties") if isinstance(root_schema, dict) else None
+    schema = properties.get("reference_proposals") if isinstance(properties, dict) else None
+    if not isinstance(schema, dict) or not isinstance(refs, list) or len(refs) > schema["maxItems"]:
+        return partition_consolidation_items(value, align_claim=align_claim)
+    malformed = partition_consolidation_items({**value, "reference_proposals": []}, align_claim=align_claim)
+    for index, item in enumerate(refs):
+        try:
+            _validate_model_item(validator, schema["items"], item, "reference_proposals", index)
+            _check_reference_resolutions({"reference_proposals": [item]}, indexed_errors=False)
+        except ContractError as exc:
+            if exc.code == "DERIVATION_INVALID":
+                exc = ContractError(exc.code, f"reference_proposals[{index}].{exc.field}")
+            malformed["reference_proposals", index] = exc
+    return malformed
+
+
 def _keep_model_items(value, collection, stage, malformed, rejected_items):
     """Keep valid items in input order and count each rejected item once."""
     kept = []
     for index, proposal in enumerate(value[collection]):
         error = malformed.get((collection, index))
+        if error is None and structure_contains_secret_like_text(proposal):
+            error = ContractError("INPUT_INVALID", "plaintext_secret_rejected")
         if error is None:
             kept.append(proposal)
         else:
@@ -446,13 +666,15 @@ def _keep_model_items(value, collection, stage, malformed, rejected_items):
     return kept
 
 
-def _align_model_claim(claim, index, *, available, source_text, anchors) -> bool:
+def _align_model_claim(claim, index, *, available, anchors) -> bool:
     """Locate quotes in the source versions the model actually received."""
     changed = False
     for span in claim["evidence_spans"]:
-        content = source_text.get((span["source_ref"], span["source_revision"]))
-        if content is not None and _requote(claim, span, content):
-            changed = True
+        source = available.get((span["source_ref"], span["source_revision"]))
+        if source is not None:
+            _trim_literal_quote(span, source)
+            if _requote(claim, span, source.event["content"]):
+                changed = True
     align_claim_evidence(claim, available, index=index, anchors=anchors)
     return changed
 
@@ -460,7 +682,7 @@ def _align_model_claim(claim, index, *, available, source_text, anchors) -> bool
 @dataclass(frozen=True)
 class _ConsolidationBatch:
     """What one consolidation attempt works on, read in one snapshot: the work item's source (None when it is gone or
-    no longer live), its episode, the batch and the sources left for a later one, the root-only sources the model
+    no longer live), its episode, the batch and the sources left for a later one, the grounded sources the model
     reads, a long source's resume point, and the dependencies the result is fenced on."""
 
     source: Any = None
@@ -473,7 +695,7 @@ class _ConsolidationBatch:
     dependencies: Any = None
 
 
-def _read_batch(tx, item, clock) -> _ConsolidationBatch:
+def _read_batch(tx, item, clock, feedback) -> _ConsolidationBatch:
     """The batch a consolidation attempt works on, in the read transaction that verified its lease."""
     source = tx.source(item.subject_ref, item.subject_revision)
     if source is not None:
@@ -498,7 +720,10 @@ def _read_batch(tx, item, clock) -> _ConsolidationBatch:
     # Excluded entries keep their own queued work; another entry's source can
     # proceed without being coupled to a paused member of the same episode.
     batch = tuple(source for source in batch if not sources_paused(tx, (source,)))
-    roots = _root_only_sources(tx, batch)
+    if offset:
+        roots = _root_only_sources(tx, batch)
+    else:
+        batch, roots = _model_batch(tx, episode_ref, batch, (source.ref, source.revision), intervals, feedback)
     # The dependencies come from the same snapshot as the batch itself.
     dependencies = read_derivation_fence(tx, scope_id=item.scope_id, sources=(source, *batch), episode_ref=episode_ref)
     return _ConsolidationBatch(source, episode_ref, batch, pending_sources, roots, offset, seed, dependencies)
@@ -535,10 +760,13 @@ def _complete_without_model(storage, clock, context, item, read: _ConsolidationB
 def _needs_chunk(roots, episode_ref, feedback, offset) -> bool:
     """Whether the source goes to the model a page at a time: it is already part-way through, or its messages exceed
     the input budget."""
-    if offset:
-        return True
+    return bool(offset) or _prompt_over_budget(roots, episode_ref, feedback)
+
+
+def _prompt_over_budget(sources, episode_ref, feedback) -> bool:
+    """Use the same formatter and repair feedback for sizing and dispatch."""
     try:
-        consolidation_messages(roots, episode_ref=episode_ref, validation_feedback=feedback)
+        consolidation_messages(sources, episode_ref=episode_ref, validation_feedback=feedback)
     except ContractError as exc:
         if exc.code != "INPUT_INVALID" or exc.field != "consolidation_input_budget":
             raise
@@ -546,7 +774,7 @@ def _needs_chunk(roots, episode_ref, feedback, offset) -> bool:
     return False
 
 
-def _decode_refused(finish, exc: Exception, *, private_hold=None):
+def _decode_refused(finish, exc: Exception, *, private_hold=None, stage: str = "decode"):
     """A model answer that does not decode: a bounded fresh attempt, with the clause or envelope that failed."""
     if isinstance(exc, ContractError) and exc.field == "private_mode" and private_hold is not None:
         return private_hold()
@@ -560,7 +788,7 @@ def _decode_refused(finish, exc: Exception, *, private_hold=None):
             "retry",
             "derivation_invalid",
             error_detail=detail,
-            stage="decode",
+            stage=stage,
             validation_code=exc.code if isinstance(exc, ContractError) else "INPUT_INVALID",
         ),
         detail=detail,
@@ -629,7 +857,7 @@ def process_consolidate(
         instruction = _memory_instruction(tx, source.scope_id) if source is not None else None
         # The batch is sized with the instruction it will be sent with.
         with using_memory_instruction(instruction):
-            read = _read_batch(tx, item, clock) if checkpoint is None and not rootless_source else None
+            read = _read_batch(tx, item, clock, feedback) if checkpoint is None and not rootless_source else None
         entry_paused = source is not None and sources_paused(tx, (source,))
     if entry_paused:
         return hold_for_entry_state(storage, clock, context, item, started=started, budget=budget)
@@ -703,11 +931,25 @@ def _process_ordinary(storage, clock, context, item, prepared, *, model, started
         # the work item a bounded fresh attempt instead of killing it on the
         # first bad generation (attempts stay capped by MAX_RECOVERABLE_ATTEMPTS).
         return finish("retry", exc.code or "model_unavailable", error_detail=exc.field, stage="prepare_or_model")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - model ports may supply their own transport exceptions.
         return finish(*model_failure(exc))
+    decode_stage = "decode"
     try:
         rejected_items: list[RejectedProposal] = []
         value = decode_consolidation_result(raw, roots, rejected_items=rejected_items, episode_ref=episode_ref)
+        retryable = [
+            rejected
+            for rejected in rejected_items
+            if not rejected.field.endswith(
+                (".source_ref", ".quote", "evidence_refs", "counterexample_refs", "state_evidence_refs")
+            )
+        ]
+        if chunk is None and retryable and not any(value[field] for field in _PROPOSAL_STAGES):
+            first = retryable[0]
+            # Derived proposals retain their diagnostic stage even when the whole answer needs a retry.
+            if first.code == "DERIVATION_INVALID":
+                decode_stage = first.stage
+            raise ContractError(first.code, first.field)
         judge = getattr(model, "judge", None)
         if judge is not None:
             judge = partial(call_model_before_deadline, judge, clock, started, request_end)
@@ -727,6 +969,7 @@ def _process_ordinary(storage, clock, context, item, prepared, *, model, started
         return _decode_refused(
             finish,
             exc,
+            stage=decode_stage,
             private_hold=partial(hold_for_private_mode, storage, clock, context, item, started=started, budget=budget),
         )
     fence = ConsolidationWorkFence(
@@ -744,7 +987,7 @@ def _process_ordinary(storage, clock, context, item, prepared, *, model, started
     )
     try:
         with using_support(verdicts):
-            accept_consolidation(
+            _publish_consolidation(
                 storage,
                 clock,
                 # A durable work item runs outside the originating host session.
@@ -763,6 +1006,126 @@ def _process_ordinary(storage, clock, context, item, prepared, *, model, started
     return _consolidation_outcome(
         storage, context, item, verdicts, chunk, remaining_seconds=budget_left(started, clock, budget)
     )
+
+
+class _PublicationTransaction:
+    """Let the acceptance entry point use the worker's open write transaction."""
+
+    def __init__(self, tx):
+        self.tx = tx
+
+    @contextmanager
+    def write(self, context, *, remaining_seconds):
+        """Keep acceptance and the worker's final validity check in the same transaction."""
+        yield self.tx
+
+
+def _publish_consolidation(storage, clock, context, value, *, scope_id, remaining_seconds, work_fence):
+    """Publish one ordinary batch, including its work outcome, in one write transaction."""
+    if work_fence.chunk is not None:
+        # Paged consolidation also applies earlier fragments; its cursor and
+        # fragment rejections are settled together by the existing page path.
+        return accept_consolidation(
+            storage,
+            clock,
+            context,
+            value,
+            scope_id=scope_id,
+            remaining_seconds=remaining_seconds,
+            work_fence=work_fence,
+        )
+    with storage.write(context, remaining_seconds=remaining_seconds) as tx:
+        accept = partial(
+            accept_consolidation,
+            _PublicationTransaction(tx),
+            clock,
+            context,
+            scope_id=scope_id,
+            remaining_seconds=remaining_seconds,
+        )
+        conn = tx._check(write=True)
+        kept, fence, receipt = _accept_valid_proposals(conn, accept, value, work_fence)
+        _require_published_proposal(conn, kept, fence, receipt)
+        return receipt
+
+
+@contextmanager
+def _publication_savepoint(conn, *, trial=False):
+    """Rollback a refused batch or a probe before taking the next publication step."""
+    conn.execute("SAVEPOINT worker_consolidation")
+    keep = False
+    try:
+        yield
+        keep = not trial
+    finally:
+        # SQLite can already have rolled back the outer transaction on a fatal write error.
+        if conn.in_transaction:
+            if not keep:
+                conn.execute("ROLLBACK TO worker_consolidation")
+            conn.execute("RELEASE worker_consolidation")
+
+
+def _proposal_refusal(exc: ContractError) -> tuple[str, str] | None:
+    """Classify errors owned by a single proposal rather than the whole batch."""
+    if exc.code in {"INPUT_INVALID", "DERIVATION_INVALID"}:
+        return exc.code, exc.field or "proposal"
+    if exc.code == "SOURCE_MISSING" and exc.field == "artifact_version":
+        return "DERIVATION_INVALID", "artifact_version"
+    return None
+
+
+def _accept_valid_proposals(conn, accept, value, fence):
+    """Retry publication with verified siblings after a proposal-local refusal."""
+    try:
+        with _publication_savepoint(conn):
+            return value, fence, accept(value, work_fence=fence)
+    except ContractError as exc:
+        if _proposal_refusal(exc) is None:
+            raise
+        if sum(len(value[field]) for field in _PROPOSAL_STAGES) < 2:
+            raise
+        kept, refused = _probe_publication_items(conn, accept, value, fence)
+        if not refused or not any(kept[field] for field in _PROPOSAL_STAGES):
+            raise
+    fence = replace(fence, rejected_items=(*fence.rejected_items, *refused))
+    return kept, fence, accept(kept, work_fence=fence)
+
+
+def _probe_publication_items(conn, accept, value, fence):
+    """Use the real acceptance rules without keeping work transitions from singleton probes."""
+    kept = {**value, **{field: [] for field in _PROPOSAL_STAGES}}
+    empty = {**value, **{field: [] for field in _PROPOSAL_STAGES}}
+    probe_fence = replace(fence, rejected_items=())
+    refused = []
+    for field, stage in _PROPOSAL_STAGES.items():
+        for item in value[field]:
+            try:
+                with _publication_savepoint(conn, trial=True):
+                    accept({**empty, field: [item]}, work_fence=probe_fence)
+            except ContractError as exc:
+                classified = _proposal_refusal(exc)
+                if classified is None:
+                    raise
+                refused.append(RejectedProposal(stage, *classified))
+            else:
+                kept[field].append(item)
+    return kept, refused
+
+
+def _require_published_proposal(conn, value, fence, receipt):
+    """Retry a batch whose proposals were all refused during acceptance."""
+    count = sum(len(value[field]) for field in _PROPOSAL_STAGES)
+    if receipt.items or not count:
+        return
+    errors = conn.execute(
+        "SELECT error_code,error_field FROM work_error_details WHERE work_id=? AND lease_token=? "
+        "AND stage IN ('claim','summary') ORDER BY detail_id",
+        (fence.work_id, fence.lease_token),
+    ).fetchall()
+    # A proposal may be a duplicate and produce no mutation. Only refuse the
+    # whole result when every input item has a corresponding rejection.
+    if len(errors) >= count + len(fence.rejected_items):
+        raise ContractError(*errors[0])
 
 
 def _reconcile_publication_conflict(storage, context, item, read, exc: Exception, *, left: float) -> Exception:

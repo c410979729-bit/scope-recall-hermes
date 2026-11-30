@@ -12,8 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from scope_recall.adapters.clients.config import load_shared_client
-from scope_recall.adapters.clients.local_endpoint import endpoints, resident_running
+from scope_recall.adapters.clients.local_endpoint import endpoints, load_resident_target, resident_running
 from scope_recall.maintenance.setup import build_plan, parser
 from scope_recall.maintenance.setup_apply import apply_setup
 from scope_recall.maintenance.setup_verify import MARKER, QUESTION, STATEMENT
@@ -24,7 +23,7 @@ from tests.packaging.test_setup import fake_user  # noqa: F401 -- shared isolate
 
 def disable_resident(home, host):
     """Keep installed-hook acceptance runs from starting detached library services."""
-    runtime = load_shared_client(home, host).runtime_config_path
+    runtime = load_resident_target(home, host).runtime_config_path
     config = json.loads(runtime.read_text(encoding="utf-8"))
     config["resident_recall_minutes"] = 0
     runtime.write_text(json.dumps(config), encoding="utf-8")
@@ -87,6 +86,7 @@ def test_installed_hermes_registration_runs_in_an_isolated_process(fake_user, re
     started = time.monotonic()
     result = apply_setup(build_plan(parser().parse_args(["--host", "hermes", "--test-mode", "--worker", "manual"])))
     assert result["status"] == "ready", result
+    disable_resident(home, "hermes")
     probe = r"""
 import importlib.util, json, sys, subprocess
 from pathlib import Path
@@ -119,6 +119,7 @@ finally: p.shutdown()
         encoding="utf-8",
         timeout=90,
     )
+    assert not resident_running(home, "hermes")
     assert child.returncode == 0, child.stderr
     assert MARKER in child.stdout, child.stdout
     record_property("seconds_to_installed_recall", time.monotonic() - started)
