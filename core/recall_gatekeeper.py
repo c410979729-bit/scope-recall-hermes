@@ -40,6 +40,7 @@ class GatekeeperCandidate:
     provenance: str
     text_view: str
     is_anchored_claim: bool
+    preference_topic: str = ""
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,8 @@ class GatekeeperRequest:
     candidates: tuple[GatekeeperCandidate, ...]
     automatic_injection: bool = True
     allow_paid_llm: bool = True
+    #: Positions of complete chains whose adjacent assertions share the required relationship.
+    joined_evidence: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,8 @@ class GatekeeperVerdict:
     rejected_reasons: tuple[tuple[str, str], ...] = ()
     fallback_reason: str | None = None
     elapsed_ms: int = 0
+    #: Complete jointly scored chains, in evidence order.
+    approved_joins: tuple[tuple[tuple[str, str, int], ...], ...] = ()
 
 
 class GatekeeperPort(Protocol):

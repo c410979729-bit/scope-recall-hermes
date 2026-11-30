@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import replace
 from typing import Any
 
-from .recall_needs import evidence_roots
-from .recall_policy import asks_without_answering, code_identifiers
+from .claims import is_denial, uncertain_turn_outcome
+from .events import lexical_terms
+from .recall_needs import _question_names, evidence_roots
+from .recall_policy import asked_terms, asks_without_answering, code_identifiers
 from .recall_scope import asks_what_was_said
 from .retrieval import CandidateRef, RetrievedObject, SearchContext
 
@@ -20,11 +24,106 @@ SAME_PROJECT_PROXIMITY = 1.00
 OTHER_PROJECT_PROXIMITY = 0.985
 ASSISTANT_EVENT_WEIGHT = 0.992
 
+_NAME = re.compile(r"[A-Z][a-z][A-Za-z0-9-]*(?: [A-Z][a-z][A-Za-z0-9-]*){0,3}|[\u3400-\u9fff]{2,}")
+_ALIAS = re.compile(r"别名|别称|昵称|小名|又名|也叫")
+_GENERIC_ENTITIES = frozenset(
+    {
+        "finance",
+        "hr",
+        "marketing",
+        "sales",
+        "engineering",
+        "operations",
+        "support",
+        "customer service",
+        "department",
+        "company",
+        "library",
+        "office",
+        "venue",
+        "客服中心",
+        "客服",
+        "财务",
+        "财务部",
+        "人事部",
+        "技术部",
+        "公司",
+        "办公室",
+        "展馆",
+        "图书馆",
+    }
+)
+
+
+def _is_generic_bridge(name: str) -> bool:
+    folded = name.casefold().strip()
+    return folded in _GENERIC_ENTITIES or any(
+        folded == term or (not folded.isascii() and folded.startswith(term)) for term in _GENERIC_ENTITIES
+    )
+
+
+def join_terms(text: str, question: str) -> frozenset[str]:
+    """Propose terms for a bounded search for another statement about a named object."""
+    folded_q = question.casefold()
+    return frozenset(
+        term
+        for match in _NAME.finditer(unicodedata.normalize("NFKC", text))
+        if not _is_generic_bridge(match.group())
+        for term in lexical_terms(match.group())
+        if term not in folded_q and term not in _GENERIC_ENTITIES
+    )
+
+
+def joins_statement(left: str, right: str, question: str) -> bool:
+    """Require a literal non-generic name from one statement as the subject of another."""
+    if not right or is_denial({"value_text": right}) or uncertain_turn_outcome(right) or asks_without_answering(right):
+        return False
+    folded_q = unicodedata.normalize("NFKC", question).casefold()
+    left_norm = unicodedata.normalize("NFKC", left)
+    left_terms = lexical_terms(left_norm)
+    for match in _NAME.finditer(unicodedata.normalize("NFKC", right)):
+        name = match.group()
+        if match.start() > 0 or _is_generic_bridge(name):
+            return False
+        if name.isascii():
+            folded = name.casefold()
+            if folded in folded_q:
+                return False
+            parts = folded.split()
+            return folded in left_norm.casefold() and all(part in left_terms for part in parts)
+        # A common suffix such as 展馆 is not a link between two named venues.
+        # The start of the second assertion must occur contiguously in the first.
+        minimum = 2 if _ALIAS.search(left_norm) else 3
+        for size in range(min(len(name), 16), minimum - 1, -1):
+            prefix = name[:size]
+            if prefix in left_norm and prefix not in question and not _is_generic_bridge(prefix):
+                return True
+        return False
+    return False
+
+
+def join_anchor(text: str, question: str) -> bool:
+    """Start a join only with a source naming the question's subject."""
+    names = _question_names(question)
+    if names:
+        return any(name.casefold() in lexical_terms(text) for name in names)
+    lead = re.match(r"[\u3400-\u9fff]{2,}", question)
+    terms = set(asked_terms(question))
+    return bool(lead and len(terms) >= 4 and lead.group()[:2] in lexical_terms(text))
+
 
 def _source_for_event(tx: Any, obj: RetrievedObject | None) -> Any:
     if obj is None or obj.kind != "event" or not hasattr(tx, "source"):
         return None
     return tx.source(obj.ref, obj.revision)
+
+
+def same_source_session(source, trusted) -> bool:
+    """Session identifiers are local to the entry that recorded them."""
+    return source is not None and (source.entry_id, source.session_id) == (
+        trusted.entry_id or "local",
+        trusted.session_id,
+    )
 
 
 def _reweight_pair(
@@ -72,7 +171,6 @@ def apply_event_proximity_weights(
     """Apply RRF-scale session/project proximity and role multipliers before final ranking."""
     if not (context.automatic_injection and context.scope is None and context.time is None) or not pairs:
         return pairs
-    session_id = context.trusted_context.session_id
     project_id = context.trusted_context.project_id
     project_root = context.trusted_context.project_root
     q_codes = code_identifiers(context.query)
@@ -81,9 +179,7 @@ def apply_event_proximity_weights(
         if obj is None:
             continue
         src = _source_for_event(tx, obj)
-        is_same = obj.kind == "event" and (
-            (src is not None and src.session_id == session_id) or cand.source == "recent_raw"
-        )
+        is_same = same_source_session(src, context.trusted_context)
         out.append(
             _reweight_pair(
                 (cand, obj),

@@ -280,6 +280,59 @@ def _unresolved_subject(proposal: ClaimProposal, roots: tuple[RootEvidence, ...]
     return f"unresolved-source:{digest}"
 
 
+# An activity can frame a self-report on either side of 我. Bare activities do
+# not absorb noun suffixes, so 我工作室 cannot establish the author's preference.
+_SELF_OCCASION = (
+    r"(?:(?:工作|上班|下班|(?:下班)?回家|出门|开车)(?:时|前|后)?"
+    r"|(?:在|坐|乘|写|做|去|到)[^，,;；。!?！？\n的说称问告]{1,8}?)"
+)
+_FRAMED_PERSONAL_PREFERENCE = re.compile(
+    rf"^\s*(?:(?:{_SELF_OCCASION})?我(?:{_SELF_OCCASION})?(?:也|更|还是|通常|一般)*"
+    r"(?:喜欢|偏好|习惯|选择)(?P<value>[^，,;；。!?！？\n]+)"
+    r"|(?:以后|今后|从现在起)(?:请)?(?:别|不要)(?:再)?(?:给|替|帮)我[^，,;；。!?！？\n]+"
+    r"|(?:please\s+)?[a-z]+\s+me\s+[^.;!?\n]*\bonly\s+(?:when|if)\s+[^.;!?\n]+)",
+    re.I,
+)
+
+
+def pasted_claim_evidence(content: str, quote: str, *, start: int | None = None, end: int | None = None) -> bool:
+    """Read forwarding and quotation boundaries before isolating the cited sentence."""
+    forwarded = re.match(
+        r"\s*[- ]*(?:(?:以下|下面)(?:是)?)?"
+        r"(?:转发|转述|转贴|(?:引用|粘贴)(?:原文|内容|消息|如下|自|[:：])|(?:forwarded|quoted|pasted)\b)"
+        r"[^。！？.!?\n]*\n",
+        content,
+        re.I,
+    )
+    return forwarded is not None or in_pasted_text(content, quote, start=start, end=end)
+
+
+def _one_off_preference_choice(text: str) -> bool:
+    """Distinguish a completed or destination-specific choice from a standing preference."""
+    report = re.search(r"(?:^|[，,])\s*我([^，,;；。!?！？\n]*?)(喜欢|偏爱|偏好|习惯|选择)(了)?", text)
+    if report is None or report[2] != "选择":
+        return False
+    occasion = report[1].strip()
+    return bool(report[3]) or (
+        occasion.startswith(("去", "到"))
+        and re.search(r"(?:的时候|时|通常|一般|总是|一向)(?:就|都)?$", occasion) is None
+    )
+
+
+def _framed_personal_preference(text: str, value: str) -> bool:
+    """Read a situated self-report or standing direction whose value is in the same clause."""
+    if (
+        attributed_to_another(text)
+        or uncertain_turn_outcome(text)
+        or _one_off_preference_choice(text)
+        or "?" in text
+        or "？" in text
+    ):
+        return False
+    report = _FRAMED_PERSONAL_PREFERENCE.match(text)
+    return report is not None and bound_literal(report["value"] or report[0], value)
+
+
 def bind_claim_subject(
     proposal: ClaimProposal,
     roots: tuple[RootEvidence, ...],
@@ -326,15 +379,20 @@ def bind_claim_subject(
     def author_report(root):
         """Bind either an explicit self-report or a positioned preference in the source's opening."""
         spans = spans_of(root)
-        if any(
-            in_pasted_text(root.content, span["quote"], start=span.get("start"), end=span.get("end")) for span in spans
-        ):
-            return False
         kind = proposal["kind"]
+        cited = "\n".join(evidence_span_context(root.content, span) for span in spans)
         if self_report_bound(
-            "\n".join(evidence_span_context(root.content, span) for span in spans),
+            cited,
             spans[0]["quote"] if semantic_support else proposal["value_text"],
             kind=kind,
+        ):
+            return True
+        if (
+            kind == "preference"
+            and all_human_direct
+            and len(spans) == 1
+            and not attributed_to_another(root.content)
+            and _framed_personal_preference(cited, proposal["value_text"])
         ):
             return True
         return kind == "preference" and any(
@@ -345,17 +403,21 @@ def bind_claim_subject(
             if "start" in span and "end" in span
         )
 
-    not_pasted = all_human_direct and all(
-        not in_pasted_text(root.content, span["quote"], start=span.get("start"), end=span.get("end"))
-        for root in relevant
-        for span in spans_of(root)
-    )
-    if verdict is not None and verdict.attribution in {"third_party", "quoted_or_example"}:
+    direct_spans = [(root, span) for root in relevant for span in spans_of(root)]
+    if any(
+        pasted_claim_evidence(root.content, span["quote"], start=span.get("start"), end=span.get("end"))
+        for root, span in direct_spans
+    ) or (verdict is not None and verdict.attribution in {"third_party", "quoted_or_example"}):
         bound["subject"] = _unresolved_subject(proposal, roots)
         return bound, False, "other_speaker"
+    if proposal["kind"] == "preference" and any(
+        _one_off_preference_choice(evidence_span_context(root.content, span)) for root, span in direct_spans
+    ):
+        bound["subject"] = _unresolved_subject(proposal, roots)
+        return bound, False, "preference_choice_not_durable"
     verdict_author_bound = (
         semantic_support
-        and not_pasted
+        and all_human_direct
         and (
             nominate_only
             or (
@@ -518,6 +580,7 @@ UNASSERTED_STATEMENTS = frozenset({"request", "proposal", "hypothetical", "quota
 HUMAN_ONLY_KINDS = frozenset({"preference", "constraint", "decision", "intention", "alias"})
 #: Origins a cited root may lend authority from; ``_authority`` needs one of them.
 AUTHORITY_ORIGINS = ("human_direct", "tool_observation", "external_document")
+# Stored outcomes still use this reason when ordered against later evidence.
 VERIFIED_TURN_REASON = "verified_turn_outcome"
 REPLACED_MEMBER_REASON = "explicit_member_replacement"
 _POLARITY_KINDS = frozenset({"fact", "preference", "constraint", "decision"})
@@ -532,7 +595,7 @@ def requires_human_evidence(proposal) -> bool:
 
 
 def accepts_turn_outcome(proposal) -> bool:
-    """An observed turn can establish an objective fact or a verified method."""
+    """Allow reply context for objective candidates and ordering stored outcomes."""
     return proposal.get("kind") in {"fact", "procedure"} and not requires_human_evidence(proposal)
 
 
@@ -563,7 +626,6 @@ class _Cited:
     human: tuple[RootEvidence, ...]
     observed: tuple[RootEvidence, ...]
     documents: tuple[RootEvidence, ...]
-    assistant: tuple[RootEvidence, ...]
     subject_bound: bool
     explicit_attribute_correction: bool
     pasted_block: bool = False
@@ -654,7 +716,6 @@ def _cite(
         human=by_origin["human_direct"],
         observed=by_origin["tool_observation"],
         documents=by_origin["external_document"],
-        assistant=tuple(r for r in narrowed if effective_origin(r) == "assistant_visible" and r.turn_context),
         subject_bound=subject_bound,
         explicit_attribute_correction=explicit_attribute_correction,
         pasted_block=pasted_block,
@@ -674,7 +735,6 @@ def _not_asserted(c: _Cited) -> str | None:
         _HYPOTHETICAL.search(c.source_text)
         or _UNDECIDED.search(c.source_text)
         or UNASSERTED_UNCERTAINTY.search(c.source_text)
-        or (c.assistant and uncertain_turn_outcome(c.source_text))
     ):
         return "hypothetical_or_undecided"
     if is_transient_request(c.source_text):
@@ -704,7 +764,7 @@ def _scope_preserved(c: _Cited) -> str | None:
 
 
 def _authority(c: _Cited, *, semantic_support: bool = False) -> str | None:
-    if not (c.human or c.observed or c.documents or c.assistant):
+    if not (c.human or c.observed or c.documents):
         return "no_independent_authority"
     if requires_human_evidence(c.proposal) and not c.human:
         return "requires_human_source"
@@ -781,11 +841,9 @@ def _procedure_proved(c: _Cited) -> str | None:
     verification = procedure["verification_basis"]
     if verification == "user_accepted" and not any(asserted_marker(_ACCEPTANCE, r.content) for r in c.human):
         return "method_acceptance_unproved"
-    if verification == "observed_once" and not (
-        c.observed or any(root.turn_context == "tool_observation" for root in c.assistant)
-    ):
+    if verification == "observed_once" and not c.observed:
         return "method_observation_unproved"
-    if verification in {"inferred_suggestion", "unknown"} or (c.assistant and verification != "observed_once"):
+    if verification in {"inferred_suggestion", "unknown"}:
         return "method_is_suggestion"
     return None
 
@@ -804,7 +862,7 @@ def _fact_entailed(c: _Cited) -> str | None:
                 evidence_context(root.content, span["quote"]),
                 c.subject if c.subject_bound and verified_human_ref(root) == c.subject else "",
             )
-            for root in (*c.human, *c.observed, *c.documents, *c.assistant)
+            for root in (*c.human, *c.observed, *c.documents)
             for span in c.proposal["evidence_spans"]
             if span["source_ref"] == root.ref and span["source_revision"] == root.revision
         )
@@ -980,36 +1038,6 @@ def _qualification_reason(cited, normalized, support_state, verdict: SupportVerd
     return None
 
 
-def _verified_outcome(proposal, roots, verdict):
-    """Require the assistant's own spans to prove the assertion after capture and turn checks."""
-    assistant = tuple(r for r in roots if effective_origin(r) == "assistant_visible")
-    cited = _cite(proposal, assistant, subject_bound=False, explicit_attribute_correction=False)
-    if cited is None:
-        return Qualification("proposed", "inferred_suggestion", "no_complete_root_span")
-    if uncertain_turn_outcome(cited.source_text) or any(
-        uncertain_turn_outcome(neighbourhood) for _quote, neighbourhood in cited.cited_spans
-    ):
-        return Qualification("proposed", "inferred_suggestion", "hypothetical_or_undecided")
-    if not accepts_turn_outcome(proposal) or not cited.assistant or len(cited.assistant) != len(cited.roots):
-        return Qualification("proposed", "inferred_suggestion", "no_verified_turn_context")
-    sources = {(r.ref, r.revision): r.content for r in assistant}
-    for span in proposal["evidence_spans"]:
-        text = sources.get((span["source_ref"], span["source_revision"]))
-        if text is not None and in_pasted_text(text, span["quote"], start=span.get("start"), end=span.get("end")):
-            return Qualification("proposed", "inferred_suggestion", "other_speaker")
-    if verdict is not None and (
-        verdict.state in {"unsupported", "uncertain"}
-        or verdict.attribution in {"third_party", "quoted_or_example"}
-        or verdict.scope in {"unasserted", "ephemeral_turn"}
-        or (verdict.scope == "conditional" and not proposal["conditions"])
-    ):
-        return Qualification("proposed", "inferred_suggestion", "assistant_evidence_not_supported")
-    reason = _qualification_reason(cited, False, None)
-    if reason is not None:
-        return Qualification("proposed", "inferred_suggestion", reason)
-    return Qualification("active", "observed", VERIFIED_TURN_REASON)
-
-
 def qualify(
     proposal: ClaimProposal,
     roots: tuple[RootEvidence, ...],
@@ -1060,6 +1088,7 @@ def qualify(
 def _qualify_citations(proposal, roots, normalized, support_state, verdict, subject_bound, explicit_correction):
     """Keep authority attached to the citations that independently establish the value."""
     spans = {(span["source_ref"], span["source_revision"]) for span in proposal["evidence_spans"]}
+    # The turn opener and a nearby tool event establish conversational order. The claim needs its own evidence.
     independent = tuple(root for root in roots if effective_origin(root) != "assistant_visible")
     human_roots = tuple(root for root in independent if effective_origin(root) == "human_direct")
     has_assistant = any(
@@ -1090,9 +1119,12 @@ def _qualify_citations(proposal, roots, normalized, support_state, verdict, subj
         )
         if human_cited is not None:
             human_only_norm = eval_norm and len(human_roots) == len(roots)
-            if _qualification_reason(human_cited, human_only_norm, support_state, verdict=verdict) is None:
+            human_reason = _qualification_reason(human_cited, human_only_norm, support_state, verdict=verdict)
+            if human_reason is None:
                 ok_reason = "normalized_evidence_supported" if normalized else "explicit_scoped_source"
                 return Qualification("active", "direct_report", ok_reason)
+            if len(human_roots) == len(independent):
+                return Qualification("proposed", "inferred_suggestion", human_reason)
 
     cited = _cite(proposal, independent, subject_bound=subject_bound, explicit_attribute_correction=explicit_correction)
     reason = (
@@ -1101,8 +1133,6 @@ def _qualify_citations(proposal, roots, normalized, support_state, verdict, subj
         else _qualification_reason(cited, eval_norm and not human_roots, support_state, verdict=verdict)
     )
     if reason is not None:
-        if has_assistant and accepts_turn_outcome(proposal):
-            return _verified_outcome(proposal, roots, verdict)
         return Qualification("proposed", "inferred_suggestion", reason)
     return Qualification("active", "observed", "observation_at_source_time")
 
@@ -1147,6 +1177,7 @@ def select_proposal(versions: tuple[ClaimVersion, ...], instant: str) -> ClaimVe
 def select_effective(
     versions: tuple[ClaimVersion, ...], instant: str, *, as_of: bool = False, known_at: str | None = None
 ) -> ClaimVersion | None:
+    """Select a version with current authority, or the version effective at a requested instant."""
     if known_at is not None:
         known_time = canonical_time(known_at)
         if known_time is None:
@@ -1154,10 +1185,13 @@ def select_effective(
         versions = tuple(
             v for v in versions if (recorded := canonical_time(v.recorded_from)) is not None and recorded <= known_time
         )
-    if not versions:
+    heads = (v for v in versions if v.revision == 1 or v.replaces_revision is not None)
+    head = max(heads, key=lambda v: v.revision, default=None)
+    if head is None:
         return None
-    heads = [v for v in versions if v.revision == 1 or v.replaces_revision is not None]
-    head = max(heads, key=lambda v: v.revision)
+    # A legacy assistant turn does not prove its assertion. Its position in the
+    # chain still allows an independently supported historical version to be found.
+    authoritative_head = head.state != "proposed" and head.reason != VERIFIED_TURN_REASON
     if not as_of and known_at is None and head.state == "superseded" and head.reason == "health_superseded":
         return None
     if (
@@ -1168,14 +1202,15 @@ def select_effective(
         return None
     # A replacement with an unknown effective date can establish an explicitly
     # current assertion, but supplies no answer about a past date.
-    if as_of and head.valid_from is None and head.state != "proposed":
+    if as_of and head.valid_from is None and authoritative_head:
         return None
-    if head.state != "proposed" and valid_at(head, instant, historical=as_of):
+    if authoritative_head and valid_at(head, instant, historical=as_of):
         return None if head.state == "retracted" else head
     candidates = [
         v
         for v in versions
         if v.state in {"active", "superseded", "disputed", "retracted"}
+        and v.reason != VERIFIED_TURN_REASON
         and valid_at(v, instant, historical=as_of or head.state == "disputed")
     ]
     if not candidates:

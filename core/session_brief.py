@@ -10,7 +10,14 @@ from datetime import datetime, timedelta
 
 from ..contracts import ContractError, utc_timestamp
 from . import handoff, lineage, private
-from .background_context import claim_project_filter, claim_project_matches, task_project_filter
+from .background_context import (
+    claim_project_filter,
+    claim_project_matches,
+    profile_owner,
+    profile_payload,
+    profile_subject_filter,
+    task_project_filter,
+)
 from .claim_storage import parse_source_ref
 from .claims import statement_key
 from .entry_control import context_fence, entry_changed
@@ -26,6 +33,7 @@ CLUE_APPLICABILITY_PREFIX = "clue_directory; unexpanded summary clue, call inspe
 _DELIVERY_KIND = {"procedure": "claim", "task": "episode"}
 _BRIEF_DELIVERY_KIND = {**_DELIVERY_KIND, "decision": "claim", "preference": "claim"}
 _BRIEF_LIMITS = {"task": 3, "decision": 5, "preference": 8}
+_PERSONAL_PREFERENCE_LIMIT = 6
 _CLAIM_ORDER = "CASE WHEN pinned=1 THEN 5 ELSE importance END DESC,stamp DESC,ref"
 
 
@@ -124,14 +132,18 @@ def _manifest_items(conn, scope_ids, now, context=None):
         (scopes_json, cutoff, *claim_params),
         prepared=prepared,
     )
+    owner = profile_owner(context) if prepared else None
+    preference_where, preference_params = ("1", ()) if context is None else profile_subject_filter(context)
+    preference_heads = claim_heads.replace(scopes, "SELECT value FROM json_each(?)") if owner else claim_heads
     preferences = _brief_window(
         conn,
         "preference",
-        f"{claim_select} INDEXED BY claim_profile_heads {claim_heads} "
-        f"AND c.kind IN ('preference','constraint') AND (c.importance>=4 OR c.pinned=1) "
-        f"AND {unconditional} AND {claim_where}",
+        f"{claim_select} INDEXED BY claim_profile_heads {preference_heads} "
+        f"AND c.kind IN ('preference','constraint') AND ((c.subject=? AND (v.valid_from IS NULL OR v.valid_from<=?) "
+        f"AND (v.valid_to IS NULL OR v.valid_to>?)) OR (c.subject IS NOT ? AND (c.importance>=4 OR c.pinned=1))) "
+        f"AND {unconditional} AND {preference_where}",
         _CLAIM_ORDER,
-        (scopes_json, *claim_params),
+        (scopes_json, owner, now, now, owner, *preference_params),
         prepared=prepared,
     )
     return [*tasks, *decisions, *preferences]
@@ -536,7 +548,12 @@ def _safe_line(tx, search, item, intervals, hydration):
     candidate = CandidateRef(kind, item["ref"], item["revision"], "background")
     batch = {"intervals": intervals, "hydration": hydration, "objects": {}}
     obj = visible_object(tx, search, kind, item["ref"], item["revision"], batch=batch)
-    if obj is None or obj.temporal_status != "current" or not obj.evidence_refs:
+    if (
+        obj is None
+        or obj.temporal_status != "current"
+        or not obj.evidence_refs
+        or (item["kind"] == "preference" and profile_payload(obj, search) is None)
+    ):
         return None
     if kind == "episode":
         head = tx.episodes.get(item["ref"])
@@ -621,6 +638,8 @@ def _render(tx, search, manifests, intervals, token_limit: int, deliver: bool, c
     """Render at most the per-kind limits, never a partial line."""
     items, lines = [], []
     hydration = RetrievalHydration()
+    owner = profile_owner(search.trusted_context)
+    personal_count = 0
     for kind, limit in _BRIEF_LIMITS.items():
         selected = sorted((entry for entry in manifests if entry["kind"] == kind), key=_rank, reverse=True)
         for item in selected:
@@ -630,6 +649,10 @@ def _render(tx, search, manifests, intervals, token_limit: int, deliver: bool, c
             if found is None:
                 continue
             candidate, obj, line = found
+            payload = optional_json(obj.content) if owner and kind == "preference" else None
+            personal = isinstance(payload, dict) and payload.get("subject") == owner
+            if personal and personal_count >= _PERSONAL_PREFERENCE_LIMIT:
+                continue
             pinned = bool(item.get("rank") and len(item["rank"]) > 1 and item["rank"][1])
             if (
                 search.host_memory_entries
@@ -642,6 +665,7 @@ def _render(tx, search, manifests, intervals, token_limit: int, deliver: bool, c
             if estimate_tokens("\n".join([_HEADING, *lines, line])) > token_limit:
                 continue
             lines.append(line)
+            personal_count += personal
             item = {"kind": kind, "ref": candidate.ref, "revision": candidate.revision}
             if kind == "task":
                 # The opening line delivers the goal; the full resume remains eligible.

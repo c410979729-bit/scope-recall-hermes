@@ -114,7 +114,7 @@ def compound_code_identifiers(text: str) -> frozenset[str]:
 
 _CJK_TEXT = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _IDENTIFIER_JOINT = re.compile(r"(?<=[A-Za-z])[ \t_-](?=\d)")
-_CLAUSE_BOUNDARY = re.compile(r"[，,；;。！？!?\n]+")
+_CLAUSE_BOUNDARY = re.compile(r"[，,；;。！？!?\n]+|\s+(?:and|also)\s+(?=(?:what|where|which|who|when|how)\b)", re.I)
 # Stop at adjacent non-ASCII prose and common Markdown delimiters. Percent
 # escapes stay in the URL, so an encoded path segment retains its identity.
 _HTTP_LINK = re.compile(r"https?://[a-z0-9._~:/?#\[\]@!$&*+;=%-]+", re.ASCII | re.I)
@@ -502,9 +502,9 @@ class RecallPolicy:
             return False
         substantive_clauses = [
             clause
-            for clause in _substantive_chinese_clauses(query)
+            for clause in _substantive_question_clauses(query)
             if (hits := len(matched.intersection(clause)))
-            >= max(5, _specificity_required(len(clause)), min(len(clause), self.auto_lexical_min_terms))
+            >= max(_clause_minimum(clause), min(len(clause), self.auto_lexical_min_terms))
             and hits / len(clause) >= self.auto_lexical_min_coverage
         ]
         coverage_terms = terms
@@ -675,16 +675,20 @@ def _specificity_required(term_count: int) -> int:
     return max(required, 3) if term_count >= 3 else required
 
 
-def _substantive_chinese_clauses(query: str) -> tuple[tuple[str, ...], ...]:
-    if _CJK_TEXT.search(query) is None:
+def _clause_minimum(terms: tuple[str, ...]) -> int:
+    return max(5 if any(_is_cjk_bigram(term) for term in terms) else 2, _specificity_required(len(terms)))
+
+
+def _substantive_question_clauses(query: str) -> tuple[tuple[str, ...], ...]:
+    """Keep independent topics when the query contains multiple substantive clauses."""
+    parts = [part for text in _CLAUSE_BOUNDARY.split(query) if (part := text.strip())]
+    if len(parts) < 2:
         return ()
     clauses = []
-    for raw in _CLAUSE_BOUNDARY.split(query):
-        clause = raw.strip()
-        if not clause or _CJK_TEXT.search(clause) is None:
-            continue
-        terms = meaningful_query_terms(clause)
-        if len(terms) < 5:
+    for clause in parts:
+        chinese = _CJK_TEXT.search(clause) is not None
+        terms = meaningful_query_terms(clause) if chinese else asked_terms(clause)
+        if len(terms) < _clause_minimum(terms):
             continue
         # Short deictic steering clauses ("你自己看着办") are contextual framing,
         # not standalone subject clauses that can bypass global query coverage.
@@ -704,8 +708,8 @@ def _matched_substantive_clauses(query: str, matches: Iterable[str]) -> tuple[tu
     held = frozenset(matches)
     return tuple(
         (hits, len(terms))
-        for terms in _substantive_chinese_clauses(query)
-        if (hits := len(held.intersection(terms))) >= max(5, _specificity_required(len(terms)))
+        for terms in _substantive_question_clauses(query)
+        if (hits := len(held.intersection(terms))) >= _clause_minimum(terms)
     )
 
 
@@ -727,7 +731,7 @@ def query_is_specific(
     matched_terms: float,
     matched_query_terms: Iterable[str] | None = None,
 ) -> bool:
-    """Require global, or conservative Chinese clause-level, lexical coverage."""
+    """Require global or substantive clause-level lexical coverage."""
 
     terms = meaningful_query_terms(query)
     if not terms:
@@ -919,7 +923,24 @@ def compact_topic_terms(question: str) -> tuple[str, ...]:
 #: says something.  Replies, reports and tool output run far longer.
 QUESTION_MAX_CHARS = 120
 #: A question either carries a question mark or ends on an asking particle or word.
-_QUESTION_ENDING = re.compile(r"(?:吗|呢|么|呀|没|多少|是否|(?:如何|怎样|怎么样)了?|哪|哪里|哪儿)$")
+_QUESTION_ENDINGS = (
+    "吗",
+    "呢",
+    "么",
+    "呀",
+    "没",
+    "多少",
+    "是否",
+    "如何",
+    "怎样",
+    "怎么样",
+    "如何了",
+    "怎样了",
+    "怎么样了",
+    "哪",
+    "哪里",
+    "哪儿",
+)
 _QUESTION_SENTENCE = re.compile(r"(?:[^。！!；;\n？?.]|\.(?!\s|$))+[？?]*")
 _QUESTION_STRUCTURE = re.compile(
     r"(?:^|[,，\s])为什么|什么|多少|(?<![好十百千万廿卅第这那某前近头上下一二两三四五六七八九])几[台个套条项次种名位部块张份路]|"
@@ -950,11 +971,16 @@ def _is_question_sentence(sentence: str) -> bool:
     """Recognize explicit questions and bare interrogatives outside reported speech or instructions."""
     if sentence.endswith(("?", "？")):
         return True
-    marker = _QUESTION_STRUCTURE.search(sentence) or _QUESTION_ENDING.search(sentence)
-    if marker is None:
+    marker = _QUESTION_STRUCTURE.search(sentence)
+    onset = (
+        marker.start()
+        if marker
+        else next((len(sentence) - len(ending) for ending in _QUESTION_ENDINGS if sentence.endswith(ending)), None)
+    )
+    if onset is None:
         return False
     embedded = _EMBEDDED_QUESTION.search(sentence)
-    if embedded is not None and embedded.start() < marker.start():
+    if embedded is not None and embedded.start() < onset:
         return False
     return _DECLARATIVE_QUANTITY.search(sentence) is None
 
@@ -985,7 +1011,7 @@ def _ends_asking(text: str) -> bool:
     """Whether a message ends asking: on a question mark, or on an asking particle before its closing marks.  Read at
     its end only, whatever its length: a long statement asked back with a question mark still asks."""
     body = _without_closing(text, _TRAILING_MARKS)
-    return body.endswith(("?", "？")) or _QUESTION_ENDING.search(_without_closing(body)) is not None
+    return body.endswith(("?", "？")) or _without_closing(body).endswith(_QUESTION_ENDINGS)
 
 
 ends_asking = _ends_asking
@@ -1203,6 +1229,25 @@ def query_term_information(
     anchor_floor = min(intrinsic, AUTO_ANCHOR_INFO_RATIO * peak)
     anchors = {term for term in specific if present[term] >= anchor_floor} if peak > 0.0 else set()
     return present, specific, anchors
+
+
+def head_lexical_anchor(
+    candidate: CandidateRef, query: str, frequencies: dict[str, int] | None, corpus_size: int
+) -> bool:
+    """Recognize a top lexical event with a genuinely distinctive match in a mature store."""
+    if (
+        frequencies is None
+        or corpus_size < MATURE_CORPUS_SIZE
+        or candidate.kind != "event"
+        or candidate.source != "lexical"
+        or candidate.rank > 2
+    ):
+        return False
+    present, _, anchors = query_term_information(asked_terms(query), query, frequencies, corpus_size)
+    return any(
+        present[term] >= 0.75 * math.log(corpus_size + 1)
+        for term in anchors.intersection(candidate.matched_query_terms or ())
+    )
 
 
 def _observed_common_topic(query: str, frequencies: dict[str, int], corpus_size: int) -> bool:

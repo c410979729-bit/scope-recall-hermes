@@ -4,13 +4,16 @@ import itertools
 from dataclasses import replace
 
 import pytest
-from scope_recall.contracts import ContractError
+from scope_recall.contracts import ContractError, TrustedSourcePrincipal
 from scope_recall.core import CoreConfig, MemoryCore
-from scope_recall.core.claims import RootEvidence, qualify
+from scope_recall.core.background_context import personal_preference_reports
+from scope_recall.core.claims import RootEvidence, qualify, select_effective
+from scope_recall.core.retrieval import SearchContext, SearchLimits
+from scope_recall.core.retrieval_storage import RetrievalStorage
 from scope_recall.core.source_qualification import conditions_match, in_pasted_text, self_report_bound, unquoted
 
-from tests.contract.test_claims import Clock, capture, initial, revise_request
-from tests.v11_support import context
+from tests.contract.test_claims import Clock, accept, capture, draft, initial, revise_request
+from tests.v11_support import context, source_event
 
 
 def qualification(text, *, subject="user", value="蓝色", conditions=(), principal=None, quote=None):
@@ -70,6 +73,31 @@ def test_condition_wrappers_preserve_assertion_and_identity():
         ("暂时", "暂时"),
     ):
         assert not conditions_match([condition], query), (condition, query)
+
+
+@pytest.mark.parametrize(
+    ("text", "quote", "value"),
+    [
+        ("我到同事那里选择了蓝色", "我到同事那里选择了蓝色", "蓝色"),
+        ("我去展厅选择蓝色", "我去展厅选择蓝色", "蓝色"),
+        ("我选择了蓝色", "我选择了蓝色", "蓝色"),
+        ("转发同事发来的消息\n我平时习惯使用深色模式。", "我平时习惯使用深色模式。", "深色模式"),
+        ("Forwarded message\nI prefer blue.", "I prefer blue.", "blue"),
+        ("摘录如下\n> 我平时习惯使用深色模式。", "我平时习惯使用深色模式。", "深色模式"),
+    ],
+)
+def test_a_choice_or_forwarded_preference_does_not_establish_a_standing_report(text, quote, value):
+    assert qualification(text, value=value, quote=quote).state == "proposed"
+
+
+def test_an_authored_sentence_about_quoting_does_not_mark_the_next_line_as_pasted():
+    quote = "我平时习惯使用深色模式。"
+    text = f"引用太多会降低可读性。\n{quote}"
+    assert qualification(text, value="深色模式", quote=quote).state == "active"
+
+
+def test_a_preference_can_describe_an_object_with_a_completed_choice():
+    assert qualification("我喜欢选择了也能撤销的选项。", value="也能撤销的选项").state == "active"
 
 
 def test_self_report_does_not_promote_third_party_or_team_to_user():
@@ -331,6 +359,35 @@ def test_negation_in_the_same_clause_still_refuses_an_observed_version(text, val
     assert observed_version(text, value) == ("proposed", "inferred_suggestion", "fact_entailment_unproved")
 
 
+def test_observed_procedure_requires_cited_tool_evidence():
+    """A tool's recorded method can establish a procedure independently of the reply."""
+    text = "The TEST-node verification method is to check logs."
+    tool = RootEvidence("TEST-tool", 1, "tool_observation", None, text, None, "complete", "TEST-session")
+    reply = replace(tool, ref="TEST-reply", origin="assistant_visible", turn_context="tool_observation")
+    proposal = dict(
+        kind="procedure",
+        subject="TEST-node",
+        predicate="verification method",
+        value_text="check logs",
+        statement_kind="assertion",
+        conditions=[],
+        valid_from=None,
+        valid_to=None,
+        evidence_spans=[dict(source_ref=reply.ref, source_revision=1, quote=text)],
+        procedure=dict(
+            method=["check logs"],
+            conditions=[],
+            non_applicable=[],
+            verification_basis="observed_once",
+            counterexample_refs=[],
+        ),
+    )
+    assert qualify(proposal, (reply, tool)).state == "proposed"
+    proposal["evidence_spans"].append(dict(source_ref=tool.ref, source_revision=1, quote=text))
+    result = qualify(proposal, (reply, tool))
+    assert (result.state, result.basis, result.reason) == ("active", "observed", "observation_at_source_time")
+
+
 def test_sentence_periods_dates_and_month_abbreviations_keep_their_clauses():
     from scope_recall.core.fact_evidence import _value_clauses
 
@@ -347,6 +404,158 @@ def app(tmp_path):
     core.initialize()
     core.test_sequence = itertools.count(1)
     return core, ctx
+
+
+@pytest.mark.parametrize("entry_id", ["host-editor", "hermes-alpha", None])
+def test_recent_raw_only_reads_the_current_entry_when_known(tmp_path, entry_id):
+    local = context(tmp_path / "TEST-shared-entries")
+    ctx = replace(local, binding=replace(local.binding, installation_kind="shared"))
+    core = MemoryCore(CoreConfig(ctx.binding), clock=Clock())
+    core.initialize()
+    core.test_sequence = itertools.count(1)
+    with core.storage.write(ctx) as tx:
+        tx.registry.register_scopes(ctx.allowed_scope_ids)
+        for entry in ("host-editor", "hermes-alpha"):
+            tx.registry.register_entry(entry, entry, "test-host", now=core.clock.utc_now())
+    query = "青鹭温室通风阈值是多少？"
+    by_entry = {
+        entry: capture(core, replace(ctx, entry_id=entry), f"青鹭温室通风阈值是 {value} 摄氏度。")
+        for entry, value in (("host-editor", 24), ("hermes-alpha", 26))
+    }
+    trusted = replace(ctx, entry_id=entry_id)
+    search = SearchContext(query, "auto", None, (), SearchLimits(), 100, core.clock.utc_now(), trusted)
+    with core.storage.read(trusted) as tx:
+        recent = RetrievalStorage(clock=core.clock).recent(tx, search, limit=8)
+    expected = {by_entry[entry_id].ref} if entry_id is not None else {source.ref for source in by_entry.values()}
+    assert {candidate.ref for candidate in recent} == expected
+    assert all(candidate.source == "recent_raw" for candidate in recent)
+
+
+@pytest.mark.parametrize("replacement_state", [None, "proposed"])
+def test_legacy_assistant_outcome_is_no_longer_an_effective_claim(app, replacement_state):
+    core, ctx = app
+    item, _ = initial(core, ctx, value="H100", kind="fact")
+    independent = core.current_claim(ctx, item.ref)
+    assert independent is not None
+    legacy = replace(independent, reason="verified_turn_outcome")
+    versions = (legacy,)
+    if replacement_state is not None:
+        revision = dict(revision=2, current_revision=2, replaces_revision=1)
+        replacement = replace(independent, **revision, state=replacement_state, reason="fact_entailment_unproved")
+        versions += (replacement,)
+    assert select_effective(versions, core.clock.utc_now()) is None
+    assert select_effective((independent, *versions[1:]), core.clock.utc_now()) == independent
+
+
+def test_legacy_assistant_head_does_not_hide_independently_supported_history(app):
+    core, ctx = app
+    item, _ = initial(core, ctx, value="H100", kind="fact")
+    independent = core.current_claim(ctx, item.ref)
+    assert independent is not None
+    legacy = replace(independent, reason="verified_turn_outcome", valid_from=None)
+    historical = replace(
+        independent,
+        revision=2,
+        state="superseded",
+        reason="late_historical_evidence",
+        valid_from="2026-09-01T00:00:00Z",
+        valid_to="2026-09-03T00:00:00Z",
+    )
+    versions = (legacy, historical)
+    assert select_effective(versions, "2026-09-02T00:00:00Z", as_of=True) == historical
+    assert select_effective(versions, core.clock.utc_now()) is None
+
+
+def test_raw_preference_report_cannot_drop_a_shift_condition(app):
+    core, ctx = app
+    owner = TrustedSourcePrincipal("human", "verified", "principal:TEST-owner")
+    ctx = replace(ctx, source_principal=owner)
+    text = "如果我上夜班，我喜欢喝淡茶。"
+    source = capture(core, ctx, text)
+    proposal = draft(
+        source, "淡茶", kind="preference", subject="user", predicate="饮品偏好", statement_kind="assertion"
+    )
+    (saved,) = accept(core, ctx, proposal).items
+    (version,) = core.claim_history(ctx, saved.ref)
+    assert (version.state, version.reason) == ("proposed", "condition_not_preserved")
+
+    query = "我上白班时喜欢喝什么？"
+    search = SearchContext(query, "auto", None, (), SearchLimits(), 100, core.clock.utc_now(), ctx)
+    with core.storage.read(ctx) as tx:
+        reports = tuple(personal_preference_reports(tx, search, RetrievalStorage(clock=core.clock), {"淡茶"}))
+    assert reports == ()
+
+    matching = SearchContext("我上夜班时喜欢喝什么？", "auto", None, (), SearchLimits(), 100, core.clock.utc_now(), ctx)
+    with core.storage.read(ctx) as tx:
+        matched_reports = tuple(personal_preference_reports(tx, matching, RetrievalStorage(clock=core.clock), {"淡茶"}))
+    assert [obj.content for _, obj, _ in matched_reports] == [text]
+
+
+@pytest.mark.parametrize(("shift", "expected"), [("白班", False), ("夜班", True)])
+def test_raw_preference_report_requires_its_preserved_condition(app, shift, expected):
+    core, ctx = app
+    ctx = replace(ctx, source_principal=TrustedSourcePrincipal("human", "verified", "principal:TEST-owner"))
+    text = "如果我上夜班，我不喜欢喝淡茶。"
+    source = capture(core, ctx, text)
+    proposal = draft(
+        source,
+        "淡茶",
+        kind="preference",
+        subject="user",
+        predicate="饮品偏好",
+        statement_kind="assertion",
+        conditions=["夜班"],
+    )
+    (saved,) = accept(core, ctx, proposal).items
+    (version,) = core.claim_history(ctx, saved.ref)
+    assert (version.state, version.reason) == ("proposed", "value_polarity_not_preserved")
+
+    query = f"我正在上{shift}。饮品偏好是什么？"
+    search = SearchContext(query, "auto", None, (), SearchLimits(), 100, core.clock.utc_now(), ctx)
+    with core.storage.read(ctx) as tx:
+        reports = tuple(personal_preference_reports(tx, search, RetrievalStorage(clock=core.clock), {"淡茶"}))
+    assert [obj.content for _, obj, _ in reports] == ([text] if expected else [])
+
+
+@pytest.mark.parametrize(
+    "tool_text, cite_tool, expected_state",
+    [
+        pytest.param(None, False, "proposed", id="user-question"),
+        pytest.param("TEST-node status ready.", False, "proposed", id="unrelated-tool-in-turn"),
+        pytest.param("TEST-node status ready.", True, "proposed", id="unrelated-tool-cited"),
+        pytest.param("TEST-node port 443.", True, "active", id="corroborating-tool-cited"),
+    ],
+)
+def test_assistant_fact_requires_independent_evidence(app, tool_text, cite_tool, expected_state):
+    """A captured turn supplies context while a cited observation can establish its fact."""
+    core, ctx = app
+    question_at = "2026-09-01T12:00:01Z"
+    capture(core, ctx, "What is the port of TEST-node?", when=question_at, recorded_at=question_at)
+    tool = None
+    if tool_text is not None:
+        tool_at = "2026-09-01T12:00:02Z"
+        tool = capture(core, ctx, tool_text, origin="tool_observation", when=tool_at, recorded_at=tool_at)
+    event = source_event(
+        source_event_key="TEST-claims/assistant-reply",
+        origin="assistant_visible",
+        role="assistant",
+        content="TEST-node port 443.",
+        occurred_at="2026-09-01T12:00:03Z",
+        recorded_at="2026-09-01T12:00:03Z",
+    )
+    receipt = core.record_event(replace(ctx, actor_origin="assistant_visible"), event, scope_id="TEST-scope")
+    reply = core.source(ctx, receipt.event_refs[0].ref, 1)
+    proposal = draft(
+        reply, "443", kind="fact", subject="TEST-node", predicate="port", statement_kind="assertion", valid_from=None
+    )
+    if cite_tool:
+        assert tool is not None
+        proposal["evidence_spans"].append(dict(source_ref=tool.ref, source_revision=tool.revision, quote=tool_text))
+    (saved,) = accept(core, ctx, proposal).items
+    assert saved.state == expected_state
+    if saved.state == "active":
+        assert core.current_claim(ctx, saved.ref).reason == "observation_at_source_time"
+    assert core.source(ctx, reply.ref, 1).event["content"] == event["content"]
 
 
 def test_attribute_correction_cannot_skip_negative_value_qualification(app):
@@ -415,3 +624,13 @@ def test_host_pasted_content_blocks_stay_proposed_for_both_self_and_third_party_
     )
     story_qual = qualify(story_claim, (root,))
     assert story_qual.state == "proposed" and story_qual.reason == "other_speaker"
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["我从前偏爱什么？", "我原先喜欢什么？", "我原本偏好什么？", "我早先习惯什么？", "我以前喜欢什么？"],
+)
+def test_chinese_historical_preference_phrases_recognize_held_before(query):
+    from scope_recall.core.recall_scope import asks_what_held_before
+
+    assert asks_what_held_before(query) is True

@@ -200,6 +200,20 @@ def _document(candidate: GatekeeperCandidate, *, external: bool = False) -> str:
     return view
 
 
+def _local_input(request: GatekeeperRequest) -> tuple[str, list[str]]:
+    """Put indirect preference reports in the same context as the personal question."""
+    query = _rerank_query(request)
+    if any(candidate.preference_topic for candidate in request.candidates):
+        query = f"Question about the user's stated preference: {query}"
+    documents = [
+        f"Preference topic: {candidate.preference_topic}. User's exact words: {candidate.text_view}"
+        if candidate.preference_topic
+        else _document(candidate)
+        for candidate in request.candidates
+    ]
+    return query, documents
+
+
 class HttpRerankAdapter:
     """Send one Cohere-compatible ranking request to the configured endpoint."""
 
@@ -367,6 +381,11 @@ class CompositeGatekeeper(GatekeeperPort):
         self._cloud_reranker = cloud_reranker
         self._fast_lane = fast_lane
 
+    @property
+    def is_off(self) -> bool:
+        """Whether the caller may skip batch preparation and model budget checks."""
+        return self._mode == "off"
+
     def evaluate(self, request: GatekeeperRequest, *, remaining_seconds: float) -> GatekeeperVerdict:
         """Apply one model attempt at most, falling back to clues within the same recall."""
         start = monotonic()
@@ -374,7 +393,8 @@ class CompositeGatekeeper(GatekeeperPort):
             return GatekeeperVerdict("off", _keys(request))
         if self._mode == "clue_only" or not request.candidates:
             return _clue_fallback(request, "clue_only" if request.candidates else "no_candidates")
-        if not request.allow_paid_llm and (self._mode == "llm" or self._local_scorer is None):
+        paid_configured = self._cloud_reranker is not None or self._fast_lane is not None
+        if not request.allow_paid_llm and paid_configured and (self._mode == "llm" or self._local_scorer is None):
             return _clue_fallback(request, "paid_gatekeeper_disallowed")
         try:
             deadline = start + validate_timeout_seconds(remaining_seconds)
@@ -384,15 +404,51 @@ class CompositeGatekeeper(GatekeeperPort):
             verdict = _clue_fallback(request, _failure_reason(error))
         return replace(verdict, elapsed_ms=int((monotonic() - start) * 1000))
 
+    def _local_scores(self, query: str, documents: Sequence[str], deadline: float) -> list[float]:
+        """Validate one local batch against its own document count and caller deadline."""
+        assert self._local_scorer is not None
+        scores = self._local_scorer(query, documents, validate_timeout_seconds(seconds_left(deadline)))
+        validate_timeout_seconds(seconds_left(deadline))
+        if len(scores) != len(documents) or not all(_valid_score(score) for score in scores):
+            raise AuxiliaryModelError("invalid_local_scores")
+        return scores
+
+    def _score_joins(self, request, query, deadline, verdict, solo_scores: Sequence[float]) -> GatekeeperVerdict:
+        """Use only surplus scoring time for complete chains, requiring real synthesis gain over solo hops."""
+        threshold = self._local_min_score
+        if threshold is None or not request.joined_evidence or seconds_left(deadline) <= 0.05:
+            return verdict
+        documents = [
+            "\n".join(request.candidates[index].text_view for index in chain) for chain in request.joined_evidence
+        ]
+        try:
+            scores = self._local_scores(query, documents, deadline)
+        except Exception:  # noqa: BLE001 - Optional scorer failures can only withhold joint approvals.
+            return verdict
+        floor = max(threshold, self._local_empty_threshold or 0.0, 0.88)
+
+        def contributes(chain: tuple[int, ...], joint: float) -> bool:
+            if joint < floor:
+                return False
+            first, last = solo_scores[chain[0]], solo_scores[chain[-1]]
+            if joint >= first + 0.10:
+                return last >= 0.0005
+            return joint >= first - 0.01 and last >= 0.005
+
+        approved = tuple(
+            tuple(request.candidates[index].key for index in chain)
+            for chain, score in zip(request.joined_evidence, scores, strict=True)
+            if contributes(chain, score)
+        )
+        return replace(verdict, decided_empty=False, approved_joins=approved) if approved else verdict
+
     def _evaluate(self, request: GatekeeperRequest, deadline: float) -> GatekeeperVerdict:
         use_reranker = self._mode in {"auto", "reranker"}
         local_reason: str | None = None
         if use_reranker and self._local_scorer is not None:
-            documents = [_document(item) for item in request.candidates]
+            query, documents = _local_input(request)
             try:
-                scores = self._local_scorer(
-                    _rerank_query(request), documents, validate_timeout_seconds(seconds_left(deadline))
-                )
+                scores = self._local_scores(query, documents, deadline)
             except Exception as exc:  # noqa: BLE001
                 code = getattr(exc, "code", None)
                 if code not in {
@@ -403,18 +459,16 @@ class CompositeGatekeeper(GatekeeperPort):
                     raise
                 local_reason = code
             else:
-                validate_timeout_seconds(seconds_left(deadline))
-                if len(scores) != len(documents) or not all(_valid_score(score) for score in scores):
-                    raise AuxiliaryModelError("invalid_local_scores")
-                return _ranked_verdict(
+                verdict = _ranked_verdict(
                     request,
                     dict(enumerate(scores)),
                     backend="local_onnx",
                     min_score=self._local_min_score,
                     empty_threshold=self._local_empty_threshold,
                 )
-        if use_reranker and self._cloud_reranker is not None:
+                return self._score_joins(request, query, deadline, verdict, scores)
+        if request.allow_paid_llm and use_reranker and self._cloud_reranker is not None:
             return self._cloud_reranker.evaluate(request, remaining_seconds=seconds_left(deadline))
-        if self._mode in {"auto", "llm"} and self._fast_lane is not None:
+        if request.allow_paid_llm and self._mode in {"auto", "llm"} and self._fast_lane is not None:
             return self._fast_lane.evaluate(request, remaining_seconds=seconds_left(deadline))
         return _clue_fallback(request, local_reason or "backend_unavailable")

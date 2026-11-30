@@ -436,6 +436,7 @@ def _sigmoid(logit: float) -> float:
 
 
 def _score_batch(model: _LoadedModel, query: str, docs: Sequence[str], options: Any, deadline: float) -> list[float]:
+    _remaining(deadline)
     np = import_module("numpy")
     pairs = [(query, document) for document in docs]
     encoded = model.tokenizer.encode_batch(pairs)

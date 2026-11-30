@@ -1065,9 +1065,12 @@ class RetrievalStorage(RetrievalHydration):
         )
 
     def recent(self, tx, context: SearchContext, *, limit: int) -> tuple[CandidateRef, ...]:
+        """Return pending raw captures from the current session and its known entry."""
         trusted = context.trusted_context
         scopes = tuple(sorted(trusted.allowed_scope_ids))
         excluded = set(context.current_source_refs)
+        entry_filter = " AND e.entry_id=?" if trusted.entry_id is not None else ""
+        entry_params = (trusted.entry_id,) if trusted.entry_id is not None else ()
         # From the queue's pending rows (``work_ready``), never from every consolidation ever made: done items are kept,
         # and with no planner statistics SQLite would read all of them by their work type (3,070 on a shared store,
         # growing with every consolidation) or, with one scope, every event of it.  ``+`` keeps those filters from
@@ -1079,14 +1082,14 @@ class RetrievalStorage(RetrievalHydration):
                 FROM source_events e JOIN work_items w
                 ON w.subject_ref=e.event_id AND w.subject_revision=e.source_revision
                 WHERE +w.work_type='consolidate' AND w.state IN ('pending','leased')
-                  AND e.session_id=? AND +e.scope_id IN ({_marks(scopes)})
+                  AND e.session_id=?{entry_filter} AND +e.scope_id IN ({_marks(scopes)})
                   AND (e.project_id IS NULL OR e.project_id=?)
                   AND (e.branch_id IS NULL OR e.branch_id=?)
                   AND e.read_blocked=0 AND e.suppressed=0
                   AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
                       AND b.object_ref=e.event_id AND (b.read_blocked=1 OR b.suppressed=1))
                 ORDER BY e.recorded_at DESC,e.event_id,e.source_revision DESC LIMIT ?""",
-                (trusted.session_id, *scopes, trusted.project_id, trusted.branch_id, limit * 4),
+                (trusted.session_id, *entry_params, *scopes, trusted.project_id, trusted.branch_id, limit * 4),
             )
             .fetchall()
         )

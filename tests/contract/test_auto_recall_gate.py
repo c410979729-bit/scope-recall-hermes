@@ -289,16 +289,16 @@ def test_two_grounded_segments_for_the_same_anchor_are_ambiguous(app, monkeypatc
 
 
 @pytest.mark.parametrize("prompt", ["还有什么没做完的吗？", "继续"])
-def test_first_followup_uses_the_host_directory_when_each_session_has_its_own_task_anchor(app, prompt):
+def test_first_followup_requires_a_project_when_each_session_has_its_own_task_anchor(app, prompt):
     core, ctx = app
-    old = replace(ctx, project_id=None, task_anchor="TEST-old-session-task", project_root="/test/orchard")
+    old = replace(ctx, project_id="TEST-orchard", task_anchor="TEST-old-session-task", project_root="/test/orchard")
     reader = replace(old, session_id="TEST-new-session", task_anchor="TEST-new-session-task")
     episode = task(core, old, "TEST verify the poster dimensions")
-    task(core, replace(old, project_root="/test/orchard-two", task_anchor="TEST-other"), "TEST replace pump")
+    task(core, replace(old, project_id="TEST-other-project", task_anchor="TEST-other"), "TEST replace pump")
     query = recall_request(query=prompt)
     assert [item["ref"] for item in core.recall_packet(reader, query)["items"]] == [episode.ref]
-    assert not core.recall_packet(replace(reader, project_identity="unverified"), query)["items"]
-    assert not core.recall_packet(replace(reader, project_identity="remote"), query)["items"]
+    for identity in ("local", "unverified", "remote"):
+        assert not core.recall_packet(replace(reader, project_id=None, project_identity=identity), query)["items"]
 
 
 @pytest.mark.parametrize(
@@ -822,6 +822,410 @@ def test_model_free_fallback_downgrades_unanchored_cross_session_claim_to_clue(t
     assert decided_empty is False
     assert {cand.ref for cand, _ in ordered} == {local_ev.ref, claim.ref}
     assert clue_keys == frozenset({claim_cand.key})
+
+
+def test_gatekeeper_off_keeps_the_admitted_tail_but_a_timeout_withholds_raw_chat(tmp_path):
+    from scope_recall.core.recall import MAX_GATEKEEPER_CANDIDATES
+    from scope_recall.core.recall_gatekeeper import GatekeeperVerdict
+    from scope_recall.core.retrieval import SearchContext
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    core, ctx, _ = _app(tmp_path)
+    pipeline = core.recall_pipeline
+    gatekeeper = CompositeGatekeeper(mode="off")
+    pipeline.gatekeeper = gatekeeper
+    other = replace(ctx, session_id="TEST-off-gate-writer")
+    query = "What was reported about the Orchard pump?"
+    search = SearchContext.from_request(
+        recall_request(query=query), ctx, now=core.clock.utc_now(), deadline=core.clock.monotonic() + 10.0
+    )
+    sources = [
+        _capture(core, other, f"off-{index}", f"Orchard pump reading {index} was recorded.")
+        for index in range(MAX_GATEKEEPER_CANDIDATES + 1)
+    ]
+    with core.storage.read(ctx) as tx:
+        candidates = [CandidateRef("event", source.ref, source.revision, "lexical") for source in sources]
+        pairs = [(cand, pipeline.storage_reader.hydrate(tx, cand, search)) for cand in candidates]
+        assert all(obj is not None for _, obj in pairs)
+        prepared = pipeline._select(tx, search, pairs, [])
+
+    assert prepared.request is None
+    ordered, clues, _, backend = pipeline._apply_gatekeeper(prepared, search, [], None)
+    assert ordered == prepared.pool
+    assert len(ordered) > MAX_GATEKEEPER_CANDIDATES
+    assert backend == "off"
+    assert not clues
+    timeout = GatekeeperVerdict("clue_fallback", (), fallback_reason="timeout")
+    ordered, clues, _, _ = pipeline._apply_gatekeeper(prepared, search, [], timeout)
+    assert not ordered and not clues
+
+
+@pytest.mark.parametrize("same_property", [True, False])
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_current_replacement_survives_a_low_model_score_for_the_asked_property(tmp_path, same_property, language):
+    import json
+
+    from scope_recall.core.recall_gatekeeper import GatekeeperVerdict, candidate_score_key
+    from scope_recall.core.retrieval import SearchContext
+
+    core, ctx, _ = _app(tmp_path)
+    pipeline = core.recall_pipeline
+    other = replace(ctx, session_id="TEST-replacement-writer")
+    if language == "en":
+        old_text = "The Orchard port is 6041. The Orchard office is Cedar."
+        current, unrelated = "The Orchard port is 6042.", "The Orchard office is Elm."
+        query = "What is the Orchard port?"
+    else:
+        old_text = "蓝雀的状态页是 status.example.org。蓝雀的办公室在一楼。"
+        current, unrelated = "蓝雀的状态页改为 status.example.net。", "蓝雀的办公室搬到了二楼。"
+        query = "蓝雀的状态页是什么？"
+    old = _capture(core, other, "old-port", old_text)
+    new = _capture(core, other, "new-port", current if same_property else unrelated)
+    search = SearchContext.from_request(
+        recall_request(query=query),
+        ctx,
+        now=core.clock.utc_now(),
+        deadline=core.clock.monotonic() + 10.0,
+    )
+    old_cand, new_cand = (CandidateRef("event", source.ref, source.revision, "lexical") for source in (old, new))
+    with core.storage.read(ctx) as tx:
+        old_obj, new_obj = (pipeline.storage_reader.hydrate(tx, cand, search) for cand in (old_cand, new_cand))
+        assert old_obj is not None and new_obj is not None
+        old_obj = replace(
+            old_obj,
+            temporal_status="historical",
+            metadata=(*old_obj.metadata, ("replaced_by", json.dumps([new_cand.key]))),
+        )
+        prepared = pipeline._select(tx, search, [(old_cand, old_obj), (new_cand, new_obj)], [])
+    verdict = GatekeeperVerdict(
+        "local_onnx",
+        (old_cand.key,),
+        scores=((candidate_score_key(old_cand.key), 0.98), (candidate_score_key(new_cand.key), 0.09)),
+    )
+    ordered, clues, empty, _ = pipeline._apply_gatekeeper(prepared, search, [], verdict)
+    assert [cand.key for cand, _ in ordered] == ([new_cand.key, old_cand.key] if same_property else [old_cand.key])
+    assert not clues and not empty
+
+
+@pytest.mark.parametrize("mode", ["auto", "off"])
+def test_foreign_preference_never_reaches_the_model_or_packet(tmp_path, mode):
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    from tests.contract.test_real_world_recall_regressions import _OTHER, _RecallCase
+
+    sent = []
+
+    def score(_question, documents, _seconds):
+        sent.extend(documents)
+        return [0.99] * len(documents)
+
+    gatekeeper = CompositeGatekeeper(mode=mode, local_scorer=score, local_min_score=0.75)
+    case = _RecallCase(tmp_path / "TEST-isolation", gatekeeper)
+    claim = case.claim(
+        "foreign",
+        "I always prefer synthetic tangerine typography for print.",
+        kind="preference",
+        subject=_OTHER,
+        predicate="typography for print",
+        value="synthetic tangerine typography",
+        principal=_OTHER,
+    )
+    case.add("foreign-project", "The print typography spec uses a fourteen point body.", principal=_OTHER)
+    case.add("foreign-project-fact", "I deployed the print typography preview to the staging site.", principal=_OTHER)
+    packet = case.package("reader", "What typography does the print spec use?")
+    assert mode == "off" or sent
+    assert any("fourteen point" in item["content"] for item in packet["items"])
+    assert any("typography preview" in item["content"] for item in packet["items"])
+    assert all("tangerine" not in document for document in sent)
+    assert all(item["ref"] != claim.ref and "tangerine" not in item["content"] for item in packet["items"])
+
+
+def test_unresolved_preference_source_requires_an_explicit_read(tmp_path):
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    from tests.contract.test_claims import draft
+    from tests.contract.test_real_world_recall_regressions import _consolidation, _RecallCase
+
+    case = _RecallCase(tmp_path / "TEST-unresolved", CompositeGatekeeper(mode="off"))
+    writer = replace(case.context("unresolved-writer"), source_principal=None)
+    source = _capture(case.core, writer, "TEST-typeface", "I prefer synthetic tangerine typefaces for printing.")
+    proposal = draft(
+        source,
+        "synthetic tangerine typefaces",
+        kind="preference",
+        subject="user",
+        predicate="typefaces for printing",
+        statement_kind="assertion",
+    )
+    claim = case.core.records.accept_claim_proposals(
+        writer, _consolidation(source, proposal), scope_id=source.scope_id, remaining_seconds=10
+    ).items[0]
+    reader = case.context("verified-reader")
+    query = "What typefaces do I prefer for printing?"
+    packet = case.core.recall_packet(reader, recall_request(query=query))
+    assert claim.state == "proposed"
+    assert not {claim.ref, source.ref}.intersection(item["ref"] for item in packet["items"])
+    assert source.ref in {
+        item.ref for item in recall(case.core, reader, query=query, focus_refs=(f"{source.ref}@1",)).items
+    }
+
+
+@pytest.mark.parametrize("same_root", [False, True])
+def test_unbound_project_topic_cannot_surface_another_sessions_episode(app, same_root):
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    core, ctx = app
+    core.recall_pipeline.gatekeeper = CompositeGatekeeper(mode="off")
+    writer = replace(ctx, project_id=None, branch_id=None, project_root="C:/TEST/design", task_anchor="TEST-poster")
+    episode = task(core, writer, "TEST Harlequin poster typography still needs approval")
+    reader = replace(
+        writer,
+        session_id="TEST-new-topic",
+        project_root=writer.project_root if same_root else "C:/TEST/print",
+        task_anchor=None,
+    )
+    query = "Harlequin poster typography"
+    packet = core.recall_packet(reader, recall_request(query=query))
+    assert episode.ref not in {item["ref"] for item in packet["items"]}
+    assert episode.ref in {item.ref for item in recall(core, reader, query=query, mode="current").items}
+
+
+def test_missing_auto_backend_never_releases_cross_session_raw_chat(tmp_path):
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    core, ctx, _ = _app(tmp_path)
+    core.recall_pipeline.gatekeeper = CompositeGatekeeper(mode="auto")
+    source = _capture(core, replace(ctx, session_id="TEST-old"), "old", "Orchard pump pressure is forty psi.")
+    packet = core.recall_packet(ctx, recall_request(query="What is the Orchard pump pressure?"))
+    assert all(item["ref"] != source.ref and "forty psi" not in item["content"] for item in packet["items"])
+
+
+def test_directive_with_one_rare_term_does_not_override_onnx_rejection(tmp_path, monkeypatch):
+    from scope_recall.core import recall as recall_module
+    from scope_recall.core import recall_channels
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    from tests.contract.test_real_world_recall_regressions import _RecallCase
+
+    seen = []
+
+    def score(_query, documents, _seconds):
+        seen.extend(documents)
+        return [0.001] * len(documents)
+
+    monkeypatch.setattr(recall_channels, "_corpus_term_stats", lambda *a, **k: ({"plankton": 1}, 516))
+    monkeypatch.setattr(recall_module, "_corpus_term_stats", lambda *a, **k: ({"plankton": 1}, 516))
+    gatekeeper = CompositeGatekeeper(mode="auto", local_scorer=score, local_min_score=0.75)
+    case = _RecallCase(tmp_path / "TEST-rare", gatekeeper)
+    source = case.add("old", "Always use the plankton data format for synthetic invoices.")
+    packet = case.package("reader", "What should I wear on a plankton survey?")
+    assert any("synthetic invoices" in document for document in seen)
+    assert source.ref not in {item["ref"] for item in packet["items"]}
+
+
+def test_preference_report_in_a_different_condition_cannot_override_onnx_rejection(tmp_path):
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    from tests.contract.test_claims import draft
+    from tests.contract.test_real_world_recall_regressions import _consolidation, _RecallCase
+
+    sent = []
+
+    def score(_query, documents, _seconds):
+        sent.extend(documents)
+        return [0.001] * len(documents)
+
+    case = _RecallCase(
+        tmp_path / "TEST-reported-preference",
+        CompositeGatekeeper(mode="auto", local_scorer=score, local_min_score=0.75),
+    )
+    writer = case.context("preference-writer")
+    source = _capture(case.core, writer, "TEST-night", "我夜班的时候喜欢听电子音乐。")
+    proposal = draft(
+        source, "电子音乐", kind="preference", subject="我", predicate="值班音乐", statement_kind="assertion"
+    )
+    claim = case.core.records.accept_claim_proposals(
+        writer, _consolidation(source, proposal), scope_id=source.scope_id, remaining_seconds=10
+    ).items[0]
+    packet = case.package("reader", "我白班的时候喜欢听什么音乐？")
+    assert claim.state == "proposed"
+    assert any("电子音乐" in document for document in sent)
+    assert all("Preference topic:" not in document for document in sent)
+    assert all("电子音乐" not in item["content"] for item in packet["items"])
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "question"),
+    [
+        ("Nara works in Finance.", "Finance is based in York.", "Which city hosts the employer of Nara?"),
+        ("海青在客服中心工作。", "客服中心位于苏州。", "海青工作的公司在哪座城市？"),
+    ],
+)
+def test_sparse_join_rejects_generic_names(left, right, question):
+    from scope_recall.core.recall_confirmation import joins_statement
+
+    assert not joins_statement(left, right, question)
+
+
+def test_sparse_join_works_beyond_location_and_rejects_low_contribution_hop():
+    from scope_recall.core.recall_confirmation import joins_statement
+    from scope_recall.core.recall_gatekeeper import GatekeeperCandidate, GatekeeperRequest
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    assert joins_statement("Alice founded Acme.", "Acme runs PostgreSQL.", "What database does Acme run?") is False
+    assert joins_statement(
+        "Alice founded Acme.", "Acme runs PostgreSQL.", "What database does the company Alice founded run?"
+    )
+
+    cands = tuple(
+        GatekeeperCandidate(
+            index=index,
+            key=("event", f"TEST-j-{index}", 1),
+            kind="event",
+            origin="human_direct",
+            temporal_status="current",
+            provenance="",
+            text_view=text,
+            is_anchored_claim=False,
+        )
+        for index, text in enumerate(
+            ("Nara works at Orion.", "Orion renews employee badges.", "Orion is headquartered in Kyoto.")
+        )
+    )
+
+    def score(_query, documents, _seconds):
+        mapping = {
+            "Nara works at Orion.": 0.92,
+            "Orion renews employee badges.": 0.0001,
+            "Orion is headquartered in Kyoto.": 0.012,
+            "Nara works at Orion.\nOrion renews employee badges.": 0.76,
+            "Nara works at Orion.\nOrion is headquartered in Kyoto.": 0.95,
+        }
+        return [mapping[doc] for doc in documents]
+
+    request = GatekeeperRequest("Which city is Nara's employer located in?", (), cands, True, True, ((0, 1), (0, 2)))
+    verdict = CompositeGatekeeper(mode="auto", local_scorer=score, local_min_score=0.75).evaluate(
+        request, remaining_seconds=1.0
+    )
+    assert verdict.approved_joins == ((cands[0].key, cands[2].key),)
+
+
+def test_missing_middle_cannot_promote_a_model_free_chain(tmp_path):
+    from scope_recall.core.retrieval import RetrievedObject
+
+    core, ctx, _ = _app(tmp_path)
+    pipeline = core.recall_pipeline
+    query = "Which city hosts the employer of the person nicknamed Wren?"
+    search = SearchContext.from_request(
+        recall_request(query=query), ctx, now=core.clock.utc_now(), deadline=core.clock.monotonic() + 10
+    )
+    writer = replace(ctx, session_id="TEST-chain-writer")
+    first = _capture(core, writer, "alias", "Wren is another name for Nara.")
+    last = _capture(core, writer, "city", "Orion has its headquarters in York.")
+    seed, end = (
+        CandidateRef("event", item.ref, item.revision, source, fusion_score=0.02)
+        for item, source in ((first, "exact_ref"), (last, "relation"))
+    )
+    with core.storage.read(ctx) as tx:
+        pairs = [(cand, pipeline.storage_reader.hydrate(tx, cand, search)) for cand in (seed, end)]
+        assert all(isinstance(obj, RetrievedObject) for _, obj in pairs)
+        prepared = pipeline._select(tx, search, pairs, [], joined=((seed.key, ("event", "TEST-middle", 1), end.key),))
+    assert seed.key in prepared.fallback_full
+    assert end.key not in prepared.fallback_full
+
+
+def test_optional_join_timeout_preserves_ordinary_onnx_scores():
+    from scope_recall.core.recall_gatekeeper import GatekeeperCandidate, GatekeeperRequest, candidate_score_key
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    candidates = tuple(
+        GatekeeperCandidate(
+            index=index,
+            key=("event", f"TEST-{index}", 1),
+            kind="event",
+            origin="human_direct",
+            temporal_status="current",
+            provenance="",
+            text_view=f"Ordinary synthetic source {index}.",
+            is_anchored_claim=False,
+        )
+        for index in range(12)
+    )
+    calls = []
+
+    def score(_query, documents, _seconds):
+        calls.append(documents)
+        if any("\n" in document for document in documents):
+            raise TimeoutError
+        return [0.93] * len(documents)
+
+    request = GatekeeperRequest("Synthetic question", (), candidates, True, True, ((0, 1), (1, 2)))
+    verdict = CompositeGatekeeper(mode="auto", local_scorer=score, local_min_score=0.75).evaluate(
+        request, remaining_seconds=1.0
+    )
+    assert [len(batch) for batch in calls] == [12, 2]
+    assert verdict.backend == "local_onnx" and not verdict.approved_joins
+    assert dict(verdict.scores) == {candidate_score_key(candidate.key): 0.93 for candidate in candidates}
+
+
+def test_same_session_shortcut_also_requires_same_entry(tmp_path):
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    from tests.contract.test_real_world_recall_regressions import _RecallCase
+
+    case = _RecallCase(tmp_path / "TEST-entry", CompositeGatekeeper(mode="auto"))
+    foreign = case.add("same-session", "Orchard pump pressure is ninety psi.", entry="hermes-alpha")
+    local = case.add("same-session", "Orchard pump pressure is forty psi.")
+    _capture(
+        case.core,
+        case.context("TEST-tool"),
+        "TEST-tool-pressure",
+        "Orchard pump pressure diagnostic failed.",
+        origin="tool_observation",
+    )
+    packet = case.package("same-session", "What is the Orchard pump pressure?")
+    assert local.ref in {item["ref"] for item in packet["items"]}
+    assert foreign.ref not in {item["ref"] for item in packet["items"]}
+
+
+def test_report_offsets_are_ordered_by_instant(tmp_path):
+    from scope_recall.core.recall import _order_current_reports, _report_timestamp
+
+    core, ctx, _ = _app(tmp_path)
+    earlier = _capture(core, ctx, "earlier", "The Orchard port is 6041.")
+    later = _capture(core, ctx, "later", "The Orchard port is 6042.")
+    old = CandidateRef("event", earlier.ref, earlier.revision, "lexical")
+    new = CandidateRef("event", later.ref, later.revision, "lexical")
+    reports = {
+        old.key: ("port", _report_timestamp("2026-09-05T12:00:00+02:00"), "6041"),
+        new.key: ("port", _report_timestamp("2026-09-05T11:00:00Z"), "6042"),
+    }
+    ranked = _order_current_reports([(old, None), (new, None)], reports, None, "off")
+    assert [candidate.key for candidate, _ in ranked] == [new.key, old.key]
+
+
+@pytest.mark.parametrize(
+    "query", ["助手以前推荐了什么排版？", "What typography did the assistant previously recommend?"]
+)
+def test_attribution_skips_hydrated_and_lexical_placeholders(tmp_path, monkeypatch, query):
+    from scope_recall.core.recall import _asks_for_assistant
+
+    core, ctx, _ = _app(tmp_path)
+    pipeline = core.recall_pipeline
+    assert _asks_for_assistant(query)
+    stub = _said_as(core, ctx, "ack", "我先查一下。", role="assistant")
+    answer = _said_as(core, ctx, "answer", "我推荐衬线排版。 Use a serif for typography.", role="assistant")
+    search = SearchContext.from_request(
+        recall_request(query=query), ctx, now=core.clock.utc_now(), deadline=core.clock.monotonic() + 10
+    )
+    stubs = tuple(CandidateRef("event", stub.ref, stub.revision, "lexical", rank=i) for i in range(1, 5))
+    target = CandidateRef("event", answer.ref, answer.revision, "lexical", rank=5)
+    monkeypatch.setattr(pipeline.storage_reader, "lexical", lambda *a, limit, **k: (*stubs, target)[:limit])
+    with core.storage.read(ctx) as tx:
+        obj = pipeline.storage_reader.hydrate(tx, stubs[0], search)
+        pairs = [(stubs[0], obj)]
+        pipeline._collect_requested_reply(tx, search, pairs, [])
+    assert target.key in {candidate.key for candidate, _ in pairs}
 
 
 def test_mature_lexical_starvation_prevention_keeps_rare_identifier_accessible(app):

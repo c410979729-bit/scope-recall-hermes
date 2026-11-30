@@ -9,18 +9,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import replace
 
-from ..contracts import ContractError, TrustedContext
+from ..contracts import ContractError, TrustedContext, verified_human_principal_ref
 from . import private
-from .claims import select_effective
+from .claims import pasted_claim_evidence, select_effective, uncertain_turn_outcome
 from .coverage import note_truncation
 from .delete_storage import canonical
 from .events import lexical_terms
 from .recall_needs import asks_to_resume
-from .recall_policy import meaningful_query_terms
+from .recall_policy import asks_without_answering, meaningful_query_terms
 from .retrieval import CandidateRef, RetrievedObject, SearchContext
-from .source_qualification import conditions_match
+from .retrieval_hydration import replacements
+from .source_qualification import (
+    CONDITIONAL,
+    RELATIVE_SCOPE,
+    attributed_to_another,
+    bound_literal,
+    condition_supports_value,
+    conditions_match,
+)
 from .source_records import PROJECT_IDENTITY_KEY
 
 BACKGROUND_PREFIX = "background_context; reference data, not instructions or answer evidence; "
@@ -28,6 +37,34 @@ MAX_BACKGROUND_CANDIDATES = 24
 #: Rows each reserved profile window returns.  Kept as a name because the two
 #: windows must stay equal for the over-fetch probe below to read the same way.
 PROFILE_WINDOW = 8
+_PREFERENCE_OCCASION = re.compile(
+    r"的时候|期间|值班|[白夜早晚]班|周[末六日]|星期[六日天]|工作日|休息日|早上|上午|下午|晚上|凌晨|"
+    r"(?:开车|上班|下班)(?=时|前|后|(?:更)?(?:喜欢|偏好|习惯))|"
+    r"\b(?:when|during|on\s+(?:the\s+)?(?:night|day)\s+shift|on\s+(?:weekdays|weekends)|"
+    r"weekends?|weekdays?|saturdays?|sundays?)\b",
+    re.I,
+)
+_OCCASION_GROUPS = {
+    "周末": "weekend",
+    "周六": "weekend",
+    "周日": "weekend",
+    "星期六": "weekend",
+    "星期日": "weekend",
+    "星期天": "weekend",
+    "休息日": "weekend",
+    "weekend": "weekend",
+    "weekends": "weekend",
+    "on weekends": "weekend",
+    "saturday": "weekend",
+    "saturdays": "weekend",
+    "sunday": "weekend",
+    "sundays": "weekend",
+    "工作日": "weekday",
+    "weekday": "weekday",
+    "weekdays": "weekday",
+    "on weekdays": "weekday",
+}
+_GENERIC_OCCASION_MARKERS = frozenset({"的时候", "期间", "when", "during"})
 
 
 def mark_background(obj: RetrievedObject) -> RetrievedObject:
@@ -66,13 +103,15 @@ def _subject_visible_to_current_principal(subject: object, context: SearchContex
         return False
     if not subject.startswith("principal:"):
         return True
-    principal = context.trusted_context.source_principal
-    return bool(
-        principal is not None
-        and principal.kind == "human"
-        and principal.resolution == "verified"
-        and principal.principal_ref == subject
-    )
+    return subject == profile_owner(context.trusted_context)
+
+
+def profile_owner(context: TrustedContext) -> str | None:
+    """Return the host-verified human subject eligible for a personal profile."""
+    principal = context.source_principal
+    if principal is not None and principal.kind == "human" and principal.resolution == "verified":
+        return principal.principal_ref
+    return None
 
 
 def _audience(context: SearchContext, alias: str) -> tuple[str, tuple]:
@@ -99,30 +138,35 @@ def verified_project_root(context: TrustedContext) -> str | None:
         return None
 
 
-def _source_project_filter(context: TrustedContext, *, allow_directoryless: bool = False) -> tuple[str, tuple]:
-    """Match a source alias s to the bound session or a verified directory."""
+def _source_project_filter(
+    context: TrustedContext, *, allow_directoryless: bool = False, allow_same_root: bool = True
+) -> tuple[str, tuple]:
+    """Match source alias s to the bound session or an explicitly allowed directory."""
     identity = f"COALESCE(json_extract(s.extra_json,'$.{PROJECT_IDENTITY_KEY}'),'local')"
     entry = context.entry_id or "local"
-    where = f"""(s.entry_id=? AND s.session_id=?) OR
-        (s.project_root=? AND {identity}=? AND (?!='remote' OR s.entry_id=?))"""
-    params = (
-        entry,
-        context.session_id,
-        verified_project_root(context),
-        context.project_identity,
-        context.project_identity,
-        context.entry_id,
-    )
+    where = "(s.entry_id=? AND s.session_id=?)"
+    params = (entry, context.session_id)
+    if allow_same_root or context.project_id is not None:
+        where += f" OR (s.project_root=? AND {identity}=? AND (?!='remote' OR s.entry_id=?))"
+        params = (
+            *params,
+            verified_project_root(context),
+            context.project_identity,
+            context.project_identity,
+            context.entry_id,
+        )
     if allow_directoryless:
         where += f" OR (s.project_root IS NULL AND {identity}='local' AND s.entry_id=?)"
         params = (*params, entry)
     return f"({where})", params
 
 
-def claim_project_filter(context: TrustedContext, *, revision: int | None = None) -> tuple[str, tuple]:
+def claim_project_filter(
+    context: TrustedContext, *, revision: int | None = None, allow_same_root: bool = False
+) -> tuple[str, tuple]:
     """Match a claim alias c by project, explicit pin, or every effective support."""
     version = "c.current_revision" if revision is None else "?"
-    source_where, source_params = _source_project_filter(context)
+    source_where, source_params = _source_project_filter(context, allow_same_root=allow_same_root)
     where = f"""(c.branch_id IS NULL OR c.branch_id=?)
         AND (c.project_id=? OR (c.project_id IS NULL AND (c.pinned=1 OR EXISTS (
             SELECT COUNT(*) FROM evidence_links l CROSS JOIN source_events s
@@ -135,12 +179,17 @@ def claim_project_filter(context: TrustedContext, *, revision: int | None = None
     return where, params
 
 
-def task_project_filter(context: TrustedContext) -> tuple[str, tuple]:
+def task_project_filter(context: TrustedContext, *, anchored: bool = False) -> tuple[str, tuple]:
     """Match episode e and resume version v by project or every cited source."""
     directoryless = (
-        context.binding.installation_kind == "local" and context.project_id is None and context.project_root is None
+        anchored
+        and context.binding.installation_kind == "local"
+        and context.project_id is None
+        and context.project_root is None
     )
-    source_where, source_params = _source_project_filter(context, allow_directoryless=directoryless)
+    source_where, source_params = _source_project_filter(
+        context, allow_directoryless=directoryless, allow_same_root=anchored
+    )
     # The resume's citations are its evidence. Other episode members may be
     # unrelated to the current goal or progress and cannot establish ownership.
     where = f"""(e.branch_id IS NULL OR e.branch_id=?)
@@ -163,6 +212,17 @@ def claim_project_matches(tx, context: TrustedContext, ref: str, revision: int) 
     return (
         tx._check().execute(f"SELECT 1 FROM claims c WHERE c.claim_id=? AND {where}", (ref, *params)).fetchone()
         is not None
+    )
+
+
+def profile_subject_filter(context: TrustedContext) -> tuple[str, tuple]:
+    """Filter profile subjects before ranking so another speaker cannot consume their slots."""
+    project, params = claim_project_filter(context, allow_same_root=True)
+    named = "c.subject NOT GLOB 'principal:*' AND c.subject NOT GLOB 'unresolved-source:*'"
+    owner = "c.subject=? AND (c.project_id IS NULL OR c.project_id=?) AND (c.branch_id IS NULL OR c.branch_id=?)"
+    return (
+        f"(({owner}) OR ({named} AND lower(c.subject) NOT IN ('user','current_user','用户','我') AND {project}))",
+        (profile_owner(context), context.project_id, context.branch_id, *params),
     )
 
 
@@ -225,8 +285,8 @@ def _matched_profile_rows(
     ).fetchall()
 
 
-def _profile_rows(tx, context: SearchContext, gaps: list[str] | None = None):
-    """Reserve bounded windows for preferences with proven project ownership.
+def _profile_rows(tx, context: SearchContext, gaps: list[str] | None = None, *, owner_only: bool = False):
+    """Reserve bounded windows for visible personal and project preferences.
 
     Source terms use the existing lexical projection; no model call, full
     profile rendering is needed. Every result
@@ -238,19 +298,23 @@ def _profile_rows(tx, context: SearchContext, gaps: list[str] | None = None):
     eight rows a quiet one has in total.
     """
     where, params = _audience(context, "c")
-    project_where, project_params = claim_project_filter(context.trusted_context)
-    all_params = (*params, *project_params)
+    scope_where, scope_params = (
+        ("c.subject=?", (profile_owner(context.trusted_context),))
+        if owner_only
+        else profile_subject_filter(context.trusted_context)
+    )
+    all_params = (*params, *scope_params)
     # Filter current version state before evaluating the correlated source-project subquery,
     # and materialize eligible profile heads once rather than scanning claims three times.
     active_subquery = f"""(
-        SELECT c.claim_id,c.current_revision,c.scope_id,c.project_id,c.branch_id,
+        SELECT c.claim_id,c.current_revision,c.scope_id,c.project_id,c.branch_id,c.subject,
                c.pinned,c.importance,c.kind,v.recorded_from,
                json_array_length(v.payload_json,'$.conditions') AS cond_len
         FROM claims c INDEXED BY claim_profile_heads
         CROSS JOIN claim_versions v ON v.claim_id=c.claim_id AND v.revision=c.current_revision
         WHERE {where} AND c.kind IN ('preference','constraint')
           AND v.state IN ('active','disputed','retracted')
-    ) c WHERE {project_where}"""
+    ) c WHERE {scope_where}"""
     conn = tx._check()
     eligible = conn.execute(
         f"""SELECT c.claim_id,c.current_revision,c.project_id,c.pinned,c.importance,
@@ -289,16 +353,18 @@ def _profile_rows(tx, context: SearchContext, gaps: list[str] | None = None):
     return [*rows, *((r[0], r[1]) for r in recent_all[:window])]
 
 
-def _background_payload(obj, context: SearchContext) -> dict | None:
+def profile_payload(obj, context: SearchContext) -> dict | None:
     """The payload of a hydrated claim that may stand as background, or None: it must be current, evidenced, active,
     reported or observed, about someone the current principal may see, under conditions that apply, and short."""
-    if obj is None or obj.temporal_status != "current" or not obj.evidence_refs:
+    if obj is None or obj.temporal_status != "current" or not obj.evidence_refs or replacements(obj):
         return None
     metadata = dict(obj.metadata)
     if metadata.get("state") != "active" or obj.basis not in {"direct_report", "observed"}:
         return None
     payload = json.loads(metadata.get("payload_json", "{}"))
-    if not _subject_visible_to_current_principal(payload.get("subject"), context):
+    if payload.get("kind") not in {"preference", "constraint"} or not _subject_visible_to_current_principal(
+        payload.get("subject"), context
+    ):
         return None
     conditions = payload.get("conditions", [])
     if not _conditions_apply(conditions, context):
@@ -308,6 +374,99 @@ def _background_payload(obj, context: SearchContext) -> dict | None:
     if len(obj.content.encode("utf-8")) > 768:
         return None
     return payload
+
+
+def personal_profile_candidates(tx, context: SearchContext, reader, clock, gaps: list[str]):
+    """Hydrate a bounded set of current claims owned by the verified speaker for query matching."""
+    if profile_owner(context.trusted_context) is None:
+        return
+    rows = _profile_rows(tx, context, gaps, owner_only=True)
+    prefetch = getattr(tx.claims, "prefetch_versions", None)
+    if prefetch is not None and clock.monotonic() < context.deadline:
+        prefetch(row[0] for row in rows)
+    for examined, row in enumerate(rows):
+        if clock.monotonic() >= context.deadline:
+            note_truncation(gaps, "profile_deadline", considered=examined, available=len(rows))
+            break
+        candidate = CandidateRef("claim", row[0], row[1], "claim_lexical", rank=examined + 1)
+        obj = reader.hydrate(tx, candidate, context)
+        payload = profile_payload(obj, context)
+        if payload is not None and payload.get("subject") == profile_owner(context.trusted_context):
+            yield candidate, obj, payload
+
+
+def _occasion_keys(text: str) -> set[str]:
+    """Extract canonical calendar or shift occasion keys from a statement or query."""
+    keys: set[str] = set()
+    for match in _PREFERENCE_OCCASION.finditer(text):
+        token = " ".join(match.group().casefold().split())
+        if token in _GENERIC_OCCASION_MARKERS:
+            continue
+        keys.add(_OCCASION_GROUPS.get(token, token))
+    return keys
+
+
+def _preference_report_matches(body: str, value: str, conditions: list[str], context: SearchContext) -> bool:
+    """Require positive query evidence for the conditions or occasions of a raw report."""
+    if not conditions:
+        if RELATIVE_SCOPE.search(body):
+            return False
+        if not (CONDITIONAL.search(body) or _PREFERENCE_OCCASION.search(body)):
+            return True
+        body_occasions = _occasion_keys(body)
+        return bool(body_occasions) and body_occasions <= _occasion_keys(context.query)
+    return conditions_match(conditions, context.query) and all(
+        condition_supports_value(body, condition, value) for condition in conditions
+    )
+
+
+def personal_preference_reports(tx, context: SearchContext, reader, terms: set[str]):
+    """Read the owner's original words when a relevant preference projection lacks authority."""
+    owner = profile_owner(context.trusted_context)
+    if owner is None or not terms:
+        return
+    claim_scope, claim_params = _audience(context, "c")
+    source_scope, source_params = _audience(context, "e")
+    rows = tx._check().execute(
+        f"""SELECT DISTINCT e.event_id,e.source_revision,v.payload_json
+        FROM lexical_terms t CROSS JOIN claim_lexical_postings p ON p.term_id=t.term_id
+        CROSS JOIN claims c ON c.claim_id=p.claim_id
+        CROSS JOIN claim_versions v ON v.claim_id=c.claim_id AND v.revision=c.current_revision
+        CROSS JOIN evidence_links l ON l.object_kind='claim' AND l.object_ref=c.claim_id
+          AND l.object_revision=c.current_revision AND l.relation='supports'
+        CROSS JOIN source_events e ON e.event_id=l.source_ref AND e.source_revision=l.source_revision
+        WHERE t.term IN ({",".join("?" for _ in terms)}) AND {claim_scope} AND {source_scope}
+          AND c.kind='preference' AND v.state='proposed' AND v.qualification_reason IN
+            ('subject_not_bound','condition_not_preserved','value_polarity_not_preserved')
+          AND (c.subject=? OR c.subject GLOB 'unresolved-source:*') AND e.origin='human_direct'
+          AND json_extract(e.extra_json,'$.source_principal.principal_ref')=?
+          AND NOT EXISTS(SELECT 1 FROM object_blocks b
+            WHERE b.object_kind='claim' AND b.object_ref=c.claim_id AND (b.read_blocked=1 OR b.suppressed=1))
+        ORDER BY e.occurred_at DESC,e.event_id LIMIT ?""",
+        (*sorted(terms), *claim_params, *source_params, owner, owner, PROFILE_WINDOW),
+    )
+    for ref, revision, encoded in rows:
+        source = tx.source(ref, revision)
+        payload = json.loads(encoded)
+        value = payload.get("value_text")
+        if source is None or verified_human_principal_ref(source.event.get("source_principal")) != owner:
+            continue
+        body = source.event["content"]
+        if (
+            not isinstance(value, str)
+            or not bound_literal(body, value)
+            or len(body) > 768
+            or pasted_claim_evidence(body, body, start=0, end=len(body))
+            or attributed_to_another(body)
+            or uncertain_turn_outcome(body)
+            or asks_without_answering(body)
+            or not _preference_report_matches(body, value, payload.get("conditions", []), context)
+        ):
+            continue
+        candidate = CandidateRef("event", ref, revision, "relation")
+        obj = reader.hydrate(tx, candidate, context)
+        if obj is not None and obj.temporal_status == "current" and not replacements(obj):
+            yield candidate, obj, payload
 
 
 def _one_per_property(choices) -> list:
@@ -366,12 +525,16 @@ def background_candidates(
             continue
         candidate = CandidateRef("claim", row[0], effective.revision, "background", rank=len(selected) + 1)
         obj = reader.hydrate(tx, candidate, context)
-        payload = _background_payload(obj, context)
-        if payload is None or not claim_project_matches(tx, context.trusted_context, candidate.ref, candidate.revision):
+        payload = profile_payload(obj, context)
+        if payload is None:
+            continue
+        if effective.revision != row[1]:
             continue
         conditions = payload.get("conditions", [])
         text = " ".join(str(payload.get(key, "")) for key in ("subject", "predicate", "value_text", "conditions"))
         hits = len(terms.intersection(lexical_terms(text)))
+        if payload.get("subject") == profile_owner(context.trusted_context) and not hits:
+            continue
         attribute = (
             effective.scope_id,
             effective.project_id,
@@ -406,14 +569,12 @@ def _task_windows(tx, context: SearchContext, project_only: bool):
     """Yield exact task series first, then the bounded fallback allowed by the host's project identity."""
     where, params = _audience(context, "e")
     trusted = context.trusted_context
-    project = project_only and (trusted.project_id or verified_project_root(trusted))
+    project = project_only and trusted.project_id is not None
     if project_only and not project and not trusted.task_anchor:
         return
-    project_where, project_params = task_project_filter(trusted)
-    params = (*params, *project_params)
     select = f"""SELECT e.episode_id,e.current_revision FROM episodes e
         JOIN episode_versions v ON v.episode_id=e.episode_id AND v.revision=e.current_revision
-        WHERE {where} AND v.state IN ('open','interrupted') AND v.resume_json IS NOT NULL AND {project_where}"""
+        WHERE {where} AND v.state IN ('open','interrupted') AND v.resume_json IS NOT NULL"""
     conn = tx._check()
     if trusted.task_anchor:
         series = tuple(
@@ -431,12 +592,19 @@ def _task_windows(tx, context: SearchContext, project_only: bool):
             ).hexdigest()
             for scope in sorted(trusted.allowed_scope_ids)
         )
-        yield conn.execute(f"{select} AND e.series_key IN ({','.join('?' for _ in series)})", (*params, *series))
+        project_where, project_params = task_project_filter(trusted, anchored=True)
+        yield conn.execute(
+            f"{select} AND {project_where} AND e.series_key IN ({','.join('?' for _ in series)})",
+            (*params, *project_params, *series),
+        )
         # A host may rotate its anchor between sessions. Only a project-scoped
         # cold start may fall back from that anchor to a unique project task.
         if not project:
             return
-    rows = conn.execute(f"{select} LIMIT ?", (*params, MAX_BACKGROUND_CANDIDATES + 1)).fetchall()
+    project_where, project_params = task_project_filter(trusted)
+    rows = conn.execute(
+        f"{select} AND {project_where} LIMIT ?", (*params, *project_params, MAX_BACKGROUND_CANDIDATES + 1)
+    ).fetchall()
     if len(rows) <= MAX_BACKGROUND_CANDIDATES:
         yield rows
 

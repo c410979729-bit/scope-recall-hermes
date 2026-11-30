@@ -175,11 +175,14 @@ def test_task_rejects_mixed_resume_evidence_even_with_a_session_match(app):
 
 def test_brief_ranks_project_tasks_and_decisions_before_the_scope_limits(app):
     core, writer = app
+    writer = replace(writer, project_id="TEST-project-a")
     local_task = _task(core, replace(writer, task_anchor="TEST-local-task"), "本项目图纸")
     local_decision = _preference(
         core, replace(writer, session_id="TEST-local-decision"), "local color", kind="decision"
     )
-    foreign = replace(writer, project_root="c:/test/workspace-b", session_id="TEST-foreign")
+    foreign = replace(
+        writer, project_id="TEST-project-b", project_root="c:/test/workspace-b", session_id="TEST-foreign"
+    )
     core.clock.now = "2026-09-07T12:00:00Z"
     for n in range(5):
         episode = replace(foreign, session_id=f"TEST-foreign-{n}", task_anchor=f"TEST-foreign-{n}")

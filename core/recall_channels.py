@@ -11,8 +11,9 @@ from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import Any, Protocol, cast
 
-from ..contracts import ContractError
+from ..contracts import ContractError, verified_human_principal_ref
 from . import lexical_index
+from .background_context import profile_owner
 from .deadline import RequestDeadline, current_request_deadline, using_request_deadline
 from .events import lexical_terms
 from .owner_view import OwnerView, owner_names, owner_view
@@ -27,6 +28,7 @@ from .recall_policy import (
     compact_topic_terms,
     extreme_value_vector_margin,
     hard_identifiers,
+    head_lexical_anchor,
     meaningful_query_terms,
     rare_atomic_anchors,
     rrf_score,
@@ -35,6 +37,7 @@ from .recall_policy import (
 from .recall_trace import note_candidate
 from .retrieval import CandidateRef, SearchContext, SearchLimits, optional_json
 from .retrieval_storage import RetrievalStorage
+from .source_qualification import _DURABLE_DIRECTIVE, first_person_reference
 from .vector_failure import note_embedding_failure, vector_failure_label
 
 #: Claims offered per round.  A packet holds at most 30 items and a default one
@@ -245,6 +248,24 @@ def _matched_statement_terms(question: str, obj: Any) -> tuple[str, ...]:
         if syn_term in present and original in hits:
             matched.add(original)
     return tuple(sorted(matched))
+
+
+def owner_statement_anchor(tx, candidate: CandidateRef, context: SearchContext, question: str, freqs, size) -> bool:
+    """Nominate a partial head match backed by the question's verified speaker."""
+    owner = profile_owner(context.trusted_context)
+    if (
+        owner is None
+        or not head_lexical_anchor(candidate, question, freqs, size)
+        or not first_person_reference(question)
+    ):
+        return False
+    source = tx.source(candidate.ref, candidate.revision)
+    return bool(
+        source is not None
+        and source.event.get("origin") == "human_direct"
+        and verified_human_principal_ref(source.event.get("source_principal")) == owner
+        and _DURABLE_DIRECTIVE.search(source.event.get("content", ""))
+    )
 
 
 def _note_below_floor(gaps: list[str], channel: str) -> None:
@@ -577,6 +598,8 @@ class RecallChannels:
             corpus_size=corpus_size,
             allow_common_topic=self.gatekeeper is not None,
         ):
+            return True
+        if owner_statement_anchor(tx, candidate, context, question, freqs, corpus_size):
             return True
         note_candidate(candidate, "threshold")
         _note_below_floor(gaps, candidate.source)
