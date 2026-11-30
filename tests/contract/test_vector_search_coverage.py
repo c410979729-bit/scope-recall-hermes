@@ -124,7 +124,7 @@ def test_disabled_query_embedding_keeps_embedded_assistant_lexical_evidence(tmp_
 
 @pytest.mark.parametrize("project", [False, True], ids=["other-scope", "partial-project-scope"])
 def test_partial_runtime_search_keeps_lexical_evidence_in_unchecked_partitions(tmp_path, monkeypatch, project):
-    """A partial vector scan records its coverage while lexical matches stay inspectable."""
+    """An unchecked scope stays inspectable as a clue; a partial project scan conservatively keeps both."""
     scopes = ("TEST-a",) if project else ("TEST-a", "TEST-z")
     instance, store = runtime(tmp_path, embedding=True, scopes=scopes, project=project)
     try:
@@ -135,21 +135,28 @@ def test_partial_runtime_search_keeps_lexical_evidence_in_unchecked_partitions(t
         store.after_search = lambda: clock.__setitem__(0, clock[0] + 1.1)
         packet = instance.core.recall_packet(instance.config.context(), recall_request(query=QUERY), deadline_seconds=2)
         assert len(store.searched) == 1
-        _assert_directory_clues(packet, {unchecked, checked})
+        _assert_directory_clues(packet, {unchecked, checked} if project else {unchecked})
         assert "vector_search_incomplete" in packet["gaps"]
     finally:
         instance.close()
 
 
 def test_complete_empty_runtime_search_keeps_a_lexical_directory_clue(tmp_path):
-    """A completed vector search records full coverage. The model-free fallback retains the lexical clue."""
+    """Zero-model auto drops embedded assistant hits outside a complete vector search; clue_only retains the clue."""
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
     instance, store = runtime(tmp_path, embedding=True)
     try:
         ref = embedded_reply(instance, "TEST-z", key="complete")
         packet = instance.core.recall_packet(instance.config.context(), recall_request(query=QUERY), deadline_seconds=2)
         assert len(store.searched) == 2
-        _assert_directory_clues(packet, {ref})
+        assert ref not in {item["ref"] for item in packet["items"]}
         assert "vector_unavailable" not in packet["gaps"]
         assert "vector_search_incomplete" not in packet["gaps"]
+        instance.core.recall_pipeline.gatekeeper = CompositeGatekeeper(mode="clue_only")
+        clue_packet = instance.core.recall_packet(
+            instance.config.context(), recall_request(query=QUERY), deadline_seconds=2
+        )
+        _assert_directory_clues(clue_packet, {ref})
     finally:
         instance.close()

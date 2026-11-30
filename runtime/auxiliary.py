@@ -449,6 +449,7 @@ def build_gatekeeper(
     local_scorer: LocalScorer | None = None,
     transport: HttpTransport | None = None,
     credential_getter: CredentialGetter | None = None,
+    runtime_auto_fallback: bool = False,
 ) -> CompositeGatekeeper:
     """Compose recall backends from instance settings and an already approved auxiliary runtime.
 
@@ -478,6 +479,7 @@ def build_gatekeeper(
         local_empty_threshold=selected.local_empty_threshold,
         cloud_reranker=cloud,
         fast_lane=fast_lane,
+        runtime_auto_fallback=runtime_auto_fallback,
     )
 
 

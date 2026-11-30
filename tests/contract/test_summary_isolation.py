@@ -165,9 +165,40 @@ def test_unconfirmed_work_goal_leaves_the_fact_and_records_the_refusal(worker_ap
 
 
 def test_unauthorized_resume_artifact_rolls_back_siblings_even_without_work_goal(worker_app):
+    from scope_recall.core.artifact_storage import artifact_identity
+
+    from tests.v11_support import source_event
+
     core, ctx, _ = worker_app
     source = capture(core, ctx, "TEST-project 配色 蓝色。")
-    proposal = dict(_goal_from(source), artifact_refs=["TEST-unavailable-artifact@1"])
+    other = replace(ctx, project_id="TEST-other-project")
+    ref = artifact_identity(other, "TEST-scope", "TEST-unavailable-artifact")
+    receipt = core.record_event(
+        other,
+        source_event(
+            content="TEST-other artifact source.",
+            source_event_key="TEST-other-artifact-src",
+            artifact_refs=[ref],
+        ),
+        scope_id="TEST-scope",
+        remaining_seconds=10,
+    )
+    other_ref = receipt.event_refs[0]
+    with core.storage.write(other) as tx:
+        artifact = tx.artifacts.register(
+            key="TEST-unavailable-artifact",
+            revision=1,
+            scope_id="TEST-scope",
+            source_ref=f"{other_ref.ref}@{other_ref.revision}",
+            label="unauthorized artifact",
+            media_type="text/plain",
+            now=core.clock.utc_now(),
+        )
+        tx._check(write=True).execute(
+            "UPDATE work_items SET state='done' WHERE subject_ref=?",
+            (other_ref.ref,),
+        )
+    proposal = dict(_goal_from(source), artifact_refs=[f"{artifact.ref}@{artifact.revision}"])
     model = FakeConsolidation(
         lambda sources, **kw: consolidation_payload(*sources, claims=[draft(source)], resume_proposals=[proposal])
     )

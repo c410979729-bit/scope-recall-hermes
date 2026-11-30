@@ -34,7 +34,6 @@ from ...runtime.local_reranker import (
     PROOF_HEADER as _PROOF,
 )
 from ...runtime.local_reranker import (
-    PROOF_SECONDS,
     RERANK_MAX_SECONDS,
     model_status_paths,
     resolve_shared_model_dir,
@@ -70,6 +69,9 @@ _RERANK_PROOF_DIGEST_HEX = frozenset("0123456789abcdef")
 #: connection at once; one that does not prove itself in time loses its name, with time left to try the next: a hung
 #: first name would take all of ``FIND_SECONDS``, and kept, it would cost every later prompt its wait.
 CONNECT_SECONDS = 0.3
+#: A server serving several recalls at once proves itself in 0.15-0.3 s (each hand-over of Python's lock waits for a
+#: timer tick on Windows): at 0.3 s it would lose its name, while > FIND_SECONDS would starve the next server.
+PROOF_SECONDS = 0.5
 #: Wall-clock allowance for a server's self-check before it registers its endpoint again.  A check inside the
 #: serving process also waits for Python's lock, so it allows additional time for contention.
 SELF_CHECK_SECONDS = 1.5 * PROOF_SECONDS
@@ -610,7 +612,7 @@ class Recaller:
                 connection.connect()
             except OSError:
                 return "none", None  # busy or gone; the name stays for its process's own check above
-            proof = _hello(connection, token, until - time.monotonic())
+            proof = _hello(connection, token, min(PROOF_SECONDS, until - time.monotonic()))
             if proof != "ok":
                 return proof, None
             # The server's time is what is left now, after finding and checking it, less the answer's way back.

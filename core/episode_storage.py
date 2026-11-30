@@ -385,10 +385,28 @@ class Episodes:
 
     def _require_artifact_evidence(self, payload, sources) -> None:
         """Every artifact version a resume names must be observed by, or cited from, its evidence."""
+        conn = self.tx._check()
         for artifact in payload["artifact_refs"]:
             target, revision = parse_source_ref(artifact)
             item = self.tx.artifacts.get(target, revision)
             if item is None:
+                # Distinguish an existing artifact outside the caller's audience/ACL (security refusal) from a
+                # missing, read-blocked, or evidence-orphaned version that consolidation can isolate per proposal.
+                row = conn.execute(
+                    """SELECT a.scope_id, a.project_id, a.branch_id, a.read_blocked
+                    FROM artifacts a JOIN artifact_versions v ON v.artifact_id=a.artifact_id
+                    WHERE a.artifact_id=? AND v.revision=?""",
+                    (target, revision),
+                ).fetchone()
+                if row is not None and not row["read_blocked"]:
+                    ctx = self.tx.context
+                    in_audience = (
+                        row["scope_id"] in ctx.allowed_scope_ids
+                        and (row["project_id"] is None or row["project_id"] == ctx.project_id)
+                        and (row["branch_id"] is None or row["branch_id"] == ctx.branch_id)
+                    )
+                    if not in_audience or not allowed(self.tx, "artifact", target):
+                        raise ContractError("ACCESS_DENIED", "artifact_version")
                 raise ContractError("SOURCE_MISSING", "artifact_version")
             exact_version = dict(artifact_ref=target, revision=revision)
             observed = any(exact_version in s.event.get("display_snapshot", {}).get("items", []) for s in sources)

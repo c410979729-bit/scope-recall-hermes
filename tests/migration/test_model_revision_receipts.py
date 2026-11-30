@@ -60,10 +60,10 @@ def test_upgrade_preserves_shared_data_identity_and_grants(old_shared, journal):
         conn.execute("PRAGMA journal_mode=" + journal)
     before, (_, identity) = inventory(core.storage.path), markers(core.storage.path)
     assert identity.pop("schema_version") == 1134
-    assert core.storage.initialize(remaining_seconds=30).schema_version == SCHEMA_VERSION == 1135
+    assert core.storage.initialize(remaining_seconds=30).schema_version == SCHEMA_VERSION
     assert inventory(core.storage.path) == before
     header, after = markers(core.storage.path)
-    assert header == after.pop("schema_version") == 1135
+    assert header == after.pop("schema_version") == SCHEMA_VERSION
     assert after == identity
     fresh_config = load_shared_client(config.home, "codex")
     assert resolve_runtime_audience(fresh_config, str(config.home)).allowed_scope_ids == ctx.allowed_scope_ids
@@ -101,4 +101,4 @@ def test_failed_upgrade_rolls_back_ddl_and_preserves_backup(old_shared, monkeypa
     assert state["status"] == "failed" and state["snapshot_verified"]
     assert markers(state["backup"]) == identity
     assert inventory(state["backup"]) == before
-    assert core.storage.initialize(remaining_seconds=30).schema_version == 1135
+    assert core.storage.initialize(remaining_seconds=30).schema_version == SCHEMA_VERSION

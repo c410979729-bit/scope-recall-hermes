@@ -874,13 +874,22 @@ def test_compound_chinese_query_requires_overlap_within_one_substantive_clause(a
     assert unrelated.ref not in refs
 
 
-def test_chinese_clause_fallback_requires_two_substantive_cjk_clauses():
-    query = "alpha bravo charlie delta echo foxtrot golf hotel india juliet；补充边缘暗化处理依据"
+def test_clause_fallback_requires_two_substantive_clauses():
+    bilingual = "alpha bravo charlie delta echo foxtrot golf hotel india juliet；补充边缘暗化处理依据"
     matches = lexical_terms("补充边缘暗化")
-    assert len(set(meaningful_query_terms(query))) == 19
-    assert len(set(meaningful_query_terms(query)).intersection(matches)) == 5
+    assert len(set(meaningful_query_terms(bilingual))) == 19
+    assert len(set(meaningful_query_terms(bilingual)).intersection(matches)) == 5
+    # Two substantive clauses (English + Chinese) qualify for clause-level coverage.
+    assert query_is_specific(
+        bilingual,
+        matched_terms=5.0,
+        matched_query_terms=matches,
+    )
+    # A short deictic prefix paired with one long clause does not unlock clause fallback.
+    single_substantive = "你自己看着办；测试项目日志归档说明补充边缘暗化处理依据步骤清单汇总"
+    assert len(set(meaningful_query_terms(single_substantive))) >= 19
     assert not query_is_specific(
-        query,
+        single_substantive,
         matched_terms=5.0,
         matched_query_terms=matches,
     )

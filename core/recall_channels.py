@@ -7,6 +7,7 @@ import math
 import sqlite3
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import Any, Protocol, cast
@@ -355,6 +356,11 @@ class _VectorPool:
             gaps.append("vector_search_incomplete")
 
 
+#: Sentinel marking no active per-search gatekeeper snapshot in the current context.
+_UNSET_GATEKEEPER: Any = object()
+_ACTIVE_GATEKEEPER: ContextVar[Any] = ContextVar("_ACTIVE_GATEKEEPER", default=_UNSET_GATEKEEPER)
+
+
 class RecallChannels:
     """Collect and qualify candidates using the configured storage and vector channels."""
 
@@ -376,6 +382,24 @@ class RecallChannels:
         if hasattr(self.storage_reader, "clock"):
             self.storage_reader.clock = self.clock
         self.gatekeeper = gatekeeper
+
+    def _resolve_effective_gatekeeper(self):
+        gate = self.gatekeeper
+        return None if gate is None or getattr(gate, "is_unprovisioned_auto", False) is True else gate
+
+    @contextmanager
+    def _using_effective_gatekeeper(self):
+        """Snapshot the active gatekeeper once per search so a resident change cannot split one request."""
+        token = _ACTIVE_GATEKEEPER.set(self._resolve_effective_gatekeeper())
+        try:
+            yield
+        finally:
+            _ACTIVE_GATEKEEPER.reset(token)
+
+    @property
+    def _effective_gatekeeper(self):
+        current = _ACTIVE_GATEKEEPER.get()
+        return self._resolve_effective_gatekeeper() if current is _UNSET_GATEKEEPER else current
 
     def _remaining(self, context: SearchContext) -> float:
         return context.deadline - self.clock.monotonic()
@@ -596,7 +620,7 @@ class RecallChannels:
             question,
             term_frequencies=freqs,
             corpus_size=corpus_size,
-            allow_common_topic=self.gatekeeper is not None,
+            allow_common_topic=self._effective_gatekeeper is not None,
         ):
             return True
         if owner_statement_anchor(tx, candidate, context, question, freqs, corpus_size):
@@ -646,7 +670,7 @@ class RecallChannels:
         reader = getattr(self.storage_reader, "embedded_replies", None)
         remaining = self._remaining(context)
         if (
-            self.gatekeeper is not None
+            self._effective_gatekeeper is not None
             or pool is None
             or not pool.searched_scopes
             or not callable(reader)

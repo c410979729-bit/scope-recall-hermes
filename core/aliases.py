@@ -44,6 +44,7 @@ _DIRECT_SELF_ALIAS_BETWEEN = re.compile(
     r"(?:的)?[ \t]*(?:名字|名称|项目名|服务名|系统名|产品名)?[ \t]*(?:已经|已|正式|统一)?[ \t]*"
     r"(?:改名为|更名为|改称|改叫|叫做|叫作|又称|又叫|也叫|亦称|俗称|简称为?|全称为?|别称为?|"
     r"别名[是为]?|代号[是为]?|原名[是为]?|曾用名[是为]?|英文名[是为]?|中文名[是为]?|主机名[是为]?|(?<!立)(?:改成|改为))"
+    r"|(?:is[ \t]+|was[ \t]+)(?:also[ \t]+)?called"
     r"|(?:is[ \t]+|was[ \t]+)?(?:also[ \t]+called|also[ \t]+known[ \t]+as|aka|a\.k\.a\.|known[ \t]+as|"
     r"renamed(?:[ \t]+to)?|formerly(?:[ \t]+called)?|codenamed|short[ \t]+for|alias(?:[ \t]+is)?)"
     r")[ \t:：“\"'「『‘]*",

@@ -166,12 +166,13 @@ def _judge(storage, clock, context, item, model, prepared, deadline, *, alias_na
     check = partial(_entity_outbound_blocked, storage, clock, context, item, names, deadline)
     with private.using_outbound_check(partial(check, (sources, targets), entries)):
         hits, gap = _vector_hits(storage, clock, context, source, max(0.001, deadline - clock.monotonic()))
-    self_surface = tuple(name for name in alias_names if name != source.payload["subject"])
     with storage.read(context, remaining_seconds=max(0.001, deadline - clock.monotonic())) as tx:
         candidates = merge_candidates(
             tx, source.payload, source.scope_id, now=clock.utc_now(), entity=source, vector_hits=hits
         )
-        if self_surface:
+        if (
+            source.payload.get("entity_names") or any(name != source.payload["subject"] for name in alias_names)
+        ) and alias_names:
             candidates = (dict(ref=source.ref, revision=source.revision, payload=source.payload), *candidates)[:16]
         eligible = []
         for entry in candidates:

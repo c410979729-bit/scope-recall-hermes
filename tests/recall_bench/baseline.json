@@ -14,61 +14,61 @@
   "metrics": {
     "auto": {
       "all": {
-        "recall@1": 0.5563,
-        "recall@3": 0.7731,
-        "recall@6": 0.83,
-        "recall@10": 0.83,
-        "mrr": 0.7479,
-        "ndcg@10": 0.7513,
-        "outdated_above_current": 0.1333,
-        "answered": 0.9459,
-        "abstained": 0.9508,
-        "abstention_balanced_accuracy": 0.9484
-      },
-      "single_fact": {
-        "recall@1": 0.6389,
-        "recall@3": 0.8889,
+        "recall@1": 0.7151,
+        "recall@3": 0.8958,
         "recall@6": 0.9167,
         "recall@10": 0.9167,
-        "mrr": 0.7569,
-        "ndcg@10": 0.7977,
-        "answered": 0.9167
+        "mrr": 0.8806,
+        "ndcg@10": 0.8827,
+        "outdated_above_current": 0.1,
+        "answered": 0.9527,
+        "abstained": 0.9672,
+        "abstention_balanced_accuracy": 0.9599
+      },
+      "single_fact": {
+        "recall@1": 0.7778,
+        "recall@3": 0.9167,
+        "recall@6": 0.9167,
+        "recall@10": 0.9167,
+        "mrr": 0.8426,
+        "ndcg@10": 0.8618,
+        "answered": 0.9444
       },
       "preference": {
-        "recall@1": 0.4167,
-        "recall@3": 0.625,
-        "recall@6": 0.6667,
-        "recall@10": 0.6667,
-        "mrr": 0.5153,
-        "ndcg@10": 0.5533,
+        "recall@1": 0.9583,
+        "recall@3": 0.9583,
+        "recall@6": 0.9583,
+        "recall@10": 0.9583,
+        "mrr": 0.9583,
+        "ndcg@10": 0.9583,
         "answered": 0.9583
       },
       "temporal": {
-        "recall@1": 0.7333,
+        "recall@1": 0.7167,
         "recall@3": 0.9556,
         "recall@6": 0.9667,
         "recall@10": 0.9667,
-        "mrr": 0.95,
-        "ndcg@10": 0.9527,
+        "mrr": 0.9333,
+        "ndcg@10": 0.9425,
         "answered": 1.0
       },
       "knowledge_update": {
-        "recall@1": 0.6,
-        "recall@3": 0.7333,
-        "recall@6": 0.7667,
-        "recall@10": 0.7667,
-        "mrr": 0.6733,
-        "ndcg@10": 0.697,
-        "outdated_above_current": 0.1333,
-        "answered": 0.9333
+        "recall@1": 0.7667,
+        "recall@3": 0.8667,
+        "recall@6": 0.8667,
+        "recall@10": 0.8667,
+        "mrr": 0.8167,
+        "ndcg@10": 0.8298,
+        "outdated_above_current": 0.1,
+        "answered": 0.9
       },
       "aggregation": {
-        "recall@1": 0.1833,
-        "recall@3": 0.5292,
-        "recall@6": 0.7833,
-        "recall@10": 0.7833,
-        "mrr": 0.7183,
-        "ndcg@10": 0.6574,
+        "recall@1": 0.2333,
+        "recall@3": 0.6958,
+        "recall@6": 0.8333,
+        "recall@10": 0.8333,
+        "mrr": 0.825,
+        "ndcg@10": 0.7726,
         "answered": 1.0
       },
       "abstention": {
@@ -85,20 +85,20 @@
         "mrr": 1.0,
         "ndcg@10": 1.0,
         "answered": 1.0,
-        "abstained": 0.75,
-        "abstention_balanced_accuracy": 0.875
+        "abstained": 1.0,
+        "abstention_balanced_accuracy": 1.0
       },
       "no_memory": {
         "abstained": 1.0
       },
       "multi_hop": {
         "recall@1": 0.4167,
-        "recall@3": 0.5417,
-        "recall@6": 0.5417,
-        "recall@10": 0.5417,
+        "recall@3": 1.0,
+        "recall@6": 1.0,
+        "recall@10": 1.0,
         "mrr": 1.0,
-        "ndcg@10": 0.6379,
-        "answered": 0.5
+        "ndcg@10": 1.0,
+        "answered": 0.75
       },
       "assistant_said": {
         "recall@1": 1.0,
@@ -112,13 +112,13 @@
     },
     "explicit": {
       "all": {
-        "recall@1": 0.5163,
-        "recall@3": 0.7235,
-        "recall@6": 0.7551,
-        "recall@10": 0.7618,
-        "mrr": 0.6898,
-        "ndcg@10": 0.6902,
-        "outdated_above_current": 0.1667,
+        "recall@1": 0.5366,
+        "recall@3": 0.7416,
+        "recall@6": 0.7669,
+        "recall@10": 0.7686,
+        "mrr": 0.7058,
+        "ndcg@10": 0.7044,
+        "outdated_above_current": 0.1,
         "answered": 0.9189,
         "abstained": 0.9016,
         "abstention_balanced_accuracy": 0.9103
@@ -133,40 +133,40 @@
         "answered": 0.9167
       },
       "preference": {
-        "recall@1": 0.3333,
-        "recall@3": 0.4583,
-        "recall@6": 0.4583,
-        "recall@10": 0.5,
-        "mrr": 0.3948,
-        "ndcg@10": 0.4206,
+        "recall@1": 0.4167,
+        "recall@3": 0.5417,
+        "recall@6": 0.5417,
+        "recall@10": 0.5417,
+        "mrr": 0.4722,
+        "ndcg@10": 0.4901,
         "answered": 1.0
       },
       "temporal": {
         "recall@1": 0.7056,
-        "recall@3": 0.9278,
+        "recall@3": 0.9167,
         "recall@6": 0.95,
         "recall@10": 0.95,
-        "mrr": 0.9167,
-        "ndcg@10": 0.9233,
+        "mrr": 0.9111,
+        "ndcg@10": 0.9195,
         "answered": 1.0
       },
       "knowledge_update": {
-        "recall@1": 0.5667,
-        "recall@3": 0.7333,
+        "recall@1": 0.6,
+        "recall@3": 0.7667,
         "recall@6": 0.7667,
         "recall@10": 0.7667,
-        "mrr": 0.6583,
-        "ndcg@10": 0.6862,
-        "outdated_above_current": 0.1667,
+        "mrr": 0.6833,
+        "ndcg@10": 0.7052,
+        "outdated_above_current": 0.1,
         "answered": 0.9333
       },
       "aggregation": {
         "recall@1": 0.1292,
         "recall@3": 0.3792,
-        "recall@6": 0.5292,
+        "recall@6": 0.5167,
         "recall@10": 0.5292,
-        "mrr": 0.5267,
-        "ndcg@10": 0.4596,
+        "mrr": 0.5229,
+        "ndcg@10": 0.4582,
         "answered": 0.75
       },
       "abstention": {

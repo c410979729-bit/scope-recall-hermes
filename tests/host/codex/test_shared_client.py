@@ -332,6 +332,7 @@ def _seed_shared_brief(store, *, pinned=True):
             "subject": "TEST-project",
             "predicate": "配色",
             "value_text": "蓝色",
+            "importance": 4,
             "conditions": [],
             "statement_kind": "decision",
             "valid_from": source.event["occurred_at"],
@@ -2821,10 +2822,10 @@ def test_codex_cold_fallback_keeps_time_for_keyword_read_and_confirmation(codex_
         text = {"hookSpecificOutput": {"additionalContext": "TEST resident reply sent after the hook finished"}}
         return {"result": text, "diagnostics": {"recall_vectors": True}}, lambda: None
 
-    def slow_keywords(tx, search, *, limit):
+    def slow_keywords(tx, search, *, limit, **kwargs):
         started_reads.append(time.monotonic())
         time.sleep(0.27)
-        return lexical(tx, search, limit=limit)
+        return lexical(tx, search, limit=limit, **kwargs)
 
     monkeypatch.setattr(endpoint, "recall", late_resident)
     monkeypatch.setattr(reader, "lexical", slow_keywords)
@@ -5925,7 +5926,15 @@ def test_question_delivery_and_correction_on_each_client(store, tmp_path, host, 
         hook.core.config = replace(hook.core.config, session_token_cap=0)
         updated = hook.handle_payload(dict(payload, prompt="继续", prompt_id="TEST-next", turn_id="TEST-turn-2"))
         text = updated["hookSpecificOutput"]["additionalContext"]
-        assert claim.ref in text and "green" in text and "蓝色" not in text
+        if style == "outline":
+            assert (
+                claim.ref in text
+                and "corrected; inspect current version before relying on it." in text
+                and "green" not in text
+                and "蓝色" not in text
+            )
+        else:
+            assert claim.ref in text and "green" in text and "蓝色" not in text
         assert hook.diagnostics.last_reason == "session_injection_budget_exhausted"
         repeated = hook.handle_payload(dict(payload, prompt="继续", prompt_id="TEST-again", turn_id="TEST-turn-3"))
         assert claim.ref not in repeated.get("hookSpecificOutput", {}).get("additionalContext", "")
@@ -5955,7 +5964,15 @@ def test_hermes_question_delivery_and_correction_with_exhausted_budget(store, st
         MemoryManagement(core, InstallationMaintenance(context)).revise(claim.ref, expected_revision=1, value="green")
         core.config = replace(core.config, session_token_cap=0)
         text = provider.prefetch("继续")
-        assert claim.ref in text and "green" in text and "蓝色" not in text
+        if style == "outline":
+            assert (
+                claim.ref in text
+                and "corrected; inspect current version before relying on it." in text
+                and "green" not in text
+                and "蓝色" not in text
+            )
+        else:
+            assert claim.ref in text and "green" in text and "蓝色" not in text
         assert provider.diagnostics.injection_tokens == estimate_tokens(text)
         assert provider.diagnostics.session_token_cap == 0
         assert claim.ref not in provider.prefetch("继续")

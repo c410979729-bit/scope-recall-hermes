@@ -166,6 +166,8 @@ _MODEL_FREE_FALLBACK_REASONS = frozenset(
 )
 #: Minimum remaining budget (seconds) required before calling a model gatekeeper.
 MIN_GATEKEEPER_BUDGET_SECONDS = 0.05
+#: Minimum remaining relation budget (seconds) before running a secondary lexical query in sparse join.
+_SPARSE_JOIN_FALLBACK_RESERVE_SECONDS = 0.15
 #: Maximum budget (seconds) granted to one batch gatekeeper evaluation.
 MAX_GATEKEEPER_BUDGET_SECONDS = 2.2
 
@@ -634,16 +636,17 @@ def _report_timestamp(value: object) -> str | None:
         return None
 
 
-def _order_current_reports(ranked, reports, verdict, backend):
+def _order_current_reports(ranked, reports, verdict, backend, *, model_free: bool = False):
     """Break close relevance ties within one property by when its independent reports were made."""
-    if not reports or backend not in {"off", "local_onnx"}:
+    direct = backend == "off" or (model_free and backend in {None, "clue_fallback"})
+    if not reports or (not direct and backend != "local_onnx"):
         return ranked
     approved = set(verdict.kept_keys) if verdict is not None else set()
     groups = {}
     for position, (candidate, _) in enumerate(ranked):
         report = reports.get(candidate.key)
         scored = isinstance(candidate, RerankedCandidate) and candidate.rerank_score is not None
-        if report and (backend == "off" or scored and candidate.key in approved):
+        if report and (direct or scored and candidate.key in approved):
             groups.setdefault(report[0], []).append((position, candidate, report))
     ranked = list(ranked)
     duplicates = set()
@@ -655,7 +658,7 @@ def _order_current_reports(ranked, reports, verdict, backend):
         last, newer, (_, new_time, new_value) = max(events, key=lambda item: item[2][1])
         if new_time <= old_time or new_value == old_value:
             continue
-        if backend != "off" and abs(older.rerank_score - newer.rerank_score) > 0.12:
+        if not direct and abs(older.rerank_score - newer.rerank_score) > 0.12:
             continue
         ranked[first], ranked[last] = ranked[last], ranked[first]
         # The packet puts a claim ahead of its raw duplicate. Keep the older
@@ -902,13 +905,25 @@ def _joinable_event(candidate, obj, working) -> bool:
     )
 
 
+def _english_stem(word: str) -> str:
+    """Fold simple English inflections on ASCII words so plural/verb forms match their base."""
+    for suffix in ("ing", "ed", "es", "er", "s"):
+        if len(word) - len(suffix) >= 4 and word.endswith(suffix):
+            base = word[: -len(suffix)]
+            return base[:-1] if len(base) >= 5 and base.endswith("e") else base
+    return word[:-1] if len(word) >= 5 and word.endswith("e") else word
+
+
 def _model_free_event_anchor(tx, candidate, obj, working, terms) -> bool:
     """Keep a first-hand source with a distinctive topic match in model-free recall."""
+    technical_codes = any(
+        not ("-" in token and token.replace("-", "").isalpha()) for token in code_identifiers(working.query)
+    )
     if (
         obj.kind != "event"
         or obj.origin != "human_direct"
         or candidate.source not in {"lexical", "dated", "vector"}
-        or code_identifiers(working.query)
+        or technical_codes
         or not terms
         or _is_bare_prompt(obj.content)
         or CONDITIONAL.match(obj.content.lstrip())
@@ -917,17 +932,31 @@ def _model_free_event_anchor(tx, candidate, obj, working, terms) -> bool:
     names = _question_names(working.query)
     if names and not any(name.casefold() in lexical_terms(obj.content) for name in names):
         return False
-    if len(terms) < 2:
-        freqs, size = _corpus_term_stats(tx, working.query)
-        return owner_statement_anchor(tx, candidate, working, working.query, freqs, size)
     principal = working.trusted_context.source_principal
     if principal is None or principal.kind != "human" or principal.resolution != "verified":
         return False
     source = tx.source(obj.ref, obj.revision)
-    return (
-        source is not None
-        and verified_human_principal_ref(source.event.get("source_principal")) == principal.principal_ref
-    )
+    speaker = verified_human_principal_ref(source.event.get("source_principal")) if source is not None else None
+    if speaker is None:
+        return False
+    if not names and speaker != principal.principal_ref:
+        return False
+    if len(terms) < 2:
+        name_folded = {name.casefold() for name in names}
+        extra_stems = {
+            _english_stem(word)
+            for word in meaningful_query_terms(working.query)
+            if word.isascii() and word.isalpha() and len(word) >= 4 and word not in name_folded
+        }
+        content_stems = {
+            _english_stem(word)
+            for word in lexical_terms(obj.content)
+            if word.isascii() and word.isalpha() and len(word) >= 4
+        }
+        if not (names and extra_stems & content_stems):
+            freqs, size = _corpus_term_stats(tx, working.query)
+            return owner_statement_anchor(tx, candidate, working, working.query, freqs, size)
+    return True
 
 
 def _complementary_relations(review_pool, parents, kept, incompatible, question):
@@ -1533,6 +1562,7 @@ class RetrievalPipeline(RecallChannels):
         with (
             timings.measure("retrieval"),
             using_request_deadline(self._deadline(working)),
+            self._using_effective_gatekeeper(),
         ):
             result = self._search(working, timings, release_deadline=deadline)
         return replace(result, diagnostics=timings.snapshot(), release_deadline=deadline)
@@ -1629,7 +1659,7 @@ class RetrievalPipeline(RecallChannels):
 
     def _relation_context(self, working: SearchContext) -> SearchContext:
         """Bound optional relation expansion so an active gatekeeper retains selection headroom."""
-        if self.gatekeeper is None or working.mode not in {"auto", "current"}:
+        if self._effective_gatekeeper is None or working.mode not in {"auto", "current"}:
             return working
         remaining = self._remaining(working)
         if remaining <= 0.25:
@@ -1649,8 +1679,15 @@ class RetrievalPipeline(RecallChannels):
             tx, working, gaps, prefetched=prefetched, aside=aside, timings=timings, release_deadline=release_deadline
         )
         self._collect_requested_reply(tx, working, hydrated, gaps)
-        if len(meaningful_query_terms(working.query)) < ECHO_TURN_MIN_TERMS or not _query_is_anchored(
-            tx, working.query, remaining=self._remaining(working)
+        if (
+            len(meaningful_query_terms(working.query)) < ECHO_TURN_MIN_TERMS
+            or not _query_is_anchored(tx, working.query, remaining=self._remaining(working))
+            or (
+                working.automatic_injection
+                and not hydrated
+                and not ends_asking(working.query)
+                and not asks_without_answering(working.query)
+            )
         ):
             aside.echoes.clear()
         relation_working = self._relation_context(working)
@@ -1743,7 +1780,7 @@ class RetrievalPipeline(RecallChannels):
 
         def sources(query, terms=None):
             nonlocal budget
-            if budget <= 0:
+            if budget <= 0 or self._remaining(working) <= _SPARSE_JOIN_FALLBACK_RESERVE_SECONDS:
                 return ()
             found = self._lexical_before_cutoff(
                 tx, replace(working, query=query), gaps, "deadline_exceeded_join", limit=min(budget, 4), among=terms
@@ -2199,11 +2236,7 @@ class RetrievalPipeline(RecallChannels):
         behind: dict[int, list[tuple[CandidateRef, RetrievedObject]]] = {}
         for index, (candidate, obj) in enumerate(ranked):
             first = min(
-                (
-                    place[key]
-                    for key in replacements(obj)
-                    if key in place and _matches_replacement_property(ranked[place[key]][1], working.query)
-                ),
+                (place[key] for key in replacements(obj) if key in place),
                 default=index,
             )
             # What states a value that holds is never itself moved, so every message moved stays behind its item.
@@ -2300,7 +2333,7 @@ class RetrievalPipeline(RecallChannels):
             else:
                 note_candidate(cand, "clue_cap" if model_free else "gatekeeper_unavailable", obj=obj)
         ordered = [*kept_full, *clues]
-        if not self.gatekeeper:
+        if not self._effective_gatekeeper:
             ordered = _code_records_first(ordered, working)
         clue_keys = frozenset(cand.key for cand, _ in clues)
         note_gatekeeper(
@@ -2317,7 +2350,7 @@ class RetrievalPipeline(RecallChannels):
 
     def _model_free_fallback(self, reason: str | None) -> bool:
         """A configured gate may relax admission only in its explicit model-free modes."""
-        return self.gatekeeper is None or reason in _MODEL_FREE_FALLBACK_REASONS
+        return self._effective_gatekeeper is None or reason in _MODEL_FREE_FALLBACK_REASONS
 
     def _build_gatekeeper_request(
         self,
@@ -2380,7 +2413,7 @@ class RetrievalPipeline(RecallChannels):
 
     def _evaluate_gatekeeper(self, working, prepared, private_marker) -> GatekeeperVerdict:
         """Fence the prepared batch in short reads around the provider boundary."""
-        gatekeeper = self.gatekeeper
+        gatekeeper = self._effective_gatekeeper
         request = prepared.request
         assert gatekeeper is not None and request is not None
         trusted = working.trusted_context
@@ -2476,7 +2509,7 @@ class RetrievalPipeline(RecallChannels):
         review_pool = prepared.pool[:MAX_GATEKEEPER_CANDIDATES]
         if verdict.backend == "clue_fallback":
             return self._clue_fallback_partition(
-                prepared.pool if self.gatekeeper is None else review_pool,
+                prepared.pool if self._effective_gatekeeper is None else review_pool,
                 working,
                 prepared.fallback_full,
                 prepared.same_session,
@@ -2622,7 +2655,8 @@ class RetrievalPipeline(RecallChannels):
         pool = prepared.pool
         if not pool:
             return [], frozenset(), False, None
-        if verdict is None and getattr(self.gatekeeper, "is_off", False) is True:
+        gatekeeper = self._effective_gatekeeper
+        if verdict is None and getattr(gatekeeper, "is_off", False) is True:
             verdict = GatekeeperVerdict("off", ())
         if verdict is not None and verdict.backend == "off":
             note_gatekeeper(
@@ -2645,7 +2679,7 @@ class RetrievalPipeline(RecallChannels):
         review_pool = pool[:MAX_GATEKEEPER_CANDIDATES]
         note_removed(pool, review_pool, "gatekeeper_cap")
         if verdict is None:
-            reason = "no_gatekeeper" if self.gatekeeper is None else "budget_exhausted"
+            reason = "no_gatekeeper" if gatekeeper is None else "budget_exhausted"
             verdict = GatekeeperVerdict("clue_fallback", (), fallback_reason=reason)
         return self._resolve_auto_verdict(prepared, working, gaps, verdict)
 
@@ -2718,9 +2752,10 @@ class RetrievalPipeline(RecallChannels):
                     raise
         safe = withhold_secret_items(ordered, gaps, content=lambda pair: pair[1])
         note_removed(ordered, safe, "secret")
+        gatekeeper = self._effective_gatekeeper
         review = (
-            self.gatekeeper is not None
-            and getattr(self.gatekeeper, "is_off", False) is not True
+            gatekeeper is not None
+            and getattr(gatekeeper, "is_off", False) is not True
             and working.mode in {"auto", "current"}
         )
         visible = visible_query_pairs(tx, safe, working, now=self._policy_now(), for_gatekeeper=review)
@@ -2904,7 +2939,7 @@ class RetrievalPipeline(RecallChannels):
         )
         visible_keys = {cand.key for cand, _ in (review_pool if review else pool)} - incompatible
         joined = tuple(chain for chain in joined if visible_keys.issuperset(chain))
-        if self.gatekeeper is None:
+        if self._effective_gatekeeper is None:
             fallback_full = fallback_full.union(
                 _fitting_join_keys(
                     (chain for chain in joined if chain[0] in fallback_full),
@@ -2948,9 +2983,10 @@ class RetrievalPipeline(RecallChannels):
                 review_pool,
                 working,
                 same_session,
-                model_off=getattr(self.gatekeeper, "is_off", False) is True,
+                model_off=self._effective_gatekeeper is None
+                or getattr(self._effective_gatekeeper, "is_off", False) is True,
             )
-            if self.gatekeeper is not None and self._remaining(working) > 0.05
+            if self._remaining(working) > 0.05
             else {},
             joined,
         )
@@ -2959,7 +2995,7 @@ class RetrievalPipeline(RecallChannels):
         """Expose joint evidence only when the entire selected chain is still full and within budget."""
         if not prepared.joined:
             return (), gated
-        if backend == "off" or (backend == "clue_fallback" and self.gatekeeper is None):
+        if backend == "off" or (backend == "clue_fallback" and self._effective_gatekeeper is None):
             chains = prepared.joined
         else:
             chains = verdict.approved_joins if verdict is not None else ()
@@ -2975,7 +3011,13 @@ class RetrievalPipeline(RecallChannels):
         gated, clue_keys, gate_decided_empty, gatekeeper_backend = self._apply_gatekeeper(
             prepared, working, gaps, verdict
         )
-        gated = _order_current_reports(gated, prepared.current_reports, verdict, gatekeeper_backend)
+        gated = _order_current_reports(
+            gated,
+            prepared.current_reports,
+            verdict,
+            gatekeeper_backend,
+            model_free=self._model_free_fallback(verdict.fallback_reason if verdict is not None else None),
+        )
         joined, gated = self._visible_join_group(working, prepared, gated, clue_keys, verdict, gatekeeper_backend)
         entry = working.trusted_context.entry_id or working.trusted_context.binding.agent_id
         clues = {

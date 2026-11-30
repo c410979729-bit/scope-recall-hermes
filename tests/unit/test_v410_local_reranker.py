@@ -548,6 +548,75 @@ def test_endpoint_directory_only_selects_ready_resident(tmp_path, monkeypatch):
     with pytest.raises(rerank.LocalRerankerError, match="endpoint_unavailable"):
         scorer("q", ["doc"], 2)
 
+    # Platforms without a process start token (e.g. macOS) accept a null start token
+    # while rejecting mismatched non-null strings; platforms with a token reject null records.
+    from scope_recall.runtime.process_probe import ProcessState
+
+    null_token = _endpoint_record(tmp_path / "null-token.json", resident=True, rerank=True, port=4322, start=None)
+    forged_token = _endpoint_record(tmp_path / "forged.json", resident=True, rerank=True, port=4323, start="forged")
+    monkeypatch.setattr(rerank, "probe_process", lambda pid: ProcessState(pid=pid, running=True, start_token=None))
+    assert rerank.LoopbackRerankClient(null_token)._endpoint(time.monotonic() + 2).port == 4322
+    with pytest.raises(rerank.LocalRerankerError, match="endpoint_unavailable"):
+        rerank.LoopbackRerankClient(forged_token)._endpoint(time.monotonic() + 2)
+    monkeypatch.setattr(rerank, "probe_process", lambda pid: ProcessState(pid=pid, running=True, start_token="live-1"))
+    with pytest.raises(rerank.LocalRerankerError, match="endpoint_unavailable"):
+        rerank.LoopbackRerankClient(null_token)._endpoint(time.monotonic() + 2)
+
+
+def test_shared_consumer_switches_dynamically_without_hashing_model_files(tmp_path, monkeypatch):
+    from scope_recall.contracts import InstanceBinding
+    from scope_recall.runtime.instance import build_runtime_instance
+    from scope_recall.runtime.instance_config import RuntimeInstanceConfig
+    from scope_recall.runtime.process_probe import ProcessState
+
+    endpoints = tmp_path / "endpoints"
+    endpoints.mkdir()
+    model_dir = tmp_path / "models" / "hs-rerank-1"
+    monkeypatch.setattr(rerank, "library_endpoints_dir", lambda _: endpoints)
+    monkeypatch.setattr(rerank, "resolve_shared_model_dir", lambda _=None: model_dir)
+    monkeypatch.setattr(
+        rerank,
+        "_asset_digest",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("consumer availability check must not SHA-256 hash")),
+    )
+
+    binding = InstanceBinding(
+        "TEST-agent",
+        "TEST-install",
+        tmp_path / "data",
+        frozenset({"TEST-scope"}),
+        True,
+        installation_kind="shared",
+    )
+    instance = build_runtime_instance(
+        RuntimeInstanceConfig(binding=binding, session_id="hook:TEST", allowed_scope_ids=binding.scope_ids)
+    )
+    try:
+        pipeline = instance.core.recall_pipeline
+        assert pipeline.gatekeeper is not None
+        assert pipeline.gatekeeper.is_unprovisioned_auto is True
+        assert pipeline._effective_gatekeeper is None
+
+        # Once a resident advertises itself, the same consumer switches without restart.
+        monkeypatch.setattr(
+            rerank, "probe_process", lambda pid: ProcessState(pid=pid, running=True, start_token="tok-live")
+        )
+        _endpoint_record(
+            endpoints / "resident.json", resident=True, rerank=True, port=4329, pid=999999, start="tok-live"
+        )
+        assert pipeline.gatekeeper.is_unprovisioned_auto is False
+        assert pipeline._effective_gatekeeper is pipeline.gatekeeper
+
+        # Removing the resident while model files exist on disk keeps fail-closed gating without hashing.
+        (endpoints / "resident.json").unlink()
+        (model_dir / "onnx").mkdir(parents=True)
+        (model_dir / "tokenizer.json").write_bytes(b"{}")
+        (model_dir / "onnx" / "model.onnx").write_bytes(b"onnx")
+        assert pipeline.gatekeeper.is_unprovisioned_auto is False
+        assert pipeline._effective_gatekeeper is pipeline.gatekeeper
+    finally:
+        instance.close()
+
 
 def test_composite_gatekeeper_falls_through_when_consumer_resident_is_offline(tmp_path, monkeypatch):
     from scope_recall.runtime.rerank_models import CompositeGatekeeper, HttpRerankAdapter, RerankRouteConfig

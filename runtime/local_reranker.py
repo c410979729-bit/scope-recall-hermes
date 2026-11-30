@@ -655,8 +655,14 @@ def _read_endpoint(path: Path, *, require_resident: bool = False) -> _Endpoint |
         state = probe_process(pid)
     except (OSError, ValueError, KeyError, RecursionError, LocalRerankerError):
         return None
-    # The publication identifies a live process. The challenge below proves the connection.
-    if not isinstance(start, str) or not start or not state.running or start != state.start_token:
+    # The publication identifies a live process. Platforms without a start token
+    # (such as macOS) degrade to pid + null token; the challenge below proves the connection.
+    token_ok = (
+        isinstance(start, str) and bool(start) and start == state.start_token
+        if state.start_token is not None
+        else start is None
+    )
+    if not state.running or not token_ok:
         return None
     return _Endpoint(port, token, int(pid))
 
@@ -866,30 +872,71 @@ def is_in_process_owner(endpoints_dir: Path | None = None) -> bool:
     )
 
 
+def _has_model_files(target_dir: Path) -> bool:
+    """Cheap stat-only check for consumer availability; the resident owns SHA-256 verification."""
+    try:
+        tokenizer = _safe_path(target_dir / _TOKENIZER)
+        tok_stat = tokenizer.stat()
+        if not stat.S_ISREG(tok_stat.st_mode) or tok_stat.st_size == 0:
+            return False
+        for name in _MODEL_FILES:
+            try:
+                model_stat = _safe_path(target_dir / name).stat()
+            except (OSError, LocalRerankerError):
+                continue
+            if stat.S_ISREG(model_stat.st_mode) and model_stat.st_size > 0:
+                return True
+    except (OSError, LocalRerankerError):
+        return False
+    return False
+
+
+class _RuntimeLocalScorer:
+    """Callable scorer that discovers the resident on each request and reports asset availability."""
+
+    def __init__(
+        self,
+        *,
+        endpoints_dir: Path,
+        shared_model_dir: Path,
+        owns_in_process: bool,
+    ) -> None:
+        self._endpoints_dir = endpoints_dir
+        self._shared_model_dir = shared_model_dir
+        self._owns_in_process = owns_in_process
+
+    def _live_resident(self, deadline: float | None = None) -> _Endpoint | None:
+        # A resident handles its own queries in-process instead of recursing through its HTTP server.
+        return _find_endpoint(self._endpoints_dir, directory=True, deadline=deadline, exclude_pid=os.getpid())
+
+    def is_available(self) -> bool:
+        """Whether local model files or a live resident endpoint are currently available."""
+        return _has_model_files(self._shared_model_dir) or self._live_resident() is not None
+
+    def __call__(self, query: str, documents: Sequence[str], remaining_seconds: float) -> list[float]:
+        deadline = _deadline(remaining_seconds)
+        if not documents:
+            return []
+        if endpoint := self._live_resident(deadline):
+            return LoopbackRerankClient._score_at_endpoint(endpoint, query, documents, deadline)
+        if not self._owns_in_process:
+            raise LocalRerankerError("local_reranker_endpoint_unavailable")
+        return LocalOnnxReranker.instance(self._shared_model_dir).score_pairs(
+            query, documents, remaining_seconds=_remaining(deadline), max_length=_GATEKEEPER_MAX_LENGTH
+        )
+
+
 def make_runtime_local_scorer(data_directory: Path, *, allow_in_process: bool = True):
     """Discover the resident on each request and allow the ONNX owner to fall back to its local session."""
     endpoints_dir = library_endpoints_dir(data_directory)
     owns_in_process = allow_in_process or is_in_process_owner(endpoints_dir)
     shared_model_dir = resolve_shared_model_dir(data_directory)
-
-    def live_resident(deadline: float | None = None) -> _Endpoint | None:
-        # A resident handles its own queries in-process instead of recursing through its HTTP server.
-        return _find_endpoint(endpoints_dir, directory=True, deadline=deadline, exclude_pid=os.getpid())
-
+    scorer = _RuntimeLocalScorer(
+        endpoints_dir=endpoints_dir,
+        shared_model_dir=shared_model_dir,
+        owns_in_process=owns_in_process,
+    )
     # A consumer can start before either the resident or its assets are present. The resident owns asset validation.
-    if owns_in_process and live_resident() is None and local_reranker_status(shared_model_dir) != "ready":
+    if owns_in_process and scorer._live_resident() is None and local_reranker_status(shared_model_dir) != "ready":
         return None
-
-    def score(query: str, documents: Sequence[str], remaining_seconds: float) -> list[float]:
-        deadline = _deadline(remaining_seconds)
-        if not documents:
-            return []
-        if endpoint := live_resident(deadline):
-            return LoopbackRerankClient._score_at_endpoint(endpoint, query, documents, deadline)
-        if not owns_in_process:
-            raise LocalRerankerError("local_reranker_endpoint_unavailable")
-        return LocalOnnxReranker.instance(shared_model_dir).score_pairs(
-            query, documents, remaining_seconds=_remaining(deadline), max_length=_GATEKEEPER_MAX_LENGTH
-        )
-
-    return score
+    return scorer

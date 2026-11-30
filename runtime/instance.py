@@ -991,18 +991,29 @@ def build_runtime_instance(
         config.binding.data_directory,
         allow_in_process=config.binding.installation_kind == "local" or config.session_id.startswith("resident"),
     )
-    gatekeeper = (
+    raw_gatekeeper = (
         build_gatekeeper(
             config.gatekeeper,
             auxiliary=auxiliary,
             local_scorer=local_scorer,
             credential_getter=credential_getter,
+            runtime_auto_fallback=True,
         )
         if config.gatekeeper.mode != "auto"
         or local_scorer is not None
         or config.gatekeeper.reranker is not None
         or auxiliary is not None
         else None
+    )
+    # Collapse permanently unprovisioned auto installations (no local scorer and no remote backend) to None.
+    # Shared consumers retain raw_gatekeeper so they switch dynamically once a resident or model becomes available.
+    gatekeeper = (
+        None
+        if raw_gatekeeper is not None
+        and config.gatekeeper.mode == "auto"
+        and local_scorer is None
+        and not raw_gatekeeper.has_provisioned_backend
+        else raw_gatekeeper
     )
     core = MemoryCore(
         CoreConfig(

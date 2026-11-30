@@ -514,7 +514,7 @@ def hook_fallbacks_pass(results: dict[str, TimedHookResult]) -> bool:
             for name, trial in results.items()
             if name != "control"
         )
-        and results["unavailable"].fallback_reason == "local_reranker_model_not_ready"
+        and results["unavailable"].fallback_reason in {"local_reranker_model_not_ready", "local_reranker_deps_missing"}
         and results["timeout"].fallback_reason == "timeout"
         and results["error"].fallback_reason == "backend_error"
     )

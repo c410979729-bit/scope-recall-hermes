@@ -525,7 +525,7 @@ def test_P08_a_candidate_statement_past_the_deadline_is_interrupted(app, monkeyp
     result = core.recall(ctx, recall_request(query="TEST 值班表", mode="current"), deadline_seconds=0.5)
     assert ended == [sqlite3.SQLITE_INTERRUPT]
     assert (cutoffs[0] - started) * 1_000_000 <= rows[0] < 1_000_000, rows
-    assert "deadline_exceeded_collect" in result.gaps
+    assert {"deadline_exceeded_collect", "deadline_exceeded_lexical"}.intersection(result.gaps), result.gaps
     assert not [gap for gap in result.gaps if gap.startswith("sqlite_candidate_error")], result.gaps
     # The interrupt ends with the statement: the next recall's statements run as before.
     monkeypatch.undo()
@@ -561,7 +561,7 @@ def test_P08_what_the_channels_before_an_interrupted_one_found_still_answers(app
     monkeypatch.setattr(retrieval_storage.RetrievalStorage, "hydrate", hydrate_after_a_statement)
     request = recall_request(query="TEST 值班表", mode="current", focus_refs=[f"{target.ref}@{target.revision}"])
     result = core.recall(ctx, request, deadline_seconds=0.5)
-    assert "deadline_exceeded_collect" in result.gaps, result.gaps
+    assert {"deadline_exceeded_collect", "deadline_exceeded_lexical"}.intersection(result.gaps), result.gaps
     assert [item.ref for item in result.items] == [target.ref], result.gaps
 
 

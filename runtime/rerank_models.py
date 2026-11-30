@@ -373,6 +373,7 @@ class CompositeGatekeeper(GatekeeperPort):
         local_empty_threshold: float | None = None,
         cloud_reranker: HttpRerankAdapter | None = None,
         fast_lane: ConsolidationFastLaneGatekeeper | None = None,
+        runtime_auto_fallback: bool = False,
     ) -> None:
         self._mode = GatekeeperConfig(mode).mode
         self._local_scorer = local_scorer
@@ -380,11 +381,29 @@ class CompositeGatekeeper(GatekeeperPort):
         self._local_empty_threshold = local_empty_threshold
         self._cloud_reranker = cloud_reranker
         self._fast_lane = fast_lane
+        self._runtime_auto_fallback = bool(runtime_auto_fallback)
 
     @property
     def is_off(self) -> bool:
         """Whether the caller may skip batch preparation and model budget checks."""
         return self._mode == "off"
+
+    @property
+    def has_provisioned_backend(self) -> bool:
+        """Whether at least one backend is currently configured or provisioned."""
+        if self._mode in {"auto", "reranker"} and self._cloud_reranker is not None:
+            return True
+        if self._mode in {"auto", "llm"} and self._fast_lane is not None:
+            return True
+        if self._mode in {"auto", "reranker"} and self._local_scorer is not None:
+            available = getattr(self._local_scorer, "is_available", None)
+            return not callable(available) or bool(available())
+        return False
+
+    @property
+    def is_unprovisioned_auto(self) -> bool:
+        """Whether a runtime-wired auto gate currently has no provisioned local or remote backend."""
+        return self._runtime_auto_fallback and self._mode == "auto" and not self.has_provisioned_backend
 
     def evaluate(self, request: GatekeeperRequest, *, remaining_seconds: float) -> GatekeeperVerdict:
         """Apply one model attempt at most, falling back to clues within the same recall."""
@@ -452,6 +471,7 @@ class CompositeGatekeeper(GatekeeperPort):
             except Exception as exc:  # noqa: BLE001
                 code = getattr(exc, "code", None)
                 if code not in {
+                    "local_reranker_deps_missing",
                     "local_reranker_endpoint_unavailable",
                     "local_reranker_endpoint_unproven",
                     "local_reranker_model_not_ready",

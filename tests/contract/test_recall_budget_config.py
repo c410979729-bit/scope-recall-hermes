@@ -280,7 +280,7 @@ def test_codex_hook_reads_verified_runtime_budget_and_ignores_payload(tmp_path):
     started_handler.close()
 
 
-def test_codex_explicit_mcp_tool_uses_five_second_ceiling(tmp_path):
+def test_codex_explicit_mcp_tool_uses_eight_second_ceiling(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     config, real_core = install_codex_scope_recall(tmp_path / "install", project_root=project, test_mode=True)
@@ -330,10 +330,10 @@ def test_codex_explicit_mcp_tool_uses_five_second_ceiling(tmp_path):
         1200,
     )
     assert result["result"]["status"] == "no_match"
-    assert calls == [5.0]
+    assert calls == [8.0]
 
 
-def test_hermes_explicit_tool_uses_five_second_ceiling(tmp_path):
+def test_hermes_explicit_tool_uses_eight_second_ceiling(tmp_path):
     home = tmp_path / "hermes-home"
     binding, real_core = install_hermes_scope_recall(
         home,
@@ -358,6 +358,7 @@ def test_hermes_explicit_tool_uses_five_second_ceiling(tmp_path):
 
     class ProbeCore:
         config = real_core.config
+        clock = real_core.clock
 
         def memory_epoch(self, context):
             # The adapter reads the epoch back after compiling a packet so a
@@ -394,7 +395,7 @@ def test_hermes_explicit_tool_uses_five_second_ceiling(tmp_path):
             "budget_tokens": 1200,
         }
     )
-    assert calls == [5.0]
+    assert calls == [8.0]
     provider.shutdown()
 
 

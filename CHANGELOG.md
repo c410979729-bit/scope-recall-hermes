@@ -15,6 +15,12 @@ Builds on the 4.1.0 unified recall pipeline, optional local ONNX reranking (`hs-
   claims from earlier sessions no longer carry over solely because both sessions share a directory.
 - **Host and package checks.** The Hermes interface inventory excludes private helper classes. The package-upgrade test
   checks that helper paths resolving inside the target environment are refused before installation.
+- **Cross-platform reranker and runtime alignment.** Local reranker endpoint validation supports platforms without
+  process start tokens (such as macOS and restricted `/proc` environments) while still rejecting mismatched tokens,
+  loopback hook discovery restores `0.5 s` proof timeouts within the `1.0 s` discovery window, and shared consumers
+  dynamically switch from model-free recall to the resident reranker as soon as a resident or model files appear without
+  hashing model weights on hook startup. Explicit Codex MCP and Hermes recall tool ceilings increase from `5.0 s` to
+  `8.0 s`, and SQLite schema upgrades automatically from version `1135` to `1136`.
 
 ## [4.1.0]
 

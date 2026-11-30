@@ -98,6 +98,7 @@ def test_hook_deduplicates_only_eligible_host_snapshot(store, tmp_path, host, ca
             resident = hook.resident_recall_for(
                 {
                     **payload,
+                    "session_id": payload["session_id"] if case == "enabled" else "TEST-live-resident",
                     "hook_event_name": "UserPromptSubmit",
                     "turn_id": "TEST-resident",
                     "prompt_id": "TEST-resident",
