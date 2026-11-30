@@ -122,11 +122,11 @@ def extract_prompt_recall_query(prompt: str) -> str:
     """Extract authored framing or a short trailing question before applying the request limit."""
     prompt = prompt.strip()
     if len(prompt) <= _RECALL_QUERY_CHARS:
-        return prompt
+        return compact_pasted_query(prompt).strip()
     # Strip private spans before splitting because their tags can straddle the omitted middle.
     visible = without_private(prompt)[0].strip()
     window = bounded_recall_query(visible, max_chars=4 * _RECALL_QUERY_CHARS)
-    framed = compact_pasted_query(window)
+    framed = compact_pasted_query(window, infer_unmarked=False)
     if framed != window:
         return bounded_recall_query(framed)
     tail = visible[-2 * _RECALL_QUERY_CHARS :]

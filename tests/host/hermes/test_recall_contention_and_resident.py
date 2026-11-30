@@ -228,6 +228,7 @@ def _seed_shared_hermes_store(tmp_path: Path):
         "drain_seconds": 5.0,
         "max_items": 4,
         "lease_seconds": 10.0,
+        "gatekeeper": {"mode": "clue_only"},
         "auxiliary": {"external_embedding": False, "external_consolidation": False},
     }
     (hermes_home / "scope-recall" / "runtime-config.json").write_text(json.dumps(runtime_cfg), encoding="utf-8")
@@ -517,6 +518,7 @@ def test_standalone_local_hermes_store_serves_resident_recall_outside_gateway_gi
         "drain_seconds": 5.0,
         "max_items": 4,
         "lease_seconds": 10.0,
+        "gatekeeper": {"mode": "clue_only"},
         "auxiliary": {"external_embedding": False, "external_consolidation": False},
     }
     (manifest.data_directory / "runtime-config.json").write_text(json.dumps(runtime_cfg), encoding="utf-8")

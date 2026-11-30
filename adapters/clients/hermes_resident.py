@@ -33,7 +33,7 @@ from scope_recall.core import CoreConfig, MemoryCore
 from scope_recall.core.auto_recall import compact_pasted_query
 from scope_recall.core.capture_filters import without_private
 from scope_recall.core.entry_control import account_pin, local_account_matches
-from scope_recall.core.private import normalize_project_path, outbound_blocked
+from scope_recall.core.private import normalize_project_path, outbound_blocked, parse_recording_command
 from scope_recall.core.vector_failure import using_vector_trace
 from scope_recall.runtime.remote_clock import stored_session_id as session_identity
 from scope_recall.runtime.worker_launch import RUNTIME_CONFIG_FILENAME
@@ -85,15 +85,23 @@ _SCOPE_FIELDS = (
 def bounded_hermes_prompt(text: str) -> str:
     """Keep authored framing and trailing questions in Core's input window."""
     if len(text) <= _HERMES_PROMPT_CHARS:
+        # Prefetch recognizes recording commands before changing the author's text.
         return text
     # Filter before slicing so an omission cannot separate a private tag from its contents.
     visible = without_private(text)[0]
-    if len(visible) <= _HERMES_PROMPT_CHARS:
-        return visible
-    head = visible[:2048]
-    tail = visible[-(_HERMES_PROMPT_CHARS - len(head) - 2) :]
-    window = f"{head}\n\n{tail}"
-    return compact_pasted_query(window)
+    if len(visible) > _HERMES_PROMPT_CHARS:
+        head = visible[:2048]
+        # Snap window boundaries to newlines so slicing a long paste never strands a partial log line.
+        if (head_cut := head.rfind("\n")) >= len(head) // 2:
+            head = head[:head_cut]
+        tail = visible[-(_HERMES_PROMPT_CHARS - len(head) - 2) :]
+        if (tail_cut := tail.find("\n")) != -1 and tail_cut <= len(tail) // 4:
+            tail = tail[tail_cut + 1 :]
+        visible = compact_pasted_query(f"{head}\n\n{tail}", infer_unmarked=False)
+    if parse_recording_command(visible) and not parse_recording_command(text):
+        # Keep reconstructed text out of command recognition until prefetch scrubs it.
+        return f"<private></private>{visible.strip()}"
+    return visible
 
 
 def bounded_hermes_host_memory(entries) -> frozenset[str]:

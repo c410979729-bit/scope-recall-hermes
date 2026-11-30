@@ -6,13 +6,19 @@ a conversational preamble is searched in its own words.
 
 from __future__ import annotations
 
+import ast
 import re
 import sqlite3
 import time
 import unicodedata
+from collections.abc import Iterator
+from itertools import groupby
 from typing import Protocol
 
 from ..contracts import ContractError, TrustedContext
+from .capture_filters import without_private
+from .recall_gatekeeper import RECALL_QUERY_CHARS
+from .recall_policy import asks_without_answering, code_identifiers, hard_identifiers
 from .source_qualification import iter_pasted_tags
 
 _SOCIAL = re.compile(
@@ -43,11 +49,12 @@ _SESSION_STATUS = re.compile(
 # These follow-ups ask the host about its present exchange. Without a named
 # object, even the best-scoring older conversation cannot identify their target.
 _CONTEXT_ACTION = re.compile(
-    r"(?:那么?)?(?:[这那][个件](?:问题|事)?)?(?:该|要)?(?:怎么|如何)(?:修(?:复|理)?|解决|处理)"
+    r"(?:那么?)?(?:[这那][个件](?:问题|事|报错|错误)?)?(?:该|要)?(?:怎么|如何)(?:修(?:复|理)?|解决|处理)"
     r"(?:[这那][个件](?:问题|事)?)?(?:呢|呀|啊)?|"
     r"(?:请)?(?:帮我|帮忙)(?:修(?:复|理)?|处理|解决)(?:一下)?(?:这个(?:问题)?)?|"
     r"(?:然后|先|再)?(?:全部|都)?(?:停[止掉]|升级)(?:一下|吧)?|"
-    r"(?:how (?:do|can|should) (?:we|i|you) |(?:please )?)(?:fix|repair|resolve) (?:this|that|it)",
+    r"(?:how (?:do|can|should) (?:we|i|you) |(?:please )?)(?:fix|repair|resolve) (?:this|that|it)|"
+    r"why did (?:this|that|it) fail",
     re.I,
 )
 _UNANCHORED_STATUS = re.compile(
@@ -68,16 +75,95 @@ _PRESENCE = re.compile(
     re.I,
 )
 _CLOSING = " \t\r\n。.!！?？,，;；~～"
+_OPTION_ORDINAL = r"(?:first|second|third|last)"
+_OPTION_ZH_NAME = r"(?:选(?:择)?项?|方案)\s*"
+_OPTION_EN_ACTION = r"(?:go with|choose|pick) "
+_OPTION_EN_NUMBER = rf"(?:one|two|three|four|five|{_OPTION_ORDINAL})"
+_OPTION_SELECTION = (
+    rf"就?(?:(?:{_OPTION_ZH_NAME})?(?:第[一二三四五六七八九十\d]+个|最后一个)|"
+    rf"{_OPTION_ZH_NAME}(?:\d+|[a-z]|[一二三四五六七八九十]+))(?:吧|就行|好了)?|"
+    rf"(?:{_OPTION_EN_ACTION})?(?:(?:option|plan) (?:\d+|[a-z]|{_OPTION_EN_NUMBER})|the {_OPTION_ORDINAL} one)|"
+    rf"{_OPTION_EN_ACTION}(?:#?\d+|[a-z]|{_OPTION_EN_NUMBER})"
+)
+_OPTION_BACK_REFERENCE = re.compile(
+    r"\b(?:it|its|this|that|they|them|their|theirs)\b|它|其|前者|后者|[这那][个台项种]",
+    re.I,
+)
+_OPTION_ELLIPSIS = re.compile(
+    r"(?:(?:and|also|then|the) )*(?:(?:what(?:['’]s| is| was| are)?|how about|what about) (?:the )?)?"
+    r"(?:port(?: number)?|timeout|cost|costs|status|address|price|duration|version|size|"
+    r"risks?|pros?|cons?|tradeoffs?|limits?|details?|steps?|requirements?)(?: (?:then|now))?|"
+    r"(?:why|how|when|where|what)(?: (?:next|now|then|much|long))?|"
+    r"(?:怎么办|怎么(?:设置|处理|用)|如何|多少|什么时候(?:上线|发布|生效|到期)?|为什么|在哪里)|"
+    r"(?:那|所以|顺便(?:问下|问一下|查一下)?)?(?:什么)?"
+    r"(?:端口(?:号)?|超时(?:时间)?|成本|状态|地址|价格|时长|配置|版本|时间|大小|风险|缺点|优点|细节|步骤|限制)"
+    r"(?:呢|(?:是)?(?:多少|什么))?",
+    re.I,
+)
 _CONVERSATIONAL = re.compile(
     rf"(?:(?P<acknowledgment>{_SOCIAL.pattern})|(?P<session_continuation>{_FOLLOW_THROUGH.pattern})|"
     rf"(?P<session_status>{_SESSION_STATUS.pattern})|(?P<context_action>{_CONTEXT_ACTION.pattern})|"
-    rf"(?P<unanchored_followup>{_UNANCHORED_STATUS.pattern})|(?P<presence>{_PRESENCE.pattern}))"
+    rf"(?P<unanchored_followup>{_UNANCHORED_STATUS.pattern})|(?P<presence>{_PRESENCE.pattern})|"
+    rf"(?P<option_selection>{_OPTION_SELECTION}))"
     rf"(?=[{re.escape(_CLOSING)}]|$)",
     re.I,
 )
 # ASCII punctuation inside a URL, file name or version need not end a clause.
 _CLAUSE_END = re.compile(r"[ \t]*(?:[，；。！？]+|[.,;!?]+(?=\s|$)|\r?\n)\s*")
 _QUESTION_END = re.compile(r"？+|\?+(?=\s|$)")
+_OUTER_QUOTES = "\"'“”‘’「」『』"
+_LOG_LEVELS = frozenset({"TRACE", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "CRITICAL", "FATAL"})
+_SHELL_PROMPT = re.compile(r"(?:\$ |>>> |PS (?:[a-z]:[\\/]|\\\\|/|\.{1,2}[\\/]|~/)[^>]*>(?:\s|$))", re.I)
+_STRUCTURED_LINE = re.compile(
+    r'(?:Traceback \(|File "|at (?:(?:async|new) )?[\w.$<>-]+ \(|'
+    r"[\w.]*(?:Error|Exception(?:Group)?)\s*:|(?:KeyboardInterrupt|SystemExit)\s*:|"
+    r'[\[\]{}],?$|{\s*"|"(?:[^"\\]|\\.)*"\s*(?::|,$)|'
+    r"(?:def|class|const|let|raise|return)\s+|[A-Za-z_]\w*\s*=(?!=))"
+)
+_TRACEBACK_FRAME = re.compile(r"(?:[~^]+\s*$|(?:if|elif|else|for|while|with|try|except|finally)\b.*:\s*$)")
+_CALL_START = re.compile(r"(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\(")
+
+# Each clause must match a local edit. A wildcard could absorb a project name
+# or a second instruction with its own target.
+_UI_SIZE = r"(?:\d+(?:\.\d+)?\s*(?:px|rem|em|pt|%|像素)|(?:\d+|[一二三四五六七八九十]+)号)"
+_UI_EN_ATTRIBUTE = r"(?:font size|padding|margin|width|height|spacing|border|opacity|radius|gap)"
+_UI_EN_TARGET = (
+    r"(?:(?:this|that|the(?: current| selected)?|its) )?"
+    rf"(?:button|icon|text|font|label|title|input|image|panel|card|background|colou?r|{_UI_EN_ATTRIBUTE})"
+)
+_UI_EN_DIRECTION = r"(?:left|right|up|down)"
+_UI_EN_AMOUNT = rf"(?:slightly|a little|{_UI_SIZE})"
+_UI_EN_EDIT = re.compile(
+    rf"(?:please )?(?:(?:move|shift|nudge) {_UI_EN_TARGET} (?:{_UI_EN_AMOUNT} )?(?:to the )?"
+    rf"{_UI_EN_DIRECTION}(?: by {_UI_SIZE})?"
+    rf"|make {_UI_EN_TARGET} (?:{_UI_EN_AMOUNT} )?"
+    r"(?:wider|narrower|larger|smaller|thicker|thinner|lighter|darker|brighter|dimmer)"
+    rf"|(?:widen|narrow|enlarge|shrink|lighten|darken|increase|decrease|reduce) {_UI_EN_TARGET}"
+    rf"(?: (?:slightly|a little|by {_UI_SIZE}))?"
+    rf"|set (?:{_UI_EN_TARGET}['’]s |(?:the |its )?){_UI_EN_ATTRIBUTE} to {_UI_SIZE}"
+    rf"|align (?:{_UI_EN_TARGET} )?(?:left|right|center))",
+    re.I,
+)
+_UI_ZH_ATTRIBUTE = r"(?:字号|间距|行距|字距|[内外]?边距|背景色?|颜色|透明度|圆角|宽度|高度)"
+_UI_ZH_TARGET = (
+    r"(?:(?:这里|那里|[这那][个块段张行]?|当前|选中)的?)?"
+    rf"(?:按钮|图标|文字|字体|标题|标签|输入框|图片|面板|卡片|边框|布局|{_UI_ZH_ATTRIBUTE})"
+)
+_UI_ZH_EDIT = re.compile(
+    rf"(?:请)?(?:帮我|帮忙)?(?:再)?(?:把|将)?{_UI_ZH_TARGET}(?:的{_UI_ZH_ATTRIBUTE})?\s*"
+    r"(?:也|再)?(?:稍微|略微|略)?"
+    r"(?:(?:(?:向|往)?[上下左右](?:移(?:动)?|挪)|放大|缩小|拉宽|加宽|缩窄|"
+    r"(?:调|改)[大小粗细浅深亮暗高低]|提高|降低)"
+    rf"(?:\s*(?:{_UI_SIZE}|一点|一些|一下))?|(?:向?[左右]对齐|居中)|(?:设置|设|调)(?:为|到)\s*{_UI_SIZE})"
+)
+_UI_CLAUSE_BREAK = re.compile(r"[，,、;；]+(?:\s*\band\b)?|\band\b", re.I)
+_UI_MEMORY_CUE = re.compile(
+    r"风格|喜欢|偏好|习惯|以前|之前|上次|记得|规定|原则|约定|规范|标准|"
+    r"\b(?:prefer\w*|favou?rite|previously|earlier|last time|remember\w*|decided|convention|"
+    r"standard|brand|theme|design system|style guide)\b",
+    re.I,
+)
+_STANDALONE_UI_SIZE = re.compile(rf"(?<![a-z0-9_./-]){_UI_SIZE}(?![a-z0-9_./-])", re.I)
 
 
 class _Clock(Protocol):
@@ -87,19 +173,25 @@ class _Clock(Protocol):
 
 
 def _conversation_reason(text: str) -> str | None:
-    """Recognize only complete sequences of social, continuation and status intents."""
+    """Recognize only complete sequences of conversational intents."""
     tail = text.strip(_CLOSING)
     reasons = set()
     while tail:
         match = _CONVERSATIONAL.match(tail)
         if match is None:
             return None
+        remainder = tail[match.end() :]
+        if match.lastgroup == "option_selection" and (
+            text.rstrip().endswith(("?", "？")) or remainder.lstrip().startswith(("?", "？"))
+        ):
+            return None
         reasons.add(match.lastgroup)
-        tail = tail[match.end() :].lstrip(_CLOSING)
+        tail = remainder.lstrip(_CLOSING)
     return next(
         (
             reason
             for reason in (
+                "option_selection",
                 "context_action",
                 "unanchored_followup",
                 "session_status",
@@ -117,17 +209,116 @@ def _has_no_indexed_topic(text: str) -> bool:
     return len(text.strip(_CLOSING)) <= 1
 
 
-def compact_pasted_query(query: str) -> str:
-    """Keep authored prompt framing outside host ``<pasted_content>`` / ``<pasted-text>`` blocks.
+def _terminal_leader(token: str) -> bool:
+    """Identify a timestamp, severity tag, or path in the first terminal column."""
+    stamp = token.lstrip("[")
+    if stamp[4:5] == stamp[7:8] == "-" and stamp[:10].replace("-", "").isdigit():
+        return True
+    if stamp[2:3] == stamp[5:6] == ":" and stamp[:8].replace(":", "").isdigit():
+        return True
+    severity = token.strip("[]:")
+    if severity in _LOG_LEVELS or (token.startswith("[") and severity.upper() in _LOG_LEVELS):
+        return True
+    return len(token) > 1 and (
+        token.startswith(("/", "./", "../", "~/", "\\\\")) or (token[0].isalpha() and token[1:3] in (":\\", ":/"))
+    )
+
+
+def _structured_paste_line(raw: str) -> bool:
+    """Find positive structural evidence in a nonempty line of pasted output."""
+    line = raw.strip()
+    if _terminal_leader(line.split(maxsplit=1)[0]) or _SHELL_PROMPT.match(line):
+        return True
+    if line.strip(_OUTER_QUOTES).rstrip().endswith(("?", "？")):
+        return False
+    if line.startswith("```") or _STRUCTURED_LINE.match(line):
+        return True
+    if raw[0].isspace() and _TRACEBACK_FRAME.match(line):
+        return True
+    expression = line.removesuffix(";")
+    if not (_CALL_START.match(expression) and expression.endswith(")")):
+        return False
+    try:
+        return isinstance(ast.parse(expression, mode="eval").body, ast.Call)
+    except SyntaxError:
+        return False
+
+
+def _has_paste_question(text: str) -> bool:
+    """Identify authored questions even when they omit terminal punctuation."""
+    return "?" in text or "？" in text or asks_without_answering(text)
+
+
+def _paste_block_size(lines: list[str], start: int, stop: int, structured: int) -> int:
+    """Count removable characters when a span meets the size and density floors."""
+    if stop - start < 10 or 3 * structured < 2 * (stop - start):
+        return 0
+    size = sum(len(line) + 1 for line in lines[start:stop]) - 1
+    return size if size >= 600 else 0
+
+
+def _structured_paste_blocks(lines: list[str]) -> Iterator[tuple[int, int, int]]:
+    """Join short continuation gaps between structured runs and yield qualifying spans."""
+    start = stop = count = 0
+    for structured, group in groupby(enumerate(lines), key=lambda row: _structured_paste_line(row[1])):
+        if not structured:
+            continue
+        run = list(group)
+        first, last = run[0][0], run[-1][0] + 1
+        gap = lines[stop:first]
+        if count:
+            separated = len(gap) > 2 or any(map(_has_paste_question, gap))
+            # Keep author framing between independently identifiable blocks.
+            if separated or _paste_block_size(lines, first, last, len(run)):
+                size = _paste_block_size(lines, start, stop, count)
+                if size:
+                    yield start, stop, size
+                if separated or size:
+                    count = 0
+        if not count:
+            start = first
+        stop = last
+        count += len(run)
+    if size := _paste_block_size(lines, start, stop, count):
+        yield start, stop, size
+
+
+def _strip_unmarked_paste_blocks(query: str) -> str | None:
+    """Return the short authored question and framing left after removing structured blocks."""
+    if not 600 <= len(query) <= RECALL_QUERY_CHARS:
+        return None
+    lines = [line for line in query.splitlines() if line.strip()]
+    kept: list[str] = []
+    cursor = removed = 0
+    for start, stop, size in _structured_paste_blocks(lines):
+        kept.extend(lines[cursor:start])
+        cursor = stop
+        removed += size
+    kept.extend(lines[cursor:])
+    authored = "\n".join(kept).strip()
+    if authored and authored[0] in _OUTER_QUOTES and authored[-1] in _OUTER_QUOTES:
+        authored = authored.strip(_OUTER_QUOTES).strip()
+    if (
+        2 <= len(authored) <= 512
+        and removed >= max(600, 3 * len(authored))
+        and not all(map(_structured_paste_line, kept))
+        and _has_paste_question(authored)
+    ):
+        return authored
+    return None
+
+
+def compact_pasted_query(query: str, *, infer_unmarked: bool = True) -> str:
+    """Keep visible authored framing outside host ``<pasted_content>`` / ``<pasted-text>`` blocks.
 
     When the whole message sits inside pasted tags, retain at most its first two
-    non-empty lines so multi-kilobyte pastes do not flood automatic retrieval.
+    non-empty lines. Untagged structured pastes may supply a short authored question
+    with framing. Callers with a separate oversized-input policy can disable inference.
     """
-    if "<" not in query:
-        return query
-    spans = tuple(iter_pasted_tags(query))
+    visible = without_private(query)[0] if "<" in query else query
+    spans = tuple(iter_pasted_tags(visible)) if "<" in visible else ()
     if not spans:
-        return query
+        return (_strip_unmarked_paste_blocks(visible) or query) if infer_unmarked else query
     outside_parts: list[str] = []
     inner_parts: list[str] = []
     depth = 0
@@ -136,24 +327,47 @@ def compact_pasted_query(query: str) -> str:
     for tag_start, tag_end, closing in spans:
         if not closing:
             if depth == 0:
-                outside_parts.append(query[outside_start:tag_start])
+                outside_parts.append(visible[outside_start:tag_start])
                 inner_start = tag_end
             depth += 1
         elif depth > 0:
             depth -= 1
             if depth == 0:
-                inner_parts.append(query[inner_start:tag_start])
+                inner_parts.append(visible[inner_start:tag_start])
                 outside_start = tag_end
     if depth == 0:
-        outside_parts.append(query[outside_start:])
+        outside_parts.append(visible[outside_start:])
     else:
-        inner_parts.append(query[inner_start:])
+        inner_parts.append(visible[inner_start:])
     outside = " ".join(part.strip() for part in outside_parts if part.strip()).strip()
     if outside:
         return outside
     lines = [line.strip() for part in inner_parts for line in part.splitlines() if line.strip()]
     summary = "\n".join(lines[:2])[:240].strip()
-    return summary or query
+    return summary or visible
+
+
+def _unbound_ui_edit(text: str, context: TrustedContext | None) -> bool:
+    """Identify a complete deictic style edit whose subject lives on the current screen."""
+    if context is not None and context.project_id is not None:
+        return False
+    if len(text) > 200 or "?" in text or "？" in text:
+        return False
+    if asks_without_answering(text) or _UI_MEMORY_CUE.search(text):
+        return False
+    edit = " ".join(text.strip(_CLOSING).split())
+    # Consume standalone measurements without letting a unit suffix hide a code identifier.
+    subject = _STANDALONE_UI_SIZE.sub(" ", edit)
+    return not (code_identifiers(subject) or hard_identifiers(subject)) and all(
+        _UI_EN_EDIT.fullmatch(clause.strip()) or _UI_ZH_EDIT.fullmatch(clause.strip())
+        for clause in _UI_CLAUSE_BREAK.split(edit)
+    )
+
+
+def _option_has_independent_topic(body: str) -> bool:
+    """Keep the selected option when the next clause needs it as its subject."""
+    topic = " ".join(body.strip(_CLOSING).split())
+    return len(topic) > 1 and _OPTION_BACK_REFERENCE.search(topic) is None and _OPTION_ELLIPSIS.fullmatch(topic) is None
 
 
 def automatic_query_topic(query: str) -> str:
@@ -169,6 +383,11 @@ def automatic_query_topic(query: str) -> str:
         if match.end() == len(query) or (boundary and boundary.end() == len(query)):
             return query
         if boundary is None:
+            break
+        if match.lastgroup == "option_selection" and (
+            _QUESTION_END.search(query, match.end(), boundary.end())
+            or not _option_has_independent_topic(query[boundary.end() :])
+        ):
             break
         topic = start = boundary.end()
     # A slash at the start denotes a host command. A path following a preamble
@@ -257,8 +476,10 @@ def automatic_recall_route(
         if command == "/" or ("/" not in command[1:] and not command[1:].startswith(".")):
             return "slash_command"
     reason = _conversation_reason(text) if text.strip(_CLOSING) else None
-    if reason in {"presence", "acknowledgment"}:
-        return "unanchored_followup" if reason == "presence" else "acknowledgment"
+    if reason in {"presence", "option_selection", "acknowledgment"} or (
+        reason is None and _unbound_ui_edit(text, context)
+    ):
+        return "acknowledgment" if reason == "acknowledgment" else "unanchored_followup"
     if reason is None or tx is None or context is None or not context.allowed_scope_ids:
         return "no_indexed_topic" if _has_no_indexed_topic(text) else None
     prior = _prior_prompt(tx, context, current_source_refs, deadline=deadline, clock=clock)

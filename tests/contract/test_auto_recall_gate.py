@@ -6,8 +6,16 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from scope_recall.core.auto_recall import automatic_query_topic, automatic_recall_skip_reason
-from scope_recall.core.recall_policy import RecallPolicy, numbered_link_conflict, numbered_links, rrf_score
+from scope_recall.adapters.clients.hermes_resident import bounded_hermes_prompt
+from scope_recall.adapters.clients.prompt_recall import extract_prompt_recall_query
+from scope_recall.core.auto_recall import automatic_query_topic, automatic_recall_skip_reason, compact_pasted_query
+from scope_recall.core.recall_policy import (
+    RecallPolicy,
+    is_memory_diagnostic_meta,
+    numbered_link_conflict,
+    numbered_links,
+    rrf_score,
+)
 from scope_recall.core.retrieval import CandidateRef, SearchContext
 
 from tests.contract.test_autonomous_context import app, task
@@ -357,6 +365,24 @@ def test_mixed_prompt_searches_its_topic_and_keeps_a_cross_session_answer(tmp_pa
         ("Thanks. .env.example is missing", ".env.example is missing"),
         ("好的。/opt/orchard 如何安装？", "好的。/opt/orchard 如何安装？"),
         ("OK, see https://board.example/t/17?a=1&b=2#Here", "see https://board.example/t/17?a=1&b=2#Here"),
+        ("选项1，顺便查一下 Orchard 端口是多少？", "顺便查一下 Orchard 端口是多少？"),
+        ("选项1，顺便问下 Orchard 端口是多少？", "顺便问下 Orchard 端口是多少？"),
+        ("Option 1, what port does Orchard listen on?", "what port does Orchard listen on?"),
+        ("Option 1, also what port does Orchard use?", "also what port does Orchard use?"),
+        ("Option 1, what was its timeout?", "Option 1, what was its timeout?"),
+        ("Option 1, what about the timeout?", "Option 1, what about the timeout?"),
+        ("Option 1, what port?", "Option 1, what port?"),
+        ("Option 1, what are the risks?", "Option 1, what are the risks?"),
+        ("Option 1, timeout?", "Option 1, timeout?"),
+        ("Option 1, what's the timeout?", "Option 1, what's the timeout?"),
+        ("Option 1, why?", "Option 1, why?"),
+        ("选项1，端口呢？", "选项1，端口呢？"),
+        ("选项1，什么端口？", "选项1，什么端口？"),
+        ("选项1，什么时候上线？", "选项1，什么时候上线？"),
+        ("选项1，怎么办？", "选项1，怎么办？"),
+        ("选项1，后者的端口呢？", "选项1，后者的端口呢？"),
+        ("方案A的成本是多少？", "方案A的成本是多少？"),
+        ("What is option 1's timeout?", "What is option 1's timeout?"),
     ],
 )
 def test_conversational_prefix_preserves_the_literal_topic(query, topic):
@@ -471,6 +497,113 @@ def test_owner_past_and_named_topic_questions_are_not_skipped(tmp_path, query):
 @pytest.mark.parametrize("query,reason", [("", "blank_prompt"), ("  ", "blank_prompt"), (" /help", "slash_command")])
 def test_input_only_skips_need_no_session(query, reason):
     assert automatic_recall_skip_reason(query) == reason
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "选项1",
+        "选项一",
+        "选项A",
+        "选1",
+        "选A",
+        "选择1",
+        "选择A",
+        "方案1",
+        "方案一",
+        "方案A",
+        "第一个",
+        "第1个",
+        "第二个",
+        "第2个",
+        "第三个",
+        "最后一个",
+        "就选1",
+        "就第一个",
+        "就选第一个吧",
+        "就选项1就行",
+        "就方案A好了",
+        "好的，选项2",
+        "Option 1",
+        "option one",
+        "option five",
+        "option third",
+        "Plan B",
+        "plan three",
+        "go with option 2",
+        "go with #1",
+        "choose 1",
+        "choose #1",
+        "pick A",
+        "pick #2",
+        "the first one",
+    ],
+)
+def test_bare_option_selections_skip_even_in_the_first_turn(query):
+    assert automatic_recall_skip_reason(query) == "unanchored_followup"
+
+
+@pytest.mark.parametrize("query", ["Option A?  ", "选项1？", "第一个？", "choose 1?", "好的，选项2？", "#1"])
+def test_option_questions_and_bare_issue_refs_remain_searchable(query):
+    assert automatic_recall_skip_reason(query) is None
+    assert automatic_query_topic(query).strip() == query.strip()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "帮我把这个按钮向左移 4 像素，颜色调浅一点",
+        "Move this button 4px left and make the color lighter",
+        "Move this button left by 1.5rem",
+        "Move this button up by 12pt",
+        "Move this button 2em up",
+        "Move this button left by 50%",
+        "Make this card 4px wider",
+        "Set this button's padding to 4px",
+        "把这个图标向右移4px",
+        "把这个图标缩小 2 像素",
+        "把这里的字体稍微放大一号，间距也拉宽一点",
+        "把字体调大一点",
+        "Make this font slightly larger and widen the spacing",
+        "make the border slightly lighter",
+        "align left; set its opacity to 50%",
+        "选中的面板居中、内边距设为 8px",
+        "把这个按钮的透明度降低一点",
+    ],
+)
+def test_local_ui_edit_only_skips_without_a_bound_project(app, query):
+    _, context = app
+    assert automatic_recall_skip_reason(query) == "unanchored_followup"
+    assert automatic_recall_skip_reason(query, context=replace(context, project_id=None)) == "unanchored_followup"
+    assert automatic_recall_skip_reason(query, context=replace(context, project_id="TEST-orchard")) is None
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "这个按钮之前用的是什么颜色？",
+        "这个按钮用的是什么颜色",
+        "Move this button 4px left?",
+        "帮我把这个按钮改成我喜欢的颜色",
+        "Move this button 4px left as we decided last time",
+        "把青鹭首页的按钮向左移 4 像素",
+        "Change the Orchard header button color",
+        "Move this button 4px left in settings_panel.py",
+        "Move this button 4px left and update TEST-SRV-00015",
+        "Move this button 4px left and export the Orchard design",
+        "把字体调大一点，顺便检查 Orchard",
+        "把字体调大一点，和之前的风格一致",
+        "把字体调大一点，符合这份规范",
+        "Make this font slightly larger and follow the brand style guide",
+        "Make the border slightly lighter; use README.md",
+        "Make the border slightly lighter in v2",
+        "Set button_primary padding to 8px",
+        "Set the color to #ff00aa",
+        "Make this font" + (" " * 200) + " slightly larger",
+    ],
+)
+def test_ui_context_with_a_question_preference_or_named_target_remains_searchable(query):
+    assert automatic_recall_skip_reason(query) is None
 
 
 @pytest.mark.parametrize("indexed", [True, False], ids=["session-index", "before-index-initialization"])
@@ -652,8 +785,6 @@ def test_unix_path_prefix_is_not_skipped_as_slash_command():
 
 
 def test_pasted_blocks_and_single_cjk_char_prompts_stay_bounded(tmp_path):
-    from scope_recall.core.auto_recall import automatic_query_topic, compact_pasted_query
-
     framed = "请帮我查 Orchard 端口是多少？\n<pasted_content>\n" + ("日志行\n" * 400) + "</pasted_content>"
     assert compact_pasted_query(framed) == "请帮我查 Orchard 端口是多少？"
     assert automatic_query_topic(framed) == "请帮我查 Orchard 端口是多少？"
@@ -662,6 +793,157 @@ def test_pasted_blocks_and_single_cjk_char_prompts_stay_bounded(tmp_path):
     assert compact_pasted_query(paste_only) == "line-one alpha\nline-two beta"
     assert automatic_recall_skip_reason("查") == "no_indexed_topic"
     assert automatic_recall_skip_reason("谁！") == "no_indexed_topic"
+
+
+@pytest.mark.parametrize("extract", [compact_pasted_query, extract_prompt_recall_query])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "12:00:00.000 INFO worker waiting for the synthetic queue to drain",
+        '  File "/srv/fixture/worker.py", line 42, in run_synthetic_queue',
+        '    {"worker": "fixture", "message": "waiting for the synthetic queue"},',
+        '    result = fetch_queue_status("waiting for the synthetic queue to drain")',
+    ],
+)
+def test_medium_structured_paste_keeps_the_last_visible_question(extract, line):
+    prefix = "\n".join([line.lstrip(), *([line] * 39)])
+    tail = "What port does Orchard listen on?"
+    query = f"{prefix}\n“{tail}”\n<private>What is the hidden sentinel?</private>"
+    assert 1000 < len(query) < 8192
+    assert extract(query) == tail
+    assert extract(f"{prefix}\n{tail}\n<private>What is the hidden sentinel?") == tail
+    private_question = f"{prefix}\n<private>{tail}</private>\nKeyError: 'missing_key'"
+    assert extract(private_question) == private_question
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        ("Use only Orchard staging.\n", "What port does it use?"),
+        ("", "For Orchard staging,\nWhat port does it use?"),
+        ("Use only Orchard staging.\n", "For the gateway,\nWhat port does it use?"),
+        ("", "GetStatus() 为什么返回空值？"),
+        ("", "2FA 为什么报错？"),
+        ("", "401 报错怎么回事？"),
+    ],
+)
+def test_unmarked_terminal_paste_keeps_all_authored_framing(before, after):
+    log = "INFO synthetic worker is waiting for the fixture queue to drain\n" * 35
+    assert compact_pasted_query(before + log + after) == before + after
+
+
+def test_multiple_structured_blocks_keep_interleaved_author_framing():
+    row = "INFO synthetic worker is waiting for the fixture queue to drain\n"
+    first = row * 6 + "job is still waiting for the synthetic queue\n" + row * 6
+    second = row.replace("INFO", "WARN") * 15
+    framing = "Use only Orchard staging."
+    question = "What port does it use?"
+    assert compact_pasted_query(f"{first}{framing}\n{second}{question}") == f"{framing}\n{question}"
+
+
+def test_unmarked_traceback_shell_and_json_pastes_are_compacted():
+    traceback = ["Traceback (most recent call last):"]
+    for line in range(40, 45):
+        traceback.extend(
+            (
+                f'  File "/srv/fixture/worker/synthetic_queue.py", line {line}, in process_batch',
+                '    fixture_queue.wait_for_status(checkpoint("waiting for the synthetic queue to drain"))',
+            )
+        )
+    traceback.append("TimeoutError: the synthetic queue never reached the requested checkpoint")
+    trace = "\n".join(traceback)
+    assert len(traceback) == 12 and 800 < len(trace) < 1000
+
+    shell = r"PS C:\fixture> Get-Content .\logs\synthetic-queue-drain-checkpoints.log"
+    json_rows = ",\n".join(f'  "fixture queue checkpoint waiting for synthetic worker {i}"' for i in range(15))
+    question = "What port does Orchard use?"
+    for block in (trace, "\n".join([shell] * 12), f"[\n{json_rows}\n]"):
+        query = f"{block}\n{question}"
+        assert compact_pasted_query(query) == question
+        assert compact_pasted_query(query, infer_unmarked=False) == query
+
+
+@pytest.mark.parametrize("extract", [compact_pasted_query, extract_prompt_recall_query, bounded_hermes_prompt])
+def test_plain_multiline_prose_is_preserved_even_with_a_short_trailing_question(extract):
+    prefix = "\n".join(["This paragraph explains why the orchard volunteers moved their benches in the garden."] * 30)
+    query = f"{prefix}\nWhat changed?"
+    assert extract(query) == query
+    private = "Visible <private>hidden sentinel</private> topic"
+    assert extract(private) == private
+
+
+def test_short_hermes_prompts_preserve_commands_and_explicit_pasted_content():
+    lookalike = "scope-<private>synthetic</private>recall pause"
+    assert compact_pasted_query(lookalike) == lookalike
+    assert bounded_hermes_prompt(lookalike) == lookalike
+    tagged = "Compare these options.\n<pasted_content>\nChoice A\nChoice B\n</pasted_content>"
+    assert bounded_hermes_prompt(tagged) == tagged
+    assert extract_prompt_recall_query(tagged) == "Compare these options."
+
+
+def test_oversized_hermes_paste_cannot_become_a_recording_command():
+    log = "INFO synthetic worker is waiting for the fixture queue to drain\n" * 150
+    query = f"<pasted_content>\n{log}</pasted_content>\nscope-recall pause"
+    bounded = bounded_hermes_prompt(query)
+    assert len(bounded) <= 8192 and bounded.strip() != "scope-recall pause"
+
+
+def test_oversized_unmarked_hermes_log_slices_cleanly_at_line_boundaries():
+    log = "INFO synthetic worker is waiting for the fixture queue to drain\n" * 150
+    question = "What port does Orchard use?"
+    bounded = bounded_hermes_prompt(f"{log}{question}")
+    assert len(bounded) <= 8192
+    assert extract_prompt_recall_query(bounded) == question
+
+
+def test_quoted_prose_lines_are_not_mistaken_for_json_arrays():
+    dialogue = "\n".join(
+        f'"Volunteer note {idx} explains why the orchard benches moved near the east gate."' for idx in range(15)
+    )
+    query = f"{dialogue}\nWhat changed?"
+    assert compact_pasted_query(query) == query
+
+
+@pytest.mark.parametrize("query", ["这个报错怎么修？", "Why did this fail?"])
+def test_generic_question_after_a_terminal_paste_uses_only_current_task_context(app, query):
+    core, context = app
+    log = ("INFO waiting for the synthetic queue to finish draining all work items\n" * 40) + query
+    assert automatic_query_topic(log) == query
+    packet = core.recall_packet(context, recall_request(query=log))
+    assert not packet["items"], packet
+    assert "auto_recall_skipped:unanchored_followup" in packet["gaps"], packet
+
+
+def test_terminal_question_mark_and_plain_question_are_distinct():
+    log = "INFO waiting for the synthetic queue to finish draining all work items\n" * 40
+    terminal_output = log + "WARN: Is the synthetic worker ready?"
+    assert compact_pasted_query(log) == log
+    assert compact_pasted_query(terminal_output) == terminal_output
+    assert compact_pasted_query(log + "Orchard 的监听端口是多少") == "Orchard 的监听端口是多少"
+
+
+@pytest.mark.parametrize("term", ["重排分", "跨话题乱召回", "漏召回", "误召回", "召回噪音", "注入条数"])
+def test_recall_diagnostic_symptoms_require_an_unrelated_query(term):
+    report = f"关于 Orchard 端口这题，我核对过刚才的结果，存在{term}问题。"
+    assert is_memory_diagnostic_meta(report, query="Orchard 的端口是多少？")
+    assert not is_memory_diagnostic_meta(report, query=f"为什么会出现{term}？")
+
+
+@pytest.mark.parametrize(
+    "fact,meta_query",
+    [
+        ("召回后端部署到 Orchard，监听端口为 8080。", "召回后端为什么超时？"),
+        (
+            "The recall backend is deployed on Orchard and listens on port 8080.",
+            "How is the recall backend configured?",
+        ),
+    ],
+)
+def test_recall_backend_deployment_is_domain_evidence_and_meta_queries_stay_allowed(fact, meta_query):
+    assert not is_memory_diagnostic_meta(fact, query="Orchard 的端口是多少？")
+    diagnostic = f"这轮自动召回门控日志显示：{fact}"
+    assert is_memory_diagnostic_meta(diagnostic, query="Orchard 的端口是多少？")
+    assert not is_memory_diagnostic_meta(diagnostic, query=meta_query)
 
 
 def test_structural_code_identifiers_and_plateau_smoothing():

@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
+from scope_recall.adapters.clients.prompt_recall import extract_prompt_recall_query
 from scope_recall.contracts import InstanceBinding, TrustedContext, TrustedSourcePrincipal
 from scope_recall.core import CoreConfig, MemoryCore, capture_inbox, capture_staging
 from scope_recall.core.deadline import RequestDeadline, using_request_deadline
@@ -21,7 +22,12 @@ from scope_recall.core.evidence_support import using_support
 from scope_recall.core.recall_gatekeeper import is_clue_applicability
 from scope_recall.core.semantic_proposals import prepare_support
 
-from tests.recall_bench.compare_modes import MODEL_DIR, hook_fallbacks_pass, local_gatekeeper, timed_hook_fallbacks
+from tests.recall_bench.compare_modes import (
+    default_model_dir,
+    hook_fallbacks_pass,
+    local_gatekeeper,
+    timed_hook_fallbacks,
+)
 from tests.v11_support import recall_request, source_event
 
 SCOPE = "TEST-shared-recall"
@@ -192,9 +198,10 @@ def case(request, tmp_path):
     """Use a fresh store for each mode and reuse the real model's process-local session."""
     gatekeeper = None
     if request.param == "onnx":
-        if not MODEL_DIR.is_dir():
+        model_dir = default_model_dir()
+        if model_dir is None or not model_dir.is_dir():
             pytest.skip("the read-only hs-rerank-1 model directory is absent")
-        gatekeeper = local_gatekeeper(MODEL_DIR)
+        gatekeeper = local_gatekeeper(model_dir)
     store = _RecallCase(tmp_path / "TEST-store", gatekeeper)
     try:
         yield store
@@ -358,6 +365,100 @@ def test_assistant_suggestion_precedes_the_bare_question(case):
     first = items[0]
     assert not is_clue_applicability(first["applicability"]), items
     assert (first["kind"], first["origin"], first["content"]) == ("event", "assistant_visible", suggestion), items
+
+
+def test_medium_terminal_paste_recalls_the_tail_question(case):
+    """Retrieve a port answer even when terminal noise fills the model's query window."""
+    answer = "Orchard listens on port 8080."
+    question = "What port does Orchard listen on?"
+    case.add("orchard-setup", question)
+    case.add("orchard-setup", answer, role="user")
+    log = "\n".join(
+        f"12:00:{i:02d}.000 INFO Dune fixture worker is polling the synthetic queue for batch {i}" for i in range(45)
+    )
+    prompt = f"{log}\n{question}"
+    assert 3000 < len(prompt) < 8192
+    for query in (prompt, extract_prompt_recall_query(prompt)):
+        packet = case.package("port-reader", query)
+        assert answer in case.bodies(packet)[:3], packet
+    if gatekeeper := case.core.gatekeeper:
+        assert gatekeeper.verdicts["local_onnx"] > 0
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "好的，选项2",
+        "go with option 2",
+        "帮我把这个按钮向左移 4 像素，颜色调浅一点",
+        "Move this button 4px left and make the color lighter",
+    ],
+)
+def test_local_edits_and_selections_do_not_search_older_sessions(case, query):
+    """The first turn skips ambient retrieval even when older words match exactly."""
+    case.add("old-discussion", f"{query}，这就是 Dune 原型的变更清单。")
+    packet = case.package("unbound-reader", query)
+    assert not packet["items"]
+    assert "auto_recall_skipped:unanchored_followup" in packet["gaps"]
+
+
+def _assert_original_port_answer_survives_diagnostic(case, *, answer_role):
+    """Check both delivery of the original answer and total exclusion of the later echo."""
+    answer = "Orchard listens on port 8080."
+    question = "What port does Orchard listen on?"
+    case.add("orchard-configuration", question, day=18)
+    original = case.add("orchard-configuration", answer, role=answer_role, day=18)
+    case.add("recall-replay", "Review the recall gate diagnostics for the last replay.")
+    echo = case.add(
+        "recall-replay",
+        f"Recall gate diagnostics for “{question}” The reranker score did not reach the cutoff. "
+        "Backend local_onnx reported gate_decided_empty.",
+        role="assistant",
+    )
+
+    packet = case.package("port-reader", question)
+    assert answer in case.bodies(packet)[:3], packet
+    assert original.ref in {item["ref"] for item in packet["items"][:3]}, packet
+    assert echo.ref not in {item["ref"] for item in packet["items"]}, packet
+
+
+def test_recall_diagnostic_reply_cannot_displace_an_original_answer(case):
+    """Exclude a diagnostic echo of a verified user's original answer in every mode."""
+    _assert_original_port_answer_survives_diagnostic(case, answer_role="user")
+
+
+@pytest.mark.parametrize("case", ["onnx"], indirect=True)
+def test_recall_diagnostic_reply_cannot_displace_an_original_assistant_answer(case):
+    """With model scoring, distinguish the original assistant answer from its diagnostic echo."""
+    _assert_original_port_answer_survives_diagnostic(case, answer_role="assistant")
+    assert case.core.gatekeeper.verdicts["local_onnx"] > 0
+
+
+def test_two_server_recall_excludes_diagnostic_that_repeats_server_identifiers(case):
+    """A diagnostic cannot qualify for delivery by repeating the server identifiers."""
+    build = case.add(
+        "build-server",
+        "我核对过这两台服务器的分工。TEST-SRV-00015 是构建服务器，专门负责应用构建和打包。",
+        day=18,
+    )
+    archive = case.add(
+        "archive-server",
+        "我核对过这两台服务器的分工。和 TEST-SRV-00015 配对的是 198.51.100.26，专门负责备份归档。",
+        day=18,
+    )
+    echo = case.add(
+        "recall-review",
+        "复盘刚才的自动召回。用户问的是 TEST-SRV-00015 和 198.51.100.26 这两台服务器的分工。"
+        "前排裸召回确实命中了两个服务器标识，但只命中了重复转述。重排分没有达到 0.75 白名单线。"
+        "这轮有漏召回和跨话题乱召回，注入条数也不能用来判断服务器用途是否答对。"
+        "检查时要分别对照构建打包和备份归档两条原始记录，再核对重排前后的顺序。",
+        role="assistant",
+    )
+
+    packet = case.package("server-reader", "TEST-SRV-00015 和它配对的那台服务器分别负责什么？")
+    refs = [item["ref"] for item in packet["items"]]
+    assert {build.ref, archive.ref} <= set(refs[:3]), packet
+    assert echo.ref not in refs, packet
 
 
 _BACKGROUND_EVENTS = (

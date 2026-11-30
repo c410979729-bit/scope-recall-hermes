@@ -71,6 +71,9 @@ class _FakeSocket:
     def settimeout(self, _timeout: float | None) -> None:
         return None
 
+    def setsockopt(self, *_args, **_kwargs) -> None:
+        return None
+
     def close(self) -> None:
         return None
 
@@ -778,13 +781,18 @@ def _seed_remote_alpha_claim(tmp_path: Path, token_sha: str):
 def test_remote_unmapped_cwd_stays_unverified_and_cannot_claim_other_project(tmp_path: Path):
     """Unmapped remote cwds stay unverified and cannot claim sibling project records."""
     from scope_recall.adapters.clients.handler import CodexHookHandler
-    from scope_recall.core.background_context import claim_project_matches
+    from scope_recall.core.background_context import claim_project_filter, claim_project_matches
     from scope_recall.core.management import MemoryManagement
     from scope_recall.core.restore import InstallationMaintenance
 
     token_sha = hashlib.sha256(b"p15-token").hexdigest()
     home, remote_cfg, audience, core, claim = _seed_remote_alpha_claim(tmp_path, token_sha)
     unbound_cfg = remote_server.load_server_config(home, "claude-code")
+
+    def matches_verified_root(tx, context: TrustedContext) -> bool:
+        where, params = claim_project_filter(context, revision=claim.revision, allow_same_root=True)
+        cursor = tx._check().execute(f"SELECT 1 FROM claims c WHERE c.claim_id=? AND {where}", (claim.ref, *params))
+        return cursor.fetchone() is not None
 
     # Unbound remote server config marks self-reported cwd as unverified and blocks unpinned project claims.
     hook = CodexHookHandler.from_home(str(home), "claude-code", remote_paths=True)
@@ -794,6 +802,7 @@ def test_remote_unmapped_cwd_stays_unverified_and_cannot_claim_other_project(tmp
         assert unbound_reader.project_identity == "unverified"
         with core.storage.read(unbound_reader) as tx:
             assert not claim_project_matches(tx, unbound_reader, claim.ref, claim.revision)
+            assert not matches_verified_root(tx, unbound_reader)
     finally:
         hook.close()
 
@@ -840,8 +849,10 @@ def test_remote_unmapped_cwd_stays_unverified_and_cannot_claim_other_project(tmp
         hook_bound.bind_project_root({"cwd": "C:/TEST/repo-alpha"}, audience)
         verified_ctx = hook_bound.context(audience, "S-other-alpha", "human_direct")
         assert verified_ctx.project_identity == "remote"
+        assert verified_ctx.project_id is None
         with core.storage.read(verified_ctx) as tx:
-            assert claim_project_matches(tx, verified_ctx, claim.ref, claim.revision)
+            assert not claim_project_matches(tx, verified_ctx, claim.ref, claim.revision)
+            assert matches_verified_root(tx, verified_ctx)
 
         hook_bound.bind_project_root({"cwd": "C:/TEST/repo-alpha/sub"}, audience)
         assert hook_bound.context(audience, "S-sub-alpha", "human_direct").project_identity == "remote"
@@ -851,6 +862,7 @@ def test_remote_unmapped_cwd_stays_unverified_and_cannot_claim_other_project(tmp
         assert fake_ctx.project_identity == "unverified"
         with core.storage.read(fake_ctx) as tx:
             assert not claim_project_matches(tx, fake_ctx, claim.ref, claim.revision)
+            assert not matches_verified_root(tx, fake_ctx)
     finally:
         hook_bound.close()
     gamma = remote_server.private_check(
@@ -1285,6 +1297,9 @@ def test_hook_endpoint_rerank_prebody_auth_size_timeout_proof_and_slots(tmp_path
 
         def settimeout(self, timeout: float | None) -> None:
             self.timeouts.append(timeout)
+
+        def setsockopt(self, *_args, **_kwargs) -> None:
+            return None
 
         def close(self) -> None:
             return None

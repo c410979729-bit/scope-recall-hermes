@@ -288,8 +288,9 @@ def test_padded_third_party_quote_cannot_confirm_a_human_candidate(store):
 )
 def test_entity_judge_checks_the_live_lease_after_preparation(store, monkeypatch, lease, elapsed, queued_for, seconds):
     core, ctx = store
-    source = _capture(core, ctx, "TEST-Project Color blue.")
-    claim = _claim(source, entity_names=["TEST-Project"])
+    # A grounded alias gives the otherwise unique entity a candidate to judge.
+    source = _capture(core, ctx, "TEST-Project (TEST-Colorwheel) Color blue.")
+    claim = _claim(source, entity_names=["TEST-Colorwheel"])
     with core.storage.write(ctx) as tx:
         tx.claims.append(
             SCOPE, claim, Qualification("active", "direct_report", "TEST_fact"), recorded_at=core.clock.utc_now()

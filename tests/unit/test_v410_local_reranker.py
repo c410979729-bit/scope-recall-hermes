@@ -12,6 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -92,6 +93,10 @@ def test_download_uses_mirror_and_publishes_verified_parts(tmp_path, monkeypatch
         return io.BytesIO(data)
 
     def replace_part(source, destination):
+        # os.replace also serves background work outside the model cache.
+        if not Path(destination).is_relative_to(target):
+            replace(source, destination)
+            return
         assert source.suffix == ".part"
         assert source.parent == destination.parent
         published.append(destination.relative_to(target).as_posix())

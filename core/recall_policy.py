@@ -1082,16 +1082,31 @@ def is_deferral_stub(text: str) -> bool:
     return _DEFERRAL_STUB.search(stripped) is not None
 
 
+_RECALL_DIAGNOSTIC_TERMS = (
+    r"裸召回|跨话题乱召回|重排分|漏召回|误召回|召回噪音|注入条数|"
+    r"召回(?:门控|诊断|体检|自测|复盘)|复盘(?:刚才|上轮|这一轮)(?:的)?(?:自动)?召回|"
+    r"重排(?:模型)?(?:的)?(?:打分|评分|分数|得分)|0\.75\s*(?:白名单(?:线|阈值)|whitelist (?:cutoff|threshold|line))|"
+    r"\b(?:recall (?:gate|diagnostics?|postmortem|self[- ]test)|raw recall|"
+    r"rerank(?:er|ing)? (?:model )?(?:scores?|scoring))\b|"
+    r"(?<![a-z0-9_])(?:clue_fallback|gate_decided_empty|hs-rerank-1)(?![a-z0-9_])"
+)
+_RECALL_DIAGNOSTIC_METRIC_TERMS = r"召回率|召回后端|\brecall backend\b"
+_RECALL_DIAGNOSTIC_METRIC = re.compile(_RECALL_DIAGNOSTIC_METRIC_TERMS, re.I)
+_RECALL_DIAGNOSTIC_CONTEXT = re.compile(
+    r"自动召回|记忆召回|门控|重排|白名单|scope[-_\s]?recall|\b(?:rerank(?:er|ing)?|gatekeeper)\b",
+    re.I,
+)
 _MEMORY_META_QUERY = re.compile(
     r"(?:scope[-_\s]?recall|recall\.sqlite3|memory\.sqlite3|记忆库|共享库|自动召回|记忆召回|"
-    r"召回率|召回情况|记忆污染|乱召回|盲测|目录线索|出题测试)",
+    r"召回情况|记忆污染|乱召回|盲测|目录线索|出题测试|重排模型|\brerank(?:er|ing) model\b|"
+    rf"(?<![a-z0-9_])local_onnx(?![a-z0-9_])|{_RECALL_DIAGNOSTIC_TERMS}|{_RECALL_DIAGNOSTIC_METRIC_TERMS})",
     re.I,
 )
 _MEMORY_META_BODY = re.compile(
     r"(?:(?:scope[-_\s]?recall|recall\.sqlite3|memory\.sqlite3)[\s\S]{0,160}"
     r"(?:自动召回|记忆召回|召回|目录线索|盲测|自动塞进|自动发给|找对了话题|展开的原始记录|找到了这些)"
     r"|(?:那轮自动召回|在刚才的实测预检中|真实\s*Agent\s*出题问答测试|合成回归测试|"
-    r"偏好背景查询每轮|打包好最新轮子|盲测\s*Agent\s*问答联考))",
+    rf"偏好背景查询每轮|打包好最新轮子|盲测\s*Agent\s*问答联考)|{_RECALL_DIAGNOSTIC_TERMS})",
     re.I,
 )
 
@@ -1100,7 +1115,9 @@ def is_memory_diagnostic_meta(text: str, *, query: str) -> bool:
     """Whether an assistant reply is diagnosing memory-recall mechanics while the query asks a domain question."""
     if not text or _MEMORY_META_QUERY.search(query) is not None:
         return False
-    return _MEMORY_META_BODY.search(text) is not None
+    return _MEMORY_META_BODY.search(text) is not None or (
+        _RECALL_DIAGNOSTIC_METRIC.search(text) is not None and _RECALL_DIAGNOSTIC_CONTEXT.search(text) is not None
+    )
 
 
 def meaningful_query_terms(query: str) -> tuple[str, ...]:

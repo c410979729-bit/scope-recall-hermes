@@ -376,18 +376,21 @@ def _ephemeral_auto_event(
         and remaining > 0
     ):
         return False
+    if (
+        obj.origin == "assistant_visible"
+        and is_memory_diagnostic_meta(obj.content, query=question)
+        and not _is_same_session_candidate(tx, obj, context)
+    ):
+        return True
     q_codes = code_identifiers(question)
     non_dialog = obj.origin in {"tool_observation", "host_generated", "origin_unknown", "memory_reinjection"}
     if q_codes and q_codes.issubset(code_identifiers(obj.content)) and (not non_dialog or len(q_codes) >= 2):
         return False
-    if (
-        non_dialog or (obj.origin == "assistant_visible" and is_memory_diagnostic_meta(obj.content, query=question))
-    ) and not _is_same_session_candidate(tx, obj, context):
+    if non_dialog and not _is_same_session_candidate(tx, obj, context):
         return True
-    if context.time is not None:
-        return False
-    checker = getattr(storage_reader, "consolidated_ungrounded_event", None)
-    if not callable(checker):
+    if context.time is not None or not callable(
+        checker := getattr(storage_reader, "consolidated_ungrounded_event", None)
+    ):
         return False
     freqs, corpus_size = _corpus_term_stats(tx, question, remaining=remaining)
     if freqs is None:

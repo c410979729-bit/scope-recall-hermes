@@ -1,5 +1,19 @@
 # Changelog
 
+## [4.1.1.dev1]
+
+- **Recall relevance and evidence.** Automatic recall applies stricter relevance checks before delivery. Multi-step recall
+  scores intermediate evidence against the question, and retrieval benchmarks compare the results across recall modes.
+- **Automatic prompts.** Recall skips standalone selections and unbound local interface edits. Questions about selected
+  options retain their context, and structured pastes retain the author's questions and surrounding instructions.
+- **Diagnostic echoes and Hermes prompts.** Automatic recall excludes cross-session diagnostic replies for unrelated
+  questions even when they repeat exact identifiers. Hermes preserves prompts through recording-command recognition and keeps
+  pasted content intact for explicit recall within the input limit.
+- **Speaker and task isolation.** Claim and task recall distinguish verified speakers and project context. Unpinned
+  claims from earlier sessions no longer carry over solely because both sessions share a directory.
+- **Host and package checks.** The Hermes interface inventory excludes private helper classes. The package-upgrade test
+  checks that helper paths resolving inside the target environment are refused before installation.
+
 ## [4.1.0]
 
 - **Unified recall and local reranking.** Lexical matches, structured claims and vector results pass through the same

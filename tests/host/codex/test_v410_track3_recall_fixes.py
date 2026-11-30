@@ -160,29 +160,29 @@ def test_session_start_deduplicates_real_instruction_files_and_fences_unverified
         instr_file = native_home / "AGENTS.md"
     else:
         home = claude_home
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
         instr_file = project / "CLAUDE.md"
-
-    instr_file.write_text("# Rules\n- Never rewrite pushed Git tags in shared repositories.\n", encoding="utf-8")
-    old = time.time() - 120
-    os.utime(instr_file, (old, old))
 
     hook = CodexHookHandler.from_home(str(home), host)
     try:
         audience = hook.audience_of({"cwd": str(project)})
         hook.bind_project_root({"cwd": str(project)}, audience)
         writer_ctx = hook.context(audience, "TEST-seed-session", "human_direct")
+        assert writer_ctx.project_id is None and writer_ctx.project_root is not None
 
+        rule = "Shared repositories must preserve pushed Git tags."
         echo_claim = _seed_claim(
             hook.core,
             writer_ctx,
             capture_scope,
-            "Never rewrite pushed Git tags in shared repositories.",
+            rule,
             key=f"TEST-echo-{host}",
-            value="pushed Git tags in shared repositories",
-            subject="shared repositories",
-            predicate="never rewrite",
+            value="pushed Git tags.",
+            subject="Shared repositories",
+            predicate="must preserve",
             kind="constraint",
             statement_kind="assertion",
+            valid_from=None,
         )
         keep_claim = _seed_claim(
             hook.core,
@@ -195,25 +195,51 @@ def test_session_start_deduplicates_real_instruction_files_and_fences_unverified
             predicate="port",
             kind="decision",
         )
+        unpinned = _seed_claim(
+            hook.core,
+            writer_ctx,
+            capture_scope,
+            "Orchard staging worker listens on port 9481.",
+            key=f"TEST-unpinned-{host}",
+            value="9481",
+            subject="Orchard staging worker",
+            predicate="port",
+            kind="decision",
+        )
         owner = MemoryManagement(
             hook.core, InstallationMaintenance(replace(writer_ctx, allowed_scope_ids=writer_ctx.binding.scope_ids))
         )
-        owner.importance(echo_claim.ref, expected_revision=echo_claim.revision, importance=5)
-        owner.importance(keep_claim.ref, expected_revision=keep_claim.revision, importance=4)
+        owner.importance(echo_claim.ref, expected_revision=echo_claim.revision, importance=5, pinned=True)
+        owner.importance(keep_claim.ref, expected_revision=keep_claim.revision, importance=4, pinned=True)
+        owner.importance(unpinned.ref, expected_revision=unpinned.revision, importance=5, pinned=False)
         with hook.core.storage.write(writer_ctx) as tx:
             rebuild_scope(tx, capture_scope, hook.core.clock.utc_now())
 
-        reply = hook.handle_payload(
-            {
-                "hook_event_name": "SessionStart",
-                "session_id": "TEST-live-start",
-                "cwd": str(project),
-                "source": "startup",
-            }
-        )
-        text = reply["hookSpecificOutput"]["additionalContext"]
+        def session_start(session_id: str) -> str:
+            """Read a fresh session's opening context for the same unbound directory."""
+            reply = hook.handle_payload(
+                {
+                    "hook_event_name": "SessionStart",
+                    "session_id": session_id,
+                    "cwd": str(project),
+                    "source": "startup",
+                }
+            )
+            return reply["hookSpecificOutput"]["additionalContext"]
+
+        without_instructions = session_start("TEST-no-instructions-start")
+        assert echo_claim.ref in without_instructions and "pushed Git tags" in without_instructions
+        assert keep_claim.ref in without_instructions and "9480" in without_instructions
+        assert unpinned.ref not in without_instructions and "9481" not in without_instructions
+
+        # Plain bullet text matches the pinned claim's exact normalized statement under host_memory_duplicate.
+        instr_file.write_text(f"- {rule}\n", encoding="utf-8")
+        old = time.time() - 120
+        os.utime(instr_file, (old, old))
+        text = session_start("TEST-live-start")
         assert keep_claim.ref in text and "9480" in text
         assert echo_claim.ref not in text and "pushed Git tags" not in text
+        assert unpinned.ref not in text and "9481" not in text
 
         # Unverified cwd must never read project CLAUDE.md/AGENTS.md.
         monkeypatch.setattr(

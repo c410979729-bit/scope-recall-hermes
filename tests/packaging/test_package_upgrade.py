@@ -215,7 +215,8 @@ def test_external_helper_under_a_directory_alias_replaces_the_package(target, tm
 def test_helper_alias_into_the_target_is_still_refused(target, tmp_path, capsys):
     python, wheel, uv = target
     inside = python.parent / uv.name
-    shutil.copy2(uv, inside)
+    # Containment is checked before execution and only requires a regular file.
+    inside.touch()
     alias = _directory_alias(tmp_path / "inside-helper-alias", python.parent)
     backup = tmp_path / "inside-backup"
     before = upgrade._installed(python)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import types
+from contextlib import closing
 from datetime import timedelta, timezone
 
 import pytest
@@ -71,6 +72,16 @@ def test_prefetch_removes_inline_private_from_query_and_recent_context(adapter):
     assert seen
     assert "TEST secret sentinel" not in seen[0].query
     assert "TEST secret sentinel" not in repr(seen[0].trusted_context.recent_messages)
+
+
+@pytest.mark.parametrize("private_text", ["synthetic", "x" * 8192], ids=["short", "oversized"])
+def test_prefetch_does_not_synthesize_a_recording_command_from_private_markup(adapter, private_text):
+    provider, _clock = adapter
+    session_id = "TEST-session-1"
+    context = provider._require_identity().trusted_context(session_id=session_id)
+    reply = provider.prefetch(f"scope-<private>{private_text}</private>recall pause", session_id=session_id)
+    assert "recording mode" not in reply.casefold()
+    assert provider._require_core().private_mode(context) is None
 
 
 def test_prefetch_returns_canonical_render_text_once(adapter, initialize_kwargs):
@@ -382,11 +393,18 @@ def test_prefetch_respects_host_memory_snapshot(adapter, hermes_home):
     started = time.time() - 5
     os.utime(hermes_home / "config.yaml", (started - 5, started - 5))
     os.utime(memory, (started - 5, started - 5))
-    with sqlite3.connect(hermes_home / "state.db") as db:
+    with closing(sqlite3.connect(hermes_home / "state.db")) as db, db:
         db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL NOT NULL)")
-        db.execute("INSERT INTO sessions VALUES (?,?)", ("TEST-session-1", started))
-    provider.on_turn_start(1, "TEST observatory palette", turn_id="TEST-host-turn-1")
-    assert sentence not in provider.prefetch("TEST observatory palette")
+        db.executemany("INSERT INTO sessions VALUES (?,?)", ((f"TEST-session-{turn}", started) for turn in range(1, 6)))
+
+    def prefetch_turn(turn: int) -> str:
+        """Use an independent session so previous injections cannot hide the snapshot's effect."""
+        session_id = f"TEST-session-{turn}"
+        query = "TEST observatory palette"
+        provider.on_turn_start(turn, query, session_id=session_id, turn_id=f"TEST-host-turn-{turn}")
+        return provider.prefetch(query, session_id=session_id)
+
+    assert sentence not in prefetch_turn(1)
     assert core.recall_diagnostics.flush()
     logs = core.recall_diagnostics.store.list()
     assert any(
@@ -395,11 +413,9 @@ def test_prefetch_respects_host_memory_snapshot(adapter, hermes_home):
         for item in row.get("items", [])
     )
     os.utime(memory, (started + 1, started + 1))
-    provider.on_turn_start(2, "TEST observatory palette", turn_id="TEST-host-turn-2")
-    assert sentence in provider.prefetch("TEST observatory palette")
+    assert sentence in prefetch_turn(2)
     memory.unlink()
-    provider.on_turn_start(3, "TEST observatory palette", turn_id="TEST-host-turn-3")
-    assert sentence in provider.prefetch("TEST observatory palette")
+    assert sentence in prefetch_turn(3)
     memory.write_text("- " + sentence + "\n", encoding="utf-8")
     os.utime(memory, (started - 5, started - 5))
     for turn, value in ((4, "false"), (5, "null")):
@@ -407,8 +423,7 @@ def test_prefetch_respects_host_memory_snapshot(adapter, hermes_home):
             f"memory:\n  memory_enabled: {value}\n  user_profile_enabled: false\n", encoding="utf-8"
         )
         os.utime(hermes_home / "config.yaml", (started - 5, started - 5))
-        provider.on_turn_start(turn, "TEST observatory palette", turn_id=f"TEST-host-turn-{turn}")
-        assert sentence in provider.prefetch("TEST observatory palette")
+        assert sentence in prefetch_turn(turn)
 
 
 def test_prefetch_falls_back_when_optional_host_read_fails(adapter, monkeypatch):

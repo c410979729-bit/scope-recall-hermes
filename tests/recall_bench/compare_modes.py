@@ -16,8 +16,22 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-MODEL_DIR = Path(r"F:\ScopeRecall\models\hs-rerank-1")
+from scope_recall.runtime.local_reranker import LocalRerankerError, resolve_shared_model_dir
+
 MODES = ("none", "off", "onnx", "onnx_timed")
+
+
+def default_model_dir() -> Path | None:
+    """Resolve the local ONNX reranker directory on demand without probing host paths at import time."""
+    override = os.environ.get("SCOPE_RECALL_BENCH_MODEL_DIR")
+    if override:
+        return Path(override)
+    try:
+        return resolve_shared_model_dir()
+    except (LocalRerankerError, OSError, ValueError):
+        return None
+
+
 HOOK_SECONDS = 1.8
 QUALITY_SECONDS = 15.0
 LOCAL_THRESHOLD = 0.75
@@ -309,19 +323,22 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--split", choices=("dev", "heldout"), default="dev")
     parser.add_argument("--modes", default="none,onnx", help=f"comma-separated choices: {', '.join(MODES)}")
-    parser.add_argument("--model-dir", type=Path, default=MODEL_DIR)
+    parser.add_argument("--model-dir", type=Path, default=None)
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
     modes = tuple(part.strip() for part in args.modes.split(","))
     if len(set(modes)) != len(modes) or any(mode not in MODES for mode in modes):
         parser.error("--modes requires distinct mode names from the listed choices")
+    model_dir = args.model_dir if args.model_dir is not None else default_model_dir()
+    if model_dir is None:
+        parser.error("--model-dir is required when the shared model directory cannot be resolved")
 
     # The existing standalone benchmark binds scope_recall to its own checkout.
     import recall_bench as bench
 
     if args.json_out and bench.is_baseline(args.json_out):
         parser.error("--json-out cannot overwrite baseline.json")
-    result = _collect(bench, modes, args.split, args.model_dir)
+    result = _collect(bench, modes, args.split, model_dir)
     if args.json_out:
         args.json_out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     comparable = result["baseline"]["comparable"]

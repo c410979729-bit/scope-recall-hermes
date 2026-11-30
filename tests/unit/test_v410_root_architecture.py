@@ -1013,6 +1013,41 @@ def test_colloquial_comma_rename_passes_alias_proof_without_allowing_negated_ren
     assert is_deferral_stub("正在检查配置，发现端口冲突") is False
 
 
+@pytest.mark.parametrize(
+    "reply,diagnostic_query",
+    [
+        ("复盘刚才召回，前排裸召回里混入了旧回答。", "刚才的裸召回结果怎么样？"),
+        ("重排模型打分没有超过 0.75 白名单线。", "重排模型是怎么打分的？"),
+        ("The recall gate reported `gate_decided_empty` after reranker scoring.", "How does the recall gate work?"),
+        ("The report ends with `local_onnx` and `clue_fallback`.", "What does clue_fallback mean?"),
+        ("The recall self-test used hs-rerank-1.", "What does hs-rerank-1 score?"),
+    ],
+)
+def test_recall_diagnostics_stay_searchable_for_explicit_diagnostic_questions(reply, diagnostic_query):
+    """A long diagnostic reply stays out of retrieval for business questions."""
+    from scope_recall.core.recall_policy import is_memory_diagnostic_meta
+
+    reply = "Orchard 监听在 8080 端口。 " * 12 + reply
+    assert is_memory_diagnostic_meta(reply, query="Orchard 监听在什么端口？")
+    assert not is_memory_diagnostic_meta(reply, query=diagnostic_query)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "我建议先把缓存过期时间改到10分钟",
+        "Orchard 监听在 8080 端口",
+        "Orchard uses ONNX for image scoring.",
+        "The Orchard image job uses local_onnx to score plant images.",
+    ],
+)
+def test_ordinary_assistant_answers_are_not_recall_diagnostics(reply):
+    """Application advice and unrelated model usage remain business evidence."""
+    from scope_recall.core.recall_policy import is_memory_diagnostic_meta
+
+    assert not is_memory_diagnostic_meta(reply, query="What did we decide about Orchard?")
+
+
 def test_ambient_auto_recall_blocks_tool_dumps_meta_echoes_and_unmatched_conditions(app):
     """Cross-session tool dumps, meta replies, and unmatched conditions stay out of auto recall."""
     from scope_recall.core.recall import _is_bare_prompt

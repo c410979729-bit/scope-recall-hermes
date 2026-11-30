@@ -176,7 +176,7 @@ def interface_definitions(repo: Path = ROOT) -> dict[str, list[str]]:
     methods = set()
     for name in ("provider.py", "tool_surface.py", "protocol.py"):
         for node in syntax(repo / "adapters/hermes" / name).body:
-            if isinstance(node, ast.ClassDef):
+            if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
                 methods.update(
                     child.name
                     for child in node.body
