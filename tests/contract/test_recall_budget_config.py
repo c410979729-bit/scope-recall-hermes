@@ -343,7 +343,8 @@ def test_hermes_explicit_tool_uses_eight_second_ceiling(tmp_path):
         agent_workspace="TEST-hermes-budget-workspace",
         test_mode=True,
     )
-    provider = ScopeRecallHermesAdapter(core=real_core, clock=FixedClock())
+    fixed_clock = FixedClock()
+    provider = ScopeRecallHermesAdapter(core=real_core, clock=fixed_clock)
     provider.initialize(
         "TEST-hermes-budget-session",
         hermes_home=str(home),
@@ -358,13 +359,13 @@ def test_hermes_explicit_tool_uses_eight_second_ceiling(tmp_path):
 
     class ProbeCore:
         config = real_core.config
-        clock = real_core.clock
+        clock = fixed_clock
 
         def memory_epoch(self, context):
             # The adapter reads the epoch back after compiling a packet so a
             # mutation racing the read-only compiler cannot hand a host a stale
             # result. A stub without it skipped that guard entirely and the
-            # explicit five-second ceiling below was never actually exercised.
+            # explicit eight-second ceiling below was never actually exercised.
             return 0
 
         def recall_packet(self, context, request, **kwargs):

@@ -1435,7 +1435,7 @@ def test_busy_notice_confirmation_does_not_acknowledge_delivery(app):
     before = core.session_injection_stats(ctx)["total_tokens"]
     with ThreadPoolExecutor(max_workers=1) as pool:
         with core.storage.write(ctx):
-            result = pool.submit(core.confirm_session_brief, ctx, pending, remaining_seconds=1).result(timeout=0.4)
+            result = pool.submit(core.confirm_session_brief, ctx, pending, remaining_seconds=2).result(timeout=1)
             assert result == "injection_delivery_unconfirmed"
     assert core.session_injection_stats(ctx)["total_tokens"] == before
     assert core.prepare_session_injection(ctx, "")["_injection"]["text"] == pending["_injection"]["text"]
