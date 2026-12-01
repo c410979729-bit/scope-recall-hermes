@@ -1,5 +1,10 @@
 # Changelog
 
+## [4.1.2.dev0]
+
+- **Repository documentation.** Expanded the repository homepage with an architecture overview, host capability matrix,
+  and a Chinese README (`README.zh-CN.md`).
+
 ## [4.1.1]
 
 Builds on the 4.1.0 unified recall pipeline, optional local ONNX reranking (`hs-rerank-1`), capture lock staging, and 4.0.7 host and store fixes (detailed under `[4.1.0]` and `[4.0.7]` below).
