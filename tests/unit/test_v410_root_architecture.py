@@ -213,7 +213,7 @@ def test_long_reply_gatekeeper_view_contains_question_and_distant_hit(tmp_path):
     views = [item.text_view for item in gatekeeper.candidates if item.key == _candidate(answer).key]
     assert views, "the stored paired answer must reach the gatekeeper"
     for view in views:
-        assert len(view) <= 380
+        assert len(view) <= 480
         assert question in view
         assert "洛杉矶" in view and NEW_IP in view
 

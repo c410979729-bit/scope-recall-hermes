@@ -10,10 +10,12 @@ from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 from .capture_filters import redact_secret_text, without_private
+from .events import lexical_terms
 from .recall_budget import estimate_tokens
-from .recall_policy import asked_terms
+from .recall_policy import asked_terms, asks_without_answering
 from .retrieval import RetrievedObject
 from .secret_patterns import REDACTED_SECRET, contains_secret_like_text, structure_contains_secret_like_text
+from .source_qualification import SENTENCE_BREAK
 
 CLUE_APPLICABILITY_PREFIX = "clue_directory; unexpanded summary clue, call inspect before relying on details; "
 RECALL_QUERY_CHARS = 8192
@@ -124,9 +126,26 @@ def _text_parts(value: Any) -> tuple[str, ...]:
     return tuple(part for field in fields if isinstance(field, str) and (part := _plain(without_private(field)[0])))
 
 
+def _display_subject(value: Any) -> tuple[str, ...]:
+    """Render internal verified principal references as natural-language speaker roles for rerankers."""
+    rendered: list[str] = []
+    for part in _text_parts(value):
+        if part.startswith("principal:human:"):
+            rendered.append("User")
+        elif part.startswith("principal:assistant:"):
+            rendered.append("Assistant")
+        elif not part.startswith("unresolved-source:"):
+            rendered.append(part)
+    return tuple(rendered)
+
+
 def _claim_text(payload: dict) -> str:
     statement = " ".join(
-        part for field in ("subject", "predicate", "value_text") for part in _text_parts(payload.get(field))
+        (
+            *_display_subject(payload.get("subject")),
+            *_text_parts(payload.get("predicate")),
+            *_text_parts(payload.get("value_text")),
+        )
     )
     conditions = ", ".join(_text_parts(payload.get("conditions")))
     steps = ""
@@ -274,19 +293,48 @@ def query_focused_snippet(text: str, query: str, *, max_chars: int = 380, matche
     return text[:head].rstrip() + separator + text[start : start + width].strip()
 
 
+def _focus_event_sentences(text: str, query: str, matched_terms: tuple[str, ...]) -> str:
+    """Lead a multi-sentence conversational turn with its strongest query-matching declarative sentence."""
+    cleaned = _plain(text)
+    if not query or len(cleaned) < 140:
+        return cleaned
+    sentences = [part.strip() for part in SENTENCE_BREAK.split(cleaned) if part.strip()]
+    if len(sentences) < 2:
+        return cleaned
+    qterms = set(asked_terms(bounded_recall_query(query))) | {
+        t.lower() for t in matched_terms if isinstance(t, str) and len(t) >= 2
+    }
+    if not qterms:
+        return cleaned
+    scored = []
+    for index, sentence in enumerate(sentences):
+        hits = len(qterms.intersection(lexical_terms(sentence)))
+        declarative = not asks_without_answering(sentence)
+        scored.append((hits, declarative, -index, sentence))
+    best_hits, best_decl, _neg_idx, best_sent = max(scored)
+    first_hits, first_decl = scored[0][0], scored[0][1]
+    if best_hits == 0 or (best_hits <= first_hits and (first_decl or not best_decl)):
+        return cleaned
+    # Keep the best-matching sentence first so an unrelated opening request cannot dilute cross-encoder scoring.
+    if best_hits >= 2 or first_hits == 0 or not first_decl:
+        rest = [sentence for sentence in sentences if sentence != best_sent]
+        return " ".join((best_sent, *rest))
+    return cleaned
+
+
 def gatekeeper_text_view(
     obj: RetrievedObject,
     *,
     query: str = "",
     provenance: str = "",
     matched_terms: tuple[str, ...] = (),
-    max_chars: int = 380,
+    max_chars: int = 480,
 ) -> str:
     """Render a bounded ranking view from safe evidence text and optional provenance."""
     label = _plain(scrub_for_external_gatekeeper(provenance))
     prompt = _plain(scrub_for_external_gatekeeper(dict(obj.metadata).get("turn_prompt", "")))
     # The question and provenance share the budget with the answer. At the
-    # default size the answer keeps at least 220 characters for its excerpt.
+    # default size the answer keeps at least 300 characters for its excerpt.
     question = ""
     if prompt and max_chars >= 24:
         label = label[: min(48, max_chars // 8)].rstrip()
@@ -295,7 +343,10 @@ def gatekeeper_text_view(
         label = label[: min(100, max(0, max_chars))].rstrip()
     prefix = " ".join(part for part in (label, question) if part)
     answer_chars = max(0, max_chars - len(prefix) - bool(prefix))
-    snippet = query_focused_snippet(_candidate_text(obj), query, max_chars=answer_chars, matched_terms=matched_terms)
+    body = _candidate_text(obj)
+    if obj.kind == "event" and obj.origin == "human_direct":
+        body = _focus_event_sentences(body, query, matched_terms)
+    snippet = query_focused_snippet(body, query, max_chars=answer_chars, matched_terms=matched_terms)
     return " ".join(part for part in (prefix, snippet) if part)
 
 

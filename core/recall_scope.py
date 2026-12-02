@@ -418,9 +418,107 @@ def _dates(text: str, today: date, *, scope: bool) -> Iterator[_Named]:
                 yield _Named((match.start(), end.end()), *_range_of(first, end), False)
 
 
+_EN_AGO_NUMS = {
+    "a": 1,
+    "an": 1,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+}
+_ZH_AGO_NUMS = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_EN_WEEKDAYS = {
+    "monday": 0,
+    "tuesday": 1,
+    "wednesday": 2,
+    "thursday": 3,
+    "friday": 4,
+    "saturday": 5,
+    "sunday": 6,
+}
+_ZH_WEEKDAYS = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+_AGO_EN = re.compile(
+    r"(?:\b(?:on\s+(?:the\s+)?)?(?P<weekday>monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+)?"
+    r"\b(?P<count>a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})\s+"
+    r"(?P<unit>days?|weeks?|months?)\s+ago\b",
+    re.I,
+)
+_AGO_ZH = re.compile(
+    r"(?<![0-9一二两三四五六七八九十])(?P<count>[一二两三四五六七八九十]|\d{1,2})\s*"
+    r"(?:个)?(?P<unit>天|日|周|星期|礼拜|月)前"
+    r"(?:的?\s*(?:周|星期|礼拜)(?P<weekday>[一二三四五六日天]))?"
+)
+
+
+def _subtract_months(today: date, months: int) -> date:
+    total = today.year * 12 + (today.month - 1) - months
+    year, month = divmod(total, 12)
+    month += 1
+    day = min(today.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def _snap_nearest_weekday(target: date, weekday: int) -> date:
+    delta = (weekday - target.weekday()) % 7
+    if delta > 3:
+        delta -= 7
+    return target + timedelta(days=delta)
+
+
+def _ago_span(count: int, unit: str, today: date, weekday: int | None) -> tuple[date, date] | None:
+    """Resolve an explicit relative offset ('5 days ago', 'two weeks ago', 'two months ago') into a tight day span."""
+    if unit.startswith("day") or unit in {"天", "日"}:
+        if not 1 <= count <= 60:
+            return None
+        target = today - timedelta(days=count)
+        radius = 1
+    elif unit.startswith("week") or unit in {"周", "星期", "礼拜"}:
+        if not 1 <= count <= 26:
+            return None
+        target = today - timedelta(days=7 * count)
+        radius = 2
+    else:
+        if not 1 <= count <= 12:
+            return None
+        target = _subtract_months(today, count)
+        radius = 2
+    if weekday is not None:
+        target = _snap_nearest_weekday(target, weekday)
+        radius = 1
+    return target - timedelta(days=radius), min(target + timedelta(days=radius), today)
+
+
+def _relative_ago(text: str, today: date) -> Iterator[_Named]:
+    """Read relative-offset mentions into multi-day query_time spans without altering single-day query_scope."""
+    for match in _AGO_EN.finditer(text):
+        raw_count = match.group("count").lower()
+        count = int(raw_count) if raw_count.isdigit() else _EN_AGO_NUMS.get(raw_count, 0)
+        wd_raw = match.group("weekday")
+        weekday = _EN_WEEKDAYS[wd_raw.lower()] if wd_raw else None
+        span = _ago_span(count, match.group("unit").lower(), today, weekday)
+        if span is not None:
+            yield _Named(match.span(), span[0], span[1], False)
+    for match in _AGO_ZH.finditer(text):
+        raw_count = match.group("count")
+        count = int(raw_count) if raw_count.isdigit() else _ZH_AGO_NUMS.get(raw_count, 0)
+        wd_raw = match.group("weekday")
+        weekday = _ZH_WEEKDAYS[wd_raw] if wd_raw else None
+        span = _ago_span(count, match.group("unit"), today, weekday)
+        if span is not None:
+            yield _Named(match.span(), span[0], span[1], False)
+
+
 def _words(text: str, today: date, *, scope: bool) -> Iterator[_Named]:
     """The days and spans of days the text names in words: today, yesterday and the days before ("前天"), a month
-    ("9月", "in September"), and the words of ``_PERIODS``; with ``scope``, also a part of a day (``_RELATIVE``)."""
+    ("9月", "in September"), relative offsets ("5 days ago", "两周前"), and ``_PERIODS``; with ``scope``, parts."""
     for word, back, part in _RELATIVE:
         start = text.find(word) if scope or not part else -1
         while start >= 0:
@@ -439,6 +537,8 @@ def _words(text: str, today: date, *, scope: bool) -> Iterator[_Named]:
     for name, pattern in _PERIODS:
         for match in pattern.finditer(text):
             yield _Named(match.span(), *_period(name, today), False)
+    if not scope:
+        yield from _relative_ago(text, today)
 
 
 def _mentions(text: str, today: date, *, scope: bool = False) -> list[_Named]:

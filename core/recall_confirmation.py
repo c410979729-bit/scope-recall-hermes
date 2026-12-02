@@ -134,17 +134,19 @@ def _reweight_pair(
     project_id: str | None,
     project_root: str | None,
     q_codes: frozenset[str],
+    assistant_question: bool = False,
+    allow_boost: bool = True,
 ) -> tuple[CandidateRef, RetrievedObject]:
     """Apply session/project proximity and assistant-role weights to a surviving raw event."""
     candidate, obj = pair
     if obj.kind != "event" or candidate.source in {"exact_ref", "background"} or src is None:
         return pair
     if same_session:
-        prox = SAME_SESSION_PROXIMITY
+        prox = SAME_SESSION_PROXIMITY if allow_boost else 1.0
     elif (project_id and src.project_id == project_id) or (
         project_id is None and project_root and src.project_root == project_root
     ):
-        prox = SAME_PROJECT_PROXIMITY
+        prox = SAME_PROJECT_PROXIMITY if allow_boost else 1.0
     elif (
         (project_id and src.project_id != project_id)
         or (not project_id and src.project_id)
@@ -155,7 +157,9 @@ def _reweight_pair(
         prox = 1.0
     code_exact = bool(q_codes and q_codes.intersection(code_identifiers(obj.content)))
     role_w = (
-        ASSISTANT_EVENT_WEIGHT if not same_session and obj.origin == "assistant_visible" and not code_exact else 1.0
+        ASSISTANT_EVENT_WEIGHT
+        if not same_session and not assistant_question and obj.origin == "assistant_visible" and not code_exact
+        else 1.0
     )
     factor = prox * role_w
     if factor == 1.0:
@@ -167,9 +171,11 @@ def apply_event_proximity_weights(
     tx: Any,
     pairs: list[tuple[CandidateRef, RetrievedObject]],
     context: SearchContext,
+    *,
+    assistant_question: bool = False,
 ) -> list[tuple[CandidateRef, RetrievedObject]]:
     """Apply RRF-scale session/project proximity and role multipliers before final ranking."""
-    if not (context.automatic_injection and context.scope is None and context.time is None) or not pairs:
+    if not (context.mode in {"auto", "current"} and context.scope is None and context.time is None) or not pairs:
         return pairs
     project_id = context.trusted_context.project_id
     project_root = context.trusted_context.project_root
@@ -188,6 +194,8 @@ def apply_event_proximity_weights(
                 project_id=project_id,
                 project_root=project_root,
                 q_codes=q_codes,
+                assistant_question=assistant_question,
+                allow_boost=context.automatic_injection,
             )
         )
     return out

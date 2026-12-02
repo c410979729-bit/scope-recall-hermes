@@ -232,15 +232,23 @@ def prioritize_current_claims(context: SearchContext, verified: list[Pair]) -> l
         )
 
     def flush_run() -> None:
-        event_refs = {f"{obj.ref}@{obj.revision}" for _candidate, obj in run if obj.kind == "event"}
-        promoted = [
-            (candidate, obj)
-            for candidate, obj in run
-            if is_active_direct_claim(obj) and event_refs.intersection(obj.evidence_refs) and eligible(candidate)
-        ]
-        promoted_keys = {pair[0].key for pair in promoted}
-        prioritized.extend(promoted)
-        prioritized.extend(pair for pair in run if pair[0].key not in promoted_keys)
+        event_positions = {
+            f"{obj.ref}@{obj.revision}": index for index, (_candidate, obj) in enumerate(run) if obj.kind == "event"
+        }
+        before: dict[int, list[Pair]] = {}
+        moved: set[tuple[str, str, int]] = set()
+        for index, (candidate, obj) in enumerate(run):
+            if not (is_active_direct_claim(obj) and eligible(candidate)):
+                continue
+            anchor = min((event_positions[ref] for ref in obj.evidence_refs if ref in event_positions), default=None)
+            if anchor is not None and anchor < index:
+                before.setdefault(anchor, []).append((candidate, obj))
+                moved.add(candidate.key)
+        for index, pair in enumerate(run):
+            if pair[0].key in moved:
+                continue
+            prioritized.extend(before.get(index, ()))
+            prioritized.append(pair)
         run.clear()
 
     for pair in verified:

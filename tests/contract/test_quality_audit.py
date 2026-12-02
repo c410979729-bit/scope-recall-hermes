@@ -119,6 +119,62 @@ def test_packet_prioritization_never_moves_background_ahead_of_query(app, kind):
     assert order[0][0].ref == event.ref
 
 
+def test_prioritize_current_claims_anchors_before_own_evidence_only(app):
+    core, ctx = app
+    search = SearchContext.from_request(
+        recall_request(query="Cobalt 目前的部署区域"),
+        ctx,
+        now=core.clock.utc_now(),
+        deadline=core.clock.monotonic() + 5,
+    )
+    newer_event = RetrievedObject(
+        "event-newer",
+        1,
+        "event",
+        "Cobalt 已经迁到法兰克福区域。",
+        "human_direct",
+        "current",
+        "trusted scope",
+        ("event-newer@1",),
+        "direct_report",
+        True,
+    )
+    older_event = RetrievedObject(
+        "event-older",
+        1,
+        "event",
+        "Cobalt 目前部署在新加坡区域。",
+        "human_direct",
+        "current",
+        "trusted scope",
+        ("event-older@1",),
+        "direct_report",
+        True,
+    )
+    older_claim = RetrievedObject(
+        "claim-older",
+        1,
+        "claim",
+        '{"subject":"Cobalt","predicate":"region","value_text":"新加坡"}',
+        "human_direct",
+        "current",
+        "trusted scope",
+        ("event-older@1",),
+        "direct_report",
+        True,
+        metadata=(("state", "active"),),
+    )
+    ordered = prioritize_current_claims(
+        search,
+        [
+            (CandidateRef("event", newer_event.ref, 1, "lexical"), newer_event),
+            (CandidateRef("event", older_event.ref, 1, "lexical"), older_event),
+            (CandidateRef("claim", older_claim.ref, 1, "claim_lexical"), older_claim),
+        ],
+    )
+    assert [cand.ref for cand, _ in ordered] == [newer_event.ref, older_claim.ref, older_event.ref]
+
+
 def test_full_negative_constraint_retains_its_polarity(app):
     core, ctx = app
     source = capture(core, ctx, "TEST-project 网站操作 不能修改网页。")

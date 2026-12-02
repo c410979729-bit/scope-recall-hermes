@@ -886,6 +886,70 @@ class RetrievalStorage(RetrievalHydration):
         ]
         return tuple(replace(candidate, source="dated", rank=index) for index, candidate in enumerate(held, 1))
 
+    def dated_window(self, tx, context: SearchContext, *, limit: int) -> tuple[CandidateRef, ...]:
+        """Return substantive direct user turns inside a single narrow named time window (<= 5 days).
+
+        Used only when lexical search inside the named window finds nothing and an active semantic gatekeeper
+        will judge relevance, covering paraphrases such as 'sports event two weeks ago' vs 'soccer tournament'.
+        """
+        named = context.time
+        if named is None or context.scope is not None or limit <= 0 or len(named.windows) != 1:
+            return ()
+        start, end = named.windows[0]
+        try:
+            span = datetime.fromisoformat(end.replace("Z", "+00:00")) - datetime.fromisoformat(
+                start.replace("Z", "+00:00")
+            )
+        except ValueError:
+            return ()
+        if span <= timedelta(0) or span > timedelta(days=5):
+            return ()
+        trusted = context.trusted_context
+        scopes = tuple(sorted(trusted.allowed_scope_ids))
+        current = "" if context.mode in {"history", "as_of"} else f"AND NOT EXISTS ({_NEWER_SOURCE})"
+        as_of = "AND e.occurred_at<=?" if context.as_of is not None else ""
+        excluded = set(context.current_source_refs)
+        rows = (
+            tx._check()
+            .execute(
+                f"""SELECT e.event_id,e.source_revision,
+                           CASE WHEN length(e.content)<=? THEN e.content END AS short
+                    FROM source_events e
+                    WHERE e.scope_id IN ({_marks(scopes)}) AND e.occurred_at>=? AND e.occurred_at<?
+                      AND e.role='user'
+                      AND (e.origin='human_direct' OR (e.origin='imported'
+                           AND e.import_provenance_sha256 IS NOT NULL
+                           AND e.source_original_origin='human_direct'))
+                      AND e.read_blocked=0 AND e.suppressed=0
+                      AND (e.project_id IS NULL OR e.project_id=?) AND (e.branch_id IS NULL OR e.branch_id=?)
+                      AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
+                          AND b.object_ref=e.event_id AND (b.read_blocked=1 OR b.suppressed=1))
+                      {current} {as_of}
+                    ORDER BY e.occurred_at DESC,e.rowid DESC LIMIT ?""",
+                (
+                    _SCOPED_SHORT_CHARS,
+                    *scopes,
+                    start,
+                    end,
+                    trusted.project_id,
+                    trusted.branch_id,
+                    *((context.as_of,) if as_of else ()),
+                    max(limit * 4, 32),
+                ),
+            )
+            .fetchall()
+        )
+        kept = [
+            row
+            for row in rows
+            if source_key(row["event_id"], row["source_revision"]) not in excluded
+            and (row["short"] is None or says_something(row["short"]))
+        ]
+        return tuple(
+            CandidateRef("event", row["event_id"], row["source_revision"], "dated", rank=index)
+            for index, row in enumerate(kept[:limit], 1)
+        )
+
     def claims(self, tx, context: SearchContext, *, limit: int) -> tuple[CandidateRef, ...]:
         """Claims whose own statement answers the query.
 

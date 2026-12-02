@@ -116,7 +116,9 @@ def main(argv=None) -> None:
     parser.add_argument("--after", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
-        "--metric", choices=["judge_correct", "session_recall_all", "turn_recall_all"], default="judge_correct"
+        "--metric",
+        choices=["judge_correct", "session_recall_all", "turn_recall_all", "clean_abstention", "no_noise_above_answer"],
+        default="judge_correct",
     )
     args = parser.parse_args(argv)
     result = compare_reports(args.before, args.after, metric=args.metric)

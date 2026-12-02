@@ -729,3 +729,47 @@ def test_actual_hook_does_not_deliver_cross_session_raw_noise_on_model_failure()
     with TemporaryDirectory(prefix="t4h-", dir=os.environ["SCOPE_RECALL_TEST_BOUNDARY_PARENT"]) as root:
         results = timed_hook_fallbacks(Path(root))
     assert hook_fallbacks_pass(results), results
+
+
+@pytest.mark.parametrize(
+    "query",
+    (
+        "看一下，开机了吗",
+        "好像开机了，你看看",
+        "重启好了吗",
+        "上线了吗",
+    ),
+)
+def test_unanchored_power_status_checks_skip_automatic_recall(case, query):
+    case.add(
+        "old-essay",
+        "如果工作机重启或者开机慢，可以先看引导日志、驱动顺序和电源计划配置。",
+        day=10,
+        role="assistant",
+    )
+    package = case.package("live-check", query, principal=_OWNER)
+    assert package["items"] == [], package
+
+
+def test_named_host_power_status_check_still_recalls(case):
+    case.add("ops-note", "TEST-host-09 开机后默认监听 18290 端口。", day=10, principal=_OWNER)
+    package = case.package("live-check", "看一下 TEST-host-09 开机了吗", principal=_OWNER)
+    contents = [item["content"] for item in package["items"]]
+    assert any("18290" in body for body in contents), package
+
+
+def test_unasserted_and_bare_denial_events_rank_below_direct_assertion(case):
+    case.add("s-hyp", "如果 Cobalt 迁去奥斯陆，延迟会变高吗？", day=15, principal=_OWNER)
+    case.add("s-deny", "Cobalt 不是跑在伦敦。", day=16, principal=_OWNER)
+    case.add("s-fact", "Cobalt 目前运行在柏林机房。", day=14, principal=_OWNER)
+    package = case.package("reader", "Cobalt 目前运行在哪个机房？", principal=_OWNER)
+    bodies = case.bodies(package)
+    assert bodies and "柏林" in bodies[0], bodies
+
+
+def test_explicit_current_recall_finds_owner_preference(case):
+    case.add("pref-session", "我写周报的时候更喜欢用项目符号列出重点。", day=10, principal=_OWNER)
+    ctx = case.context("explicit-reader", principal=_OWNER)
+    packet = case.core.recall_packet(ctx, recall_request(query="我写周报有什么偏好？", mode="current"))
+    bodies = [item["content"] for item in packet["items"]]
+    assert any("项目符号" in body for body in bodies), bodies

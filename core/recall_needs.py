@@ -420,6 +420,91 @@ def unmet_needs(query: str, items: tuple[object, ...]) -> tuple[str, ...]:
     return tuple(needs)
 
 
+_HISTORY_OR_CHANGE = re.compile(
+    r"(?:\b(?:previously|previous|used\s+to|before\s+i\s+(?:updated|changed|switched|moved)"
+    r"|switch(?:ed)?\s+to\s+(?:more|less)|(?:more|less)\s+\w+\s+than\s+(?:i\s+did\s+)?(?:previously|before)"
+    r"|which\s+.{1,60}?\bfirst\b"
+    r"|did\s+(?:we|i)\s+.{1,60}?\s+first\s*,?\s*or\b"
+    r"|before\s+or\s+after|earlier\s+or\s+later"
+    r"|how\s+many\s+(?:days|weeks|months|years)\s+(?:had\s+)?passed\s+between"
+    r"|from\s+earliest\s+to\s+latest|chronological\s+order)\b"
+    r"|以前|之前(?:的|用|是|改|换)|先.{1,30}还是.{1,30}先|之前还是之后|比(?:以前|之前)(?:更|多|少)|从早到晚|先后顺序)",
+    re.I,
+)
+_TWO_SIDED_PATTERNS = (
+    re.compile(r"\bbetween\s+(?:the\s+)?(.{3,80}?)\s+and\s+(?:the\s+)?(.{3,80}?)(?:[?.!,]|$)", re.I),
+    re.compile(r"\bfirst\s*[,:]\s*(.{3,80}?)\s+or\s+(.{3,80}?)(?:[?.!]|$)", re.I),
+    re.compile(r"\bdid\s+(?:we|i)\s+(.{3,80}?)\s+first\s*,?\s*or\s+(.{3,80}?)(?:\s+first)?(?:[?.!]|$)", re.I),
+    re.compile(r"\bdid\s+(?:we|i)\s+(.{3,80}?)\s+before\s+or\s+after\s+(?:we|i)\s+(.{3,80}?)(?:[?.!]|$)", re.I),
+    re.compile(
+        r"\btotal\s+.{1,40}?\b(?:on|for|from|of)\s+(?:the\s+)?(.{3,60}?)\s+and\s+(?:the\s+)?(.{3,60}?)(?:[?.!,]|$)",
+        re.I,
+    ),
+    re.compile(r"先(.{2,40}?)还是(?:先)?(.{2,40}?)(?:先)?(?:[？?。!！]|$)"),
+)
+
+
+def two_sided_query_terms(query: str) -> tuple[frozenset[str], frozenset[str]] | None:
+    """Extract distinctive term sets for each side of a two-event temporal or comparison question."""
+    normalized = unicodedata.normalize("NFKC", query).strip()
+    for pattern in _TWO_SIDED_PATTERNS:
+        match = pattern.search(normalized)
+        if match is None:
+            continue
+        left = frozenset(meaningful_query_terms(match.group(1)))
+        right = frozenset(meaningful_query_terms(match.group(2)))
+        distinct_left = left - right
+        distinct_right = right - left
+        if distinct_left and distinct_right:
+            return distinct_left, distinct_right
+    return None
+
+
+_MULTIPLE_ITEMS = re.compile(
+    r"(?:\b(?:how\s+many|all\s+(?:the\s+)?\w+|list\s+(?:all|the|every)\b"
+    r"|total\s+(?:amount|number|cost|weight|time|hours|days|weeks|months|distance|price|spent|money|count|sum)\b"
+    r"|in\s+total|altogether|combined"
+    r"|how\s+much\s+.{1,40}?\s+(?:in\s+total|altogether|combined|did\s+i\s+spend|have\s+i\s+spent)"
+    r"|(?:what|which)\s+[\w\s-]{1,40}?\s+(?:have\s+(?:we|i)|did\s+(?:we|i))\s+"
+    r"(?:tried|try|tested|test|used|use|visited|visit|bought|buy|evaluated|evaluate|worked\s+on|watched|watch|read)"
+    r"|order\s+of\s+the\s+(?:\w+\s+){1,4}(?:from\s+earliest|chronological))\b"
+    r"|哪些|几种|多少(?:个|次|天|年|款|种)|一共|总共|合计|总计|累计"
+    r"|所有.{1,20}(?:都|有哪些|列表)|测试过哪些|试过哪些|用过哪些|去过哪些)",
+    re.I,
+)
+
+
+def asks_for_history_or_change(query: str) -> bool:
+    """Whether ``query`` explicitly asks about prior state, change over time, or relative event order."""
+    return _HISTORY_OR_CHANGE.search(unicodedata.normalize("NFKC", query)) is not None
+
+
+def asks_for_multiple_items(query: str) -> bool:
+    """Whether ``query`` asks to enumerate, count, compare, or aggregate multiple separate records."""
+    normalized = unicodedata.normalize("NFKC", query)
+    return (
+        _MULTIPLE_ITEMS.search(normalized) is not None
+        or _HISTORY_OR_CHANGE.search(normalized) is not None
+        or mentions(normalized, COMPARE_MARKERS)
+    )
+
+
+_RECOMMENDATION_OR_ADVICE = re.compile(
+    r"(?:\b(?:(?:can|could|would)\s+you\s+(?:recommend|suggest)"
+    r"|recommend\s+(?:some|a|an|any|me)\b|suggest\s+(?:some|a|an|any|me)\b"
+    r"|any\s+(?:tips|advice|suggestions|ideas|recommendations)\b"
+    r"|looking\s+for\s+(?:some\s+)?(?:recommendations|suggestions|tips|advice|ideas)\b"
+    r"|what\s+.{1,40}?\s+should\s+i\b)"
+    r"|推荐一下|有什么推荐|给点建议|有什么建议|帮我推荐|建议我)",
+    re.I,
+)
+
+
+def asks_for_recommendation_or_advice(query: str) -> bool:
+    """Whether ``query`` asks for personalized recommendations, tips, or advice where user context guides the reply."""
+    return _RECOMMENDATION_OR_ADVICE.search(unicodedata.normalize("NFKC", query)) is not None
+
+
 def directed_followup_query(context: SearchContext, needs: tuple[str, ...], items: tuple[object, ...]) -> str | None:
     """The one follow-up query the first open need justifies, if any."""
     if not needs or context.limits.followups <= 0:

@@ -211,3 +211,24 @@ def test_the_time_is_read_in_the_zone_the_host_shows_its_model():
     time = query_time("What did we fix yesterday?", now="2026-09-30T02:00:00.000000Z", zone=NEW_YORK)
     assert time is not None
     assert time.windows == (("2026-09-28T04:00:00.000000Z", "2026-09-29T04:00:00.000000Z"),)
+
+
+@pytest.mark.parametrize(
+    ("query", "now", "expected"),
+    (
+        ("What activity did I join 5 days ago?", "2026-03-20T12:00:00Z", _window("2026-03-14", "2026-03-16")),
+        ("What event did I attend a week ago?", "2026-06-22T12:00:00Z", _window("2026-06-13", "2026-06-17")),
+        ("I joined a race two weeks ago.", "2026-07-01T12:00:00Z", _window("2026-06-15", "2026-06-19")),
+        (
+            "What did I do with Rachel on the Wednesday two months ago?",
+            "2023-04-01T16:08:00Z",
+            _window("2023-01-31", "2023-02-02"),
+        ),
+        ("两周前参加的活动是什么？", "2026-07-01T12:00:00Z", _window("2026-06-15", "2026-06-19")),
+        ("5天前我们讨论了什么方案？", "2026-03-20T12:00:00Z", _window("2026-03-14", "2026-03-16")),
+    ),
+)
+def test_relative_ago_expressions_resolve_to_tight_query_time_windows(query, now, expected):
+    parsed = query_time(query, now=now, zone=UTC)
+    assert parsed is not None
+    assert parsed.windows == (expected,)

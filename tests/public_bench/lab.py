@@ -18,6 +18,7 @@ from bench_clock import WorldClock
 from cache import digest
 from scope_recall.contracts import ContractError, InstanceBinding, TrustedContext, TrustedSourcePrincipal
 from scope_recall.core import CoreConfig, MemoryCore
+from scope_recall.core.recall_gatekeeper import is_clue_applicability
 from scope_recall.core.recall_policy import EMBEDDING_SPACE, SPACE_ID, RecallPolicy
 from scope_recall.core.work_storage import CAPACITY_REFUSALS
 from scope_recall.runtime.vector_port import VectorEmbedPort, VectorPort, VectorPurgePort
@@ -60,7 +61,16 @@ class Lab:
     """One question's independent store; construction never opens a host config."""
 
     def __init__(
-        self, root: Path, ports, *, now: str, backend="sqlite", scopes=None, existing=False, installation_kind="local"
+        self,
+        root: Path,
+        ports,
+        *,
+        now: str,
+        backend="sqlite",
+        scopes=None,
+        existing=False,
+        installation_kind="local",
+        gatekeeper=None,
     ) -> None:
         if existing and not (root / "truth" / "memory.sqlite3").is_file():
             raise ValueError("existing synthetic store is missing")
@@ -84,14 +94,15 @@ class Lab:
             source_principal=TrustedSourcePrincipal("human", "verified", "principal:human:bench"),
         )
         space = digest(ports.config["embedding"])
+        dimensions = int(ports.config["embedding"].get("dimensions", 3072))
         self.companion = build_vector_store(
-            backend, storage_dir=root / "vectors", table_name="public_bench", dimensions=3072, metric="cosine"
+            backend, storage_dir=root / "vectors", table_name="public_bench", dimensions=dimensions, metric="cosine"
         )
         self.companion.open()
         # Request settings keep their complete identity in the space digest; the cache needs only model geometry.
         geometry = {
             "model": ports.config["embedding"].get("model", ""),
-            "dimensions": ports.config["embedding"].get("dimensions", 3072),
+            "dimensions": dimensions,
         }
         self.companion.register_space(space, geometry)
         self.embed = VectorEmbedPort(
@@ -113,6 +124,7 @@ class Lab:
             clock=self.clock,
             vectors=vectors,
             retrieval_policy=benchmark_policy(ports.config),
+            gatekeeper=gatekeeper,
         )
         try:
             self.core.initialize()
@@ -121,6 +133,12 @@ class Lab:
             raise
         self.keys: dict[str, str] = {}
         self.sessions: dict[str, str] = {}
+        if existing:
+            with sqlite3.connect(self.core.storage.path) as connection:
+                for event_id, key, session_id in connection.execute(
+                    "SELECT event_id, source_event_key, session_id FROM source_events"
+                ):
+                    self.keys[event_id], self.sessions[event_id] = key, session_id
 
     @property
     def vector_threshold(self) -> float | None:
@@ -283,6 +301,21 @@ class Lab:
         return {self.keys[ref] for ref in refs if ref in self.keys}, {
             self.sessions[ref] for ref in refs if ref in self.sessions
         }
+
+    def retrieved_items(self, packet: dict) -> list[dict]:
+        """Resolve each returned packet item in rank order for Top-K precision and noise scoring."""
+        rows = []
+        for item in packet.get("items", ()):
+            refs = {ref.rsplit("@", 1)[0] for ref in item.get("evidence_refs", ())}
+            rows.append(
+                {
+                    "turns": {self.keys[ref] for ref in refs if ref in self.keys},
+                    "sessions": {self.sessions[ref] for ref in refs if ref in self.sessions},
+                    "tokens": max(1, len(json.dumps(item, ensure_ascii=False).encode("utf-8")) // 4),
+                    "is_clue": is_clue_applicability(item.get("applicability", "")),
+                }
+            )
+        return rows
 
     def close(self) -> None:
         """Release the synthetic vector companion; no host process was started."""

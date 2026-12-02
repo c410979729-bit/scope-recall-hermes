@@ -16,7 +16,7 @@ from types import MappingProxyType
 from typing import Any, Self
 
 from ..contracts import ContractError
-from ..core.endpoint_policy import endpoint_scheme_allowed
+from ..core.endpoint_policy import endpoint_scheme_allowed, is_loopback_host
 from ..core.secret_patterns import structure_contains_secret_like_text
 from .model_budget import AuxiliaryBudgetLedger, BudgetPolicy
 from .models import (
@@ -300,6 +300,9 @@ def _extract_chat_content(payload: Mapping[str, Any]) -> str:
     refusal = message.get("refusal")
     if type(refusal) is str and refusal.strip() and _without_answer_text(content):
         raise AuxiliaryModelError("model_refused")
+    reasoning = message.get("reasoning") or message.get("reasoning_content")
+    if finish_reason == "length" and type(reasoning) is str and reasoning.strip() and content is None:
+        raise ContractError("DERIVATION_INVALID", "model_output_truncated")
     if type(content) is not str:
         raise AuxiliaryModelError("unsupported_response_shape")
     # "length" means the provider stopped at the output limit: the text is a
@@ -385,10 +388,12 @@ def _validate_consolidation_response_format(value: object) -> Mapping[str, str] 
     return MappingProxyType({"type": "json_object"})
 
 
-def _validate_consolidation_reasoning_effort(value: object, *, opencode_go: bool = False) -> str | None:
+def _validate_consolidation_reasoning_effort(
+    value: object, *, opencode_go: bool = False, allow_none: bool = False
+) -> str | None:
     if value is None:
         return None
-    allowed = {"low", "high", "max", "none"} if opencode_go else {"low", "high", "max"}
+    allowed = {"low", "high", "max", "none"} if (opencode_go or allow_none) else {"low", "high", "max"}
     if type(value) is not str or value not in allowed:
         raise ValueError("reasoning_effort")
     return value
@@ -518,7 +523,9 @@ class ConsolidationRouteConfig:
             self,
             "reasoning_effort",
             _validate_consolidation_reasoning_effort(
-                self.reasoning_effort, opencode_go=_opencode_go_endpoint(self.endpoint)
+                self.reasoning_effort,
+                opencode_go=_opencode_go_endpoint(self.endpoint),
+                allow_none=is_loopback_host(urllib.parse.urlsplit(self.endpoint).hostname),
             ),
         )
         object.__setattr__(self, "headers", _validate_consolidation_headers(self.headers))

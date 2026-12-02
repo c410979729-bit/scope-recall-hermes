@@ -27,7 +27,13 @@ from .background_context import (
 )
 from .capture_filters import without_private
 from .claim_storage import parse_source_ref
-from .claims import UNASSERTED_STATEMENTS, canonical_time, states_a_value, uncertain_turn_outcome
+from .claims import (
+    UNASSERTED_STATEMENTS,
+    canonical_time,
+    pasted_claim_evidence,
+    states_a_value,
+    uncertain_turn_outcome,
+)
 from .coverage import note_truncation
 from .deadline import current_request_deadline, using_request_deadline
 from .duplicate_collapse import DistinctContent, note_duplicates
@@ -80,14 +86,20 @@ from .recall_gatekeeper import (
 from .recall_needs import (
     CHOICE_MARKERS,
     Answers,
+    _asserted,
+    _names,
     _question_names,
     _resumes,
     answering,
+    asks_for_history_or_change,
+    asks_for_multiple_items,
+    asks_for_recommendation_or_advice,
     asks_to_resume,
     directed_followup_query,
     evidence_roots,
     mentions,
     statement_text,
+    two_sided_query_terms,
     unmet_needs,
 )
 from .recall_overflow import query_evidence_roots, visible_evidence, visible_query_object, visible_query_pairs
@@ -137,6 +149,8 @@ from .retrieval_storage import CollectionPage, RetrievalStorage
 from .source_qualification import (
     AUTHORITY_QUESTION,
     CONDITIONAL,
+    SENTENCE_BREAK,
+    attributed_to_another,
     bound_literal,
     first_person_reference,
     is_transient_request,
@@ -146,7 +160,7 @@ from .vector_failure import note_gatekeeper_trace
 from .visibility import allowed
 
 #: Maximum candidates sent into the single batch semantic gatekeeper slot.
-MAX_GATEKEEPER_CANDIDATES = 12
+MAX_GATEKEEPER_CANDIDATES = 24
 # Summary review reserves time for rehydrating originals in two release snapshots.
 _SUMMARY_REVIEW_MIN = 16
 #: Maximum cross-session unexpanded clue entries retained in model-free fallback.
@@ -560,12 +574,81 @@ def _named_subjects(payload: dict) -> tuple[str, ...]:
     )
 
 
+_BARE_FACT_DENIAL = re.compile(
+    r"(?:不是|并非|绝非|不再使用|不再用|不用|没用|没有用)"
+    r"|\b(?:is\s+not|isn['’]t|are\s+not|aren['’]t|does\s+not\s+use|doesn['’]t\s+use"
+    r"|no\s+longer\s+(?:uses?|runs?|hosts?|lives?|posts?)|never\s+uses?)\b",
+    re.I,
+)
+_DENIAL_CONTRAST = re.compile(
+    r"而是|改用|改为|改成|换成|换用|换为|实际(?:上)?是|其实是|\b(?:but|instead|rather|actually)\b",
+    re.I,
+)
+
+
+def _is_unasserted_raw_event(obj: RetrievedObject) -> bool:
+    """Identify cross-session raw human events that only suppose, quote, or deny a fact."""
+    if obj.kind != "event" or obj.origin != "human_direct":
+        return False
+    text = obj.content.strip()
+    if not text:
+        return False
+    if (
+        attributed_to_another(text)
+        or pasted_claim_evidence(text, text, start=0, end=len(text))
+        or not _asserted(text).strip()
+    ):
+        return True
+    if len(text) > 240 or first_person_reference(text) or _DENIAL_CONTRAST.search(text):
+        return False
+    sentences = [part.strip() for part in SENTENCE_BREAK.split(text) if part.strip()]
+    return bool(sentences) and all(_BARE_FACT_DENIAL.search(sentence) is not None for sentence in sentences)
+
+
+def _slot_report_claim_entries(tx, pool, working, same_session, names, terms, *, model_off: bool) -> dict:
+    """Collect comparable claim entries in ``pool`` for cross-version freshness ordering."""
+    entries = {}
+    for cand, obj in pool:
+        if (
+            obj.kind != "claim"
+            or obj.origin != "human_direct"
+            or cand.key in same_session
+            or cand.source in {"exact_ref", "recent_raw"}
+            or not allowed(tx, "claim", obj.ref, automatic=working.automatic_injection)
+        ):
+            continue
+        stamp = _report_timestamp(dict(obj.metadata).get("occurred_at"))
+        version = tx.claims.version(obj.ref, obj.revision)
+        if not stamp or version is None or version.payload.get("kind") != "fact" or not states_a_value(version):
+            continue
+        payload = version.payload
+        value = payload.get("value_text")
+        if (
+            payload.get("conditions")
+            or not names.intersection(_named_subjects(payload))
+            or not isinstance(value, str)
+            or (model_off and not terms.intersection(meaningful_query_terms(payload.get("predicate", ""))))
+            or (
+                version.state != "active"
+                and not (
+                    version.state == "proposed"
+                    and version.reason in {"different_source_principal", "fact_entailment_unproved"}
+                )
+            )
+        ):
+            continue
+        entries[cand.key] = (obj.ref, stamp, value)
+    return entries
+
+
 def _current_slot_reports(tx, pool, working, same_session, *, model_off: bool) -> dict:
     """Identify independently reported values of the same named property using visible claim lineage."""
     names = {name.casefold() for name in _question_names(working.query)}
     if not names or not _ranks_current_values(working) or working.focus_refs or _asks_for_assistant(working.query):
         return {}
     review = {cand.key: obj for cand, obj in pool}
+    terms = set(meaningful_query_terms(working.query))
+    reports = _slot_report_claim_entries(tx, pool, working, same_session, names, terms, model_off=model_off)
     events = [
         obj
         for cand, obj in pool
@@ -579,11 +662,9 @@ def _current_slot_reports(tx, pool, working, same_session, *, model_off: bool) -
         and not CONDITIONAL.match(obj.content.lstrip())
         and not uncertain_turn_outcome(obj.content)
     ]
-    if len(events) < 2:
+    if not events or (len(events) < 2 and not reports):
         return {}
     support = lineage.supported_claims(tx._check(), [(obj.ref, obj.revision) for obj in events])
-    terms = set(meaningful_query_terms(working.query))
-    reports = {}
     for obj in events:
         stamp = _report_timestamp(dict(obj.metadata).get("occurred_at"))
         source = tx.source(obj.ref, obj.revision)
@@ -652,10 +733,7 @@ def _order_current_reports(ranked, reports, verdict, backend, *, model_free: boo
     duplicates = set()
     for group in groups.values():
         first, older, (_, old_time, old_value) = group[0]
-        events = [item for item in group if item[1].kind == "event"]
-        if not events:
-            continue
-        last, newer, (_, new_time, new_value) = max(events, key=lambda item: item[2][1])
+        last, newer, (_, new_time, new_value) = max(group, key=lambda item: (item[2][1], item[1].kind == "event"))
         if new_time <= old_time or new_value == old_value:
             continue
         if not direct and abs(older.rerank_score - newer.rerank_score) > 0.12:
@@ -712,7 +790,7 @@ _IMPLICIT_CONDITION_QUESTION = re.compile(r"(?:时|的时候)\s*(?:能不能|能
 def _personal_query(working: SearchContext, question: str, *, allow_implicit: bool = False) -> bool:
     """Use the verified profile for a personal question with no named external target or past scope."""
     return (
-        working.automatic_injection
+        working.mode in {"auto", "current"}
         and _ranks_current_values(working)
         and not working.focus_refs
         and profile_owner(working.trusted_context) is not None
@@ -905,13 +983,22 @@ def _joinable_event(candidate, obj, working) -> bool:
     )
 
 
+_DIRECT_EVENT_ORIGINS = frozenset({"human_direct", "external_document"})
+
+
 def _english_stem(word: str) -> str:
     """Fold simple English inflections on ASCII words so plural/verb forms match their base."""
+    if len(word) >= 5 and word.endswith("ies"):
+        return f"{word[:-3]}y"
     for suffix in ("ing", "ed", "es", "er", "s"):
         if len(word) - len(suffix) >= 4 and word.endswith(suffix):
             base = word[: -len(suffix)]
             return base[:-1] if len(base) >= 5 and base.endswith("e") else base
     return word[:-1] if len(word) >= 5 and word.endswith("e") else word
+
+
+def _stemmed_terms(words) -> set[str]:
+    return {_english_stem(w) if w.isascii() and w.isalpha() and len(w) >= 4 else w for w in words}
 
 
 def _model_free_event_anchor(tx, candidate, obj, working, terms) -> bool:
@@ -982,7 +1069,12 @@ def _complementary_relations(review_pool, parents, kept, incompatible, question)
 
 
 def _calibrated_relevance(
-    score: float, obj: RetrievedObject, *, same_session: bool, assistant_question: bool = False
+    score: float,
+    obj: RetrievedObject,
+    *,
+    same_session: bool,
+    assistant_question: bool = False,
+    personal_question: bool = False,
 ) -> float:
     """Adjust close scores only after raw relevance establishes a potential match."""
     if score < 0.30:
@@ -992,10 +1084,512 @@ def _calibrated_relevance(
         and obj.temporal_status == "current"
         and dict(obj.metadata).get("state") in {"active", None}
     )
-    assertive_human = obj.kind == "event" and obj.origin == "human_direct" and not _is_bare_prompt(obj.content)
+    unasserted = not same_session and _is_unasserted_raw_event(obj)
+    assertive_human = (
+        obj.kind == "event" and obj.origin == "human_direct" and not unasserted and not _is_bare_prompt(obj.content)
+    )
     unpaired_retelling = _assistant_reply(obj) and not assistant_question and "turn_prompt" not in dict(obj.metadata)
-    authority = 0.03 if current_record else (0.025 if assertive_human else (-0.01 if unpaired_retelling else 0.0))
+    if personal_question and not assistant_question and _assistant_reply(obj):
+        authority = -0.15
+    elif unasserted:
+        authority = -0.08
+    elif current_record:
+        authority = 0.03
+    elif assertive_human:
+        authority = 0.025
+    elif unpaired_retelling:
+        authority = -0.01
+    else:
+        authority = 0.0
     return score + authority + (0.02 if same_session else 0.0)
+
+
+def _cand_semantic(cand: CandidateRef) -> float | None:
+    """Return the fused semantic similarity even when lexical ranked ahead of vector in RRF representative selection."""
+    return cand.semantic_score if cand.semantic_score is not None else cand.vector_score
+
+
+def _event_session_id(tx, obj: RetrievedObject) -> str:
+    if obj.kind != "event":
+        return ""
+    src = tx.source(obj.ref, obj.revision)
+    return src.session_id if src is not None else ""
+
+
+def _review_pool_fits(
+    tx,
+    obj: RetrievedObject,
+    session_counts: dict[tuple[str, str], int],
+    *,
+    per_session: int,
+    counts: tuple[int, int] | None = None,
+    limits: tuple[int, int] | None = None,
+) -> bool:
+    sid = _event_session_id(tx, obj)
+    if sid and session_counts.get((sid, obj.origin), 0) >= per_session:
+        return False
+    if counts is None or limits is None:
+        return True
+    tail_claims, asst_count = counts
+    max_tail_claims, max_assistant = limits
+    if obj.kind != "event" and tail_claims >= max_tail_claims:
+        return False
+    return not (obj.kind == "event" and obj.origin == "assistant_visible" and asst_count >= max_assistant)
+
+
+def _select_review_pool(
+    tx,
+    pool: list[tuple[CandidateRef, RetrievedObject]],
+    *,
+    limit: int = MAX_GATEKEEPER_CANDIDATES,
+    preserve_head: int = 6,
+    vector_slots: int = 12,
+    per_session: int = 3,
+    max_assistant: int = 8,
+    assistant_question: bool = False,
+) -> list[tuple[CandidateRef, RetrievedObject]]:
+    """Keep top fusion hits, reserve slots for semantic events, and diversify remaining slots across sessions."""
+    if len(pool) <= limit:
+        return pool
+    selected: list[tuple[CandidateRef, RetrievedObject]] = []
+    picked: set[tuple[str, str, int]] = set()
+    session_counts: dict[tuple[str, str], int] = {}
+    asst_count = 0
+    head_asst_cap = preserve_head if assistant_question else 3
+    effective_max_asst = limit if assistant_question else max_assistant
+    vec_origins = _DIRECT_EVENT_ORIGINS | {"assistant_visible"} if assistant_question else _DIRECT_EVENT_ORIGINS
+
+    def take(pair: tuple[CandidateRef, RetrievedObject]) -> None:
+        nonlocal asst_count
+        cand, obj = pair
+        selected.append(pair)
+        picked.add(cand.key)
+        if sid := _event_session_id(tx, obj):
+            skey = (sid, obj.origin)
+            session_counts[skey] = session_counts.get(skey, 0) + 1
+        asst_count += int(obj.kind == "event" and obj.origin == "assistant_visible")
+
+    for pair in pool:
+        if len(selected) >= preserve_head:
+            break
+        if not (pair[1].kind == "event" and pair[1].origin == "assistant_visible" and asst_count >= head_asst_cap):
+            take(pair)
+    vec_pairs = sorted(
+        (
+            pair
+            for pair in pool
+            if pair[0].key not in picked
+            and _cand_semantic(pair[0]) is not None
+            and pair[1].kind == "event"
+            and pair[1].origin in vec_origins
+        ),
+        key=lambda pair: -(_cand_semantic(pair[0]) or 0.0),
+    )
+    vec_added = 0
+    for pair in vec_pairs:
+        if len(selected) >= limit or vec_added >= vector_slots:
+            break
+        if _review_pool_fits(tx, pair[1], session_counts, per_session=per_session):
+            take(pair)
+            vec_added += 1
+    deferred: list[tuple[CandidateRef, RetrievedObject]] = []
+    tail_claims = 0
+    for pair in pool:
+        if pair[0].key in picked:
+            continue
+        if len(selected) < limit and _review_pool_fits(
+            tx,
+            pair[1],
+            session_counts,
+            per_session=per_session,
+            counts=(tail_claims, asst_count),
+            limits=(4, effective_max_asst),
+        ):
+            take(pair)
+            tail_claims += int(pair[1].kind != "event")
+        else:
+            deferred.append(pair)
+    need = max(0, limit - len(selected))
+    return [*selected, *deferred[:need], *deferred[need:]]
+
+
+def _incompatible_wrong_entity_events(
+    review_pool: list[tuple[CandidateRef, RetrievedObject]],
+    question: str,
+    same_session: frozenset[tuple[str, str, int]],
+    joined: tuple[tuple[tuple[str, str, int], ...], ...],
+    target_keys: set[tuple[str, str, int]],
+) -> set[tuple[str, str, int]]:
+    """Exclude standalone cross-session raw human events clearly naming another entity when a target claim exists."""
+    qnames = _question_names(question)
+    if not qnames or not target_keys or asks_for_multiple_items(question):
+        return set()
+    q_folded = tuple(unicodedata.normalize("NFKC", n).casefold() for n in qnames)
+    in_joined = {key for chain in joined for key in chain}
+
+    def mentions_target(obj: RetrievedObject) -> bool:
+        body = unicodedata.normalize("NFKC", obj.content).casefold()
+        return any(next(_mention_spans(body, name), None) is not None for name in q_folded)
+
+    if not any(mentions_target(obj) for _, obj in review_pool):
+        return set()
+    wrong: set[tuple[str, str, int]] = set()
+    for cand, obj in review_pool:
+        if (
+            obj.kind != "event"
+            or obj.origin != "human_direct"
+            or cand.source == "exact_ref"
+            or cand.key in same_session
+            or cand.key in in_joined
+        ):
+            continue
+        if mentions_target(obj):
+            continue
+        other_names = tuple(
+            n for n in _names(obj.content) if unicodedata.normalize("NFKC", n).casefold() not in q_folded
+        )
+        if other_names:
+            wrong.add(cand.key)
+    return wrong
+
+
+def _side_covered(side_terms: frozenset[str], kept_terms: set[str]) -> bool:
+    """Require full distinctive-term coverage (or at least two terms) before treating one comparison side as covered."""
+    overlap = len(_stemmed_terms(side_terms).intersection(_stemmed_terms(kept_terms)))
+    return overlap >= min(2, len(side_terms))
+
+
+def _content_term_hits(qterms: set[str], obj: RetrievedObject) -> int:
+    return len(_stemmed_terms(qterms).intersection(_stemmed_terms(lexical_terms(statement_text(obj)))))
+
+
+def _complementary_side_keys(
+    review_pool: list[tuple[CandidateRef, RetrievedObject]],
+    scores: dict[str, float],
+    kept: set[tuple[str, str, int]],
+    question: str,
+    eligible,
+) -> set[tuple[str, str, int]]:
+    """Fill the missing side(s) of a two-event temporal/comparison or change-over-time question."""
+    added: set[tuple[str, str, int]] = set()
+    by_key = {cand.key: (cand, obj) for cand, obj in review_pool}
+    qterms = set(meaningful_query_terms(question))
+    sides = two_sided_query_terms(question)
+    if sides is not None:
+        kept_terms = set()
+        for key in kept:
+            if key in by_key:
+                kept_terms.update(lexical_terms(statement_text(by_key[key][1])))
+        side_picks: list[tuple[str, str, int]] = []
+        for side_terms in sides:
+            if kept and _side_covered(side_terms, kept_terms):
+                continue
+            min_vec = 0.0 if kept else 0.44
+            best = max(
+                (
+                    (
+                        len(side_terms.intersection(lexical_terms(statement_text(obj)))),
+                        _cand_semantic(cand) or 0.0,
+                        scores.get(candidate_score_key(cand.key), 0.0),
+                        cand.key,
+                    )
+                    for cand, obj in review_pool
+                    if cand.key not in kept
+                    and cand.key not in side_picks
+                    and eligible(cand, obj)
+                    and obj.kind == "event"
+                    and side_terms.intersection(lexical_terms(statement_text(obj)))
+                    and (
+                        ((sem := _cand_semantic(cand)) is not None and sem >= min_vec)
+                        or (kept and _content_term_hits(qterms, obj) >= 2)
+                    )
+                    and (kept or _content_term_hits(qterms, obj) >= 2)
+                    and scores.get(candidate_score_key(cand.key), 0.0)
+                    >= (0.001 if (not kept or (_cand_semantic(cand) or 0.0) >= 0.46) else 0.01)
+                ),
+                default=None,
+            )
+            if best is not None:
+                side_picks.append(best[3])
+        if kept or len(side_picks) == len(sides):
+            added.update(side_picks)
+        return added
+    if not kept or not asks_for_history_or_change(question):
+        return added
+    kept_dates = {
+        dict(by_key[key][1].metadata).get("occurred_at", "")[:10]
+        for key in kept
+        if key in by_key and by_key[key][1].kind == "event"
+    }
+    kept_dates.discard("")
+    if len(kept_dates) != 1:
+        return added
+    other_day = sorted(
+        (
+            (scores.get(candidate_score_key(cand.key), 0.0), cand.key)
+            for cand, obj in review_pool
+            if cand.key not in kept
+            and eligible(cand, obj)
+            and obj.kind == "event"
+            and dict(obj.metadata).get("occurred_at", "")[:10] not in kept_dates
+            and _content_term_hits(qterms, obj) >= 1
+            and _cand_semantic(cand) is not None
+            and scores.get(candidate_score_key(cand.key), 0.0) >= 0.03
+        ),
+        reverse=True,
+    )
+    if other_day:
+        added.add(other_day[0][1])
+    return added
+
+
+def _dual_channel_aggregation_keys(
+    review_pool: list[tuple[CandidateRef, RetrievedObject]],
+    scores: dict[str, float],
+    kept: set[tuple[str, str, int]],
+    question: str,
+    eligible,
+) -> set[tuple[str, str, int]]:
+    """Rescue high-agreement lexical+vector user records for multi-instance counting and aggregation queries."""
+    by_key = {cand.key: obj for cand, obj in review_pool}
+    direct_count = sum(
+        1
+        for key in kept
+        if (o := by_key.get(key)) is not None and o.kind == "event" and o.origin in _DIRECT_EVENT_ORIGINS
+    )
+    if direct_count >= 5:
+        return set()
+    qterms = set(meaningful_query_terms(question))
+    hits = sorted(
+        (
+            (
+                sem,
+                scores.get(candidate_score_key(cand.key), 0.0),
+                cand.key,
+            )
+            for cand, obj in review_pool
+            if cand.key not in kept
+            and eligible(cand, obj)
+            and obj.kind == "event"
+            and (sem := _cand_semantic(cand)) is not None
+            and sem >= 0.46
+            and (_content_term_hits(qterms, obj) >= 2 or sem >= 0.62)
+        ),
+        reverse=True,
+    )
+    if not kept and len(hits) < 2 and (not hits or hits[0][0] < 0.58):
+        return set()
+    return {key for _, _, key in hits[: max(0, 6 - direct_count)]}
+
+
+def _named_entity_empty_rescues(
+    review_pool: list[tuple[CandidateRef, RetrievedObject]],
+    scores: dict[str, float],
+    question: str,
+    qterms: set[str],
+    eligible,
+) -> set[tuple[str, str, int]]:
+    """Rescue named-entity records with strong vector alignment when the gatekeeper would return empty."""
+    qnames = _question_names(question)
+    if not qnames:
+        return set()
+    q_folded = tuple(unicodedata.normalize("NFKC", n).casefold() for n in qnames)
+    hits = sorted(
+        (
+            (scores.get(candidate_score_key(cand.key), 0.0), sem, cand.key)
+            for cand, obj in review_pool
+            if eligible(cand, obj)
+            and (sem := _cand_semantic(cand)) is not None
+            and sem >= 0.48
+            and scores.get(candidate_score_key(cand.key), 0.0) >= 0.05
+            and (_content_term_hits(qterms, obj) >= 2 or sem >= 0.56)
+            and any(
+                next(_mention_spans(unicodedata.normalize("NFKC", statement_text(obj)).casefold(), name), None)
+                is not None
+                for name in q_folded
+            )
+        ),
+        reverse=True,
+    )
+    return {key for _, _, key in hits[:2]}
+
+
+def _recommendation_preference_rescues(
+    review_pool: list[tuple[CandidateRef, RetrievedObject]],
+    scores: dict[str, float],
+    kept: set[tuple[str, str, int]],
+    eligible,
+) -> set[tuple[str, str, int]]:
+    """Rescue strong semantic personal context for open-ended recommendation or advice requests."""
+    by_key = {cand.key: obj for cand, obj in review_pool}
+    direct_count = sum(1 for key in kept if (o := by_key.get(key)) is not None and o.origin in _DIRECT_EVENT_ORIGINS)
+    if direct_count >= 2:
+        return set()
+    hits = sorted(
+        (
+            (sem, scores.get(candidate_score_key(cand.key), 0.0), cand.key)
+            for cand, obj in review_pool
+            if cand.key not in kept
+            and eligible(cand, obj)
+            and obj.origin in _DIRECT_EVENT_ORIGINS
+            and (obj.kind == "event" or obj.kind == "claim")
+            and (sem := _cand_semantic(cand)) is not None
+            and sem >= 0.49
+        ),
+        reverse=True,
+    )
+    return {key for _, _, key in hits[: max(0, 3 - direct_count)]}
+
+
+def _secondary_direct_rescues(
+    review_pool: list[tuple[CandidateRef, RetrievedObject]],
+    scores: dict[str, float],
+    existing: set[tuple[str, str, int]],
+    qterms: set[str],
+    eligible,
+) -> set[tuple[str, str, int]]:
+    """Rescue up to two strong secondary direct-user facts (>= 0.55 ONNX) for multi-hop questions."""
+    hits = sorted(
+        (
+            (score, cand.key)
+            for cand, obj in review_pool
+            if cand.key not in existing
+            and eligible(cand, obj)
+            and obj.kind == "event"
+            and obj.origin in _DIRECT_EVENT_ORIGINS
+            and not _is_unasserted_raw_event(obj)
+            and (score := scores.get(candidate_score_key(cand.key))) is not None
+            and score >= 0.55
+            and (((sem := _cand_semantic(cand)) is not None and sem >= 0.55) or _content_term_hits(qterms, obj) >= 2)
+        ),
+        reverse=True,
+    )
+    return {key for _, key in hits[:2]}
+
+
+def _dated_window_empty_rescues(
+    review_pool: list[tuple[CandidateRef, RetrievedObject]],
+    scores: dict[str, float],
+    working: SearchContext,
+    eligible,
+) -> set[tuple[str, str, int]]:
+    """Rescue top ONNX-confirmed direct events from an explicitly requested time window when recall would be empty."""
+    if working.time is None:
+        return set()
+    windows = tuple((utc_timestamp(start), utc_timestamp(end)) for start, end in working.time.windows)
+    hits = sorted(
+        (
+            (score, cand.key)
+            for cand, obj in review_pool
+            if eligible(cand, obj)
+            and obj.kind == "event"
+            and obj.origin in _DIRECT_EVENT_ORIGINS
+            and (cand.source == "dated" or _said_within(obj, windows))
+            and (score := scores.get(candidate_score_key(cand.key))) is not None
+            and score >= 0.12
+        ),
+        reverse=True,
+    )
+    return {key for _, key in hits[:2]}
+
+
+def _calibrated_onnx_rescues(
+    review_pool: list[tuple[CandidateRef, RetrievedObject]],
+    scores: dict[str, float],
+    kept: set[tuple[str, str, int]],
+    incompatible: frozenset[tuple[str, str, int]],
+    working: SearchContext,
+    question: str,
+    *,
+    assistant_question: bool,
+    structured_anchors: frozenset[tuple[str, str, int]],
+) -> set[tuple[str, str, int]]:
+    """Rescue high-signal multi-part, two-sided, and dual-channel conversational hits below 0.75."""
+    qterms = set(meaningful_query_terms(question))
+    allowed_origins = _DIRECT_EVENT_ORIGINS | {"assistant_visible"} if assistant_question else _DIRECT_EVENT_ORIGINS
+
+    def eligible_candidate(cand: CandidateRef, obj: RetrievedObject) -> bool:
+        if cand.key in incompatible:
+            return False
+        if _assistant_reply(obj) and not assistant_question:
+            return False
+        if obj.kind == "event":
+            if obj.origin not in allowed_origins:
+                return False
+            # Long multi-clause user turns with strong semantic alignment may open with "I'm thinking of..."
+            # before stating a real fact; keep strict unasserted filtering on short or lower-similarity turns.
+            sem = _cand_semantic(cand)
+            strict_unasserted = not (len(obj.content) > 180 and sem is not None and sem >= 0.60)
+            if strict_unasserted and _is_unasserted_raw_event(obj):
+                return False
+            if (
+                _ranks_current_values(working)
+                and not _points_to(cand, working)
+                and CONDITIONAL.match(obj.content.lstrip())
+            ):
+                return False
+        return True
+
+    rescued: set[tuple[str, str, int]] = set()
+    multi_intent = asks_for_multiple_items(question)
+    if multi_intent or asks_for_history_or_change(question):
+        multi = sorted(
+            (
+                (score, cand.key)
+                for cand, obj in review_pool
+                if eligible_candidate(cand, obj)
+                and (score := scores.get(candidate_score_key(cand.key))) is not None
+                and score >= 0.18
+            ),
+            reverse=True,
+        )
+        if multi and (kept or multi[0][0] >= 0.22):
+            rescued.update(key for _, key in multi[:6])
+    by_key = {cand.key: obj for cand, obj in review_pool}
+    has_direct_user = any(
+        (obj := by_key.get(key)) is not None and obj.origin in _DIRECT_EVENT_ORIGINS for key in kept | rescued
+    )
+    if not has_direct_user:
+        dual = sorted(
+            (
+                (score, cand.key)
+                for cand, obj in review_pool
+                if eligible_candidate(cand, obj)
+                and (score := scores.get(candidate_score_key(cand.key))) is not None
+                and (
+                    (
+                        score >= 0.35
+                        and (
+                            (_cand_semantic(cand) is not None and _content_term_hits(qterms, obj) >= 2)
+                            or cand.key in structured_anchors
+                        )
+                    )
+                    or (
+                        score >= 0.55
+                        and (
+                            ((sem := _cand_semantic(cand)) is not None and sem >= 0.55)
+                            or _content_term_hits(qterms, obj) >= 2
+                        )
+                    )
+                )
+            ),
+            reverse=True,
+        )
+        rescued.update(key for _, key in dual[:3])
+    else:
+        rescued.update(_secondary_direct_rescues(review_pool, scores, kept | rescued, qterms, eligible_candidate))
+    rescued.update(_complementary_side_keys(review_pool, scores, kept | rescued, question, eligible_candidate))
+    if multi_intent:
+        rescued.update(
+            _dual_channel_aggregation_keys(review_pool, scores, kept | rescued, question, eligible_candidate)
+        )
+    if asks_for_recommendation_or_advice(question):
+        rescued.update(_recommendation_preference_rescues(review_pool, scores, kept | rescued, eligible_candidate))
+    if not kept and not rescued:
+        rescued.update(_dated_window_empty_rescues(review_pool, scores, working, eligible_candidate))
+    if not kept and not rescued:
+        rescued.update(_named_entity_empty_rescues(review_pool, scores, question, qterms, eligible_candidate))
+    return rescued
 
 
 def _inherit_turn_signals(reply: CandidateRef, prompt: CandidateRef, *, in_pool: bool) -> CandidateRef:
@@ -1012,7 +1606,16 @@ def _inherit_turn_signals(reply: CandidateRef, prompt: CandidateRef, *, in_pool:
     )
 
 
-def _rerank_pairs(pairs, verdict, same_session, *, scored_keys, assistant_question=False, preserve_close=False):
+def _rerank_pairs(
+    pairs,
+    verdict,
+    same_session,
+    *,
+    scored_keys,
+    assistant_question=False,
+    personal_question=False,
+    preserve_close=False,
+):
     """Carry raw relevance and the calibrated ranking through both budget passes."""
     scores = {key: score for key, score in verdict.scores if type(score) in (int, float) and isfinite(score)}
     if not scores:
@@ -1027,7 +1630,11 @@ def _rerank_pairs(pairs, verdict, same_session, *, scored_keys, assistant_questi
             0.0
             if score is None
             else _calibrated_relevance(
-                score, obj, same_session=candidate.key in same_session, assistant_question=assistant_question
+                score,
+                obj,
+                same_session=candidate.key in same_session,
+                assistant_question=assistant_question,
+                personal_question=personal_question,
             )
         )
         reranked.append((RerankedCandidate(**{**vars(candidate), "fusion_score": fusion}, rerank_score=score), obj))
@@ -1051,6 +1658,7 @@ def _rerank_pairs(pairs, verdict, same_session, *, scored_keys, assistant_questi
         return (
             candidate.source != "exact_ref",
             assistant_question and not _assistant_reply(obj),
+            personal_question and not assistant_question and _assistant_reply(obj),
             rerank_fallback(candidate),
             candidate.rerank_score is None,
             -score,
@@ -1380,10 +1988,14 @@ class RetrievalPipeline(RecallChannels):
             and not asks_what_held_before(context.query)
         )
         if context is not None and (context.mode in {"auto", "current"} or unscoped_history):
-            # A bare question, an interim deferral stub, and a reply restating
-            # what a recall tool returned in its turn are context, not evidence.
-            # The weight goes on the candidate itself: budget admission re-sorts
-            # on fusion score, and a short question would otherwise win back.
+            # A bare question, an interim deferral stub, an unasserted/denied
+            # raw statement in a current lookup, and a reply restating recall
+            # output are context rather than direct factual evidence.
+            downweight_unasserted = (
+                _ranks_current_values(context)
+                and not asks_what_was_said(context.query)
+                and not _asks_for_assistant(context.query)
+            )
             context_only = {
                 candidate.key
                 for candidate, obj in hydrated
@@ -1391,6 +2003,11 @@ class RetrievalPipeline(RecallChannels):
                 and candidate.source != "exact_ref"
                 and (
                     (obj.origin == "human_direct" and _is_bare_prompt(obj.content))
+                    or (
+                        downweight_unasserted
+                        and (tx is None or not _is_same_session_candidate(tx, obj, context))
+                        and _is_unasserted_raw_event(obj)
+                    )
                     or (
                         _assistant_reply(obj)
                         and _is_ack_stub(obj.content)
@@ -1411,7 +2028,7 @@ class RetrievalPipeline(RecallChannels):
             hydrated,
             key=lambda pair: (
                 -pair[0].fusion_score,
-                -(pair[0].vector_score if pair[0].vector_score is not None else -1.0),
+                -(sem if (sem := _cand_semantic(pair[0])) is not None else -1.0),
                 pair[0].kind,
                 pair[0].ref,
                 pair[0].revision,
@@ -1679,6 +2296,7 @@ class RetrievalPipeline(RecallChannels):
             tx, working, gaps, prefetched=prefetched, aside=aside, timings=timings, release_deadline=release_deadline
         )
         self._collect_requested_reply(tx, working, hydrated, gaps)
+        self._collect_dated_window(tx, working, hydrated, gaps)
         if (
             len(meaningful_query_terms(working.query)) < ECHO_TURN_MIN_TERMS
             or not _query_is_anchored(tx, working.query, remaining=self._remaining(working))
@@ -1739,6 +2357,45 @@ class RetrievalPipeline(RecallChannels):
                 slots -= 1
                 if not slots:
                     return
+
+    def _collect_dated_window(self, tx, working, hydrated, gaps):
+        """Admit direct user turns from a narrow named time window when lexical search missed paraphrases."""
+        gatekeeper = self._effective_gatekeeper
+        if (
+            working.time is None
+            or working.scope is not None
+            or gatekeeper is None
+            or getattr(gatekeeper, "is_off", False) is True
+            or not isinstance(self.storage_reader, RetrievalStorage)
+        ):
+            return
+        windows = tuple((utc_timestamp(start), utc_timestamp(end)) for start, end in working.time.windows)
+        if any(
+            obj.kind == "event" and obj.origin in _DIRECT_EVENT_ORIGINS and _said_within(obj, windows)
+            for _, obj in hydrated
+        ):
+            return
+        if self._hydration_expired(working, gaps, "deadline_exceeded_dated"):
+            return
+        try:
+            with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0):
+                candidates = self.storage_reader.dated_window(tx, working, limit=8)
+        except sqlite3.OperationalError as exc:
+            if not candidate_sql_interrupted(exc):
+                raise
+            gaps.append("deadline_exceeded_dated")
+            return
+        seen = {cand.key for cand, _ in hydrated}
+        for candidate in candidates:
+            if self._hydration_expired(working, gaps, "deadline_exceeded_dated"):
+                return
+            if candidate.key in seen:
+                continue
+            obj = self._hydrate_admit(tx, candidate, working)
+            if obj is not None:
+                score = rrf_score((candidate.rank,), k=self.policy.rrf_k)
+                hydrated.append((replace(candidate, fusion_score=score), obj))
+                seen.add(candidate.key)
 
     def _hydration_expired(self, working, gaps, gap) -> bool:
         if self._remaining(working) > 0:
@@ -2479,6 +3136,7 @@ class RetrievalPipeline(RecallChannels):
                 same_session,
                 scored_keys=by_key,
                 assistant_question=_asks_for_assistant(working.query),
+                personal_question=_personal_query(working, self._admission_query(working), allow_implicit=True),
                 preserve_close=_ranks_current_values(working),
             )
         reordered = self._order_gate_evidence(reordered, pool, working, in_window)
@@ -2521,6 +3179,8 @@ class RetrievalPipeline(RecallChannels):
         approvals = () if verdict.decided_empty else verdict.kept_keys
         kept = set(approvals).intersection(by_key) - prepared.incompatible
         assistant_question = _asks_for_assistant(working.query)
+        question = self._admission_query(working)
+        personal_question = _personal_query(working, question, allow_implicit=True)
         if verdict.scores:
             scores = dict(verdict.scores)
             kept.update(prepared.in_window & by_key.keys())
@@ -2547,13 +3207,26 @@ class RetrievalPipeline(RecallChannels):
                     and CONDITIONAL.match(obj.content.lstrip())
                 ):
                     kept.discard(cand.key)
+            if verdict.backend == "local_onnx":
+                kept.update(
+                    _calibrated_onnx_rescues(
+                        review_pool,
+                        scores,
+                        kept,
+                        prepared.incompatible,
+                        working,
+                        question,
+                        assistant_question=assistant_question,
+                        structured_anchors=prepared.structured_anchors,
+                    )
+                )
             kept.update(
                 _complementary_relations(
                     review_pool,
                     prepared.relation_parents,
                     kept,
                     prepared.incompatible,
-                    self._admission_query(working),
+                    question,
                 )
             )
         kept.difference_update(prepared.incompatible)
@@ -2565,6 +3238,7 @@ class RetrievalPipeline(RecallChannels):
             prepared.same_session,
             scored_keys=by_key,
             assistant_question=assistant_question,
+            personal_question=personal_question,
             preserve_close=_ranks_current_values(working),
         )
         exact = {cand.key for cand, _ in kept_list if cand.source == "exact_ref"}
@@ -2696,9 +3370,9 @@ class RetrievalPipeline(RecallChannels):
         """Rank and prepare a privacy-checked batch before the retrieval read closes."""
         distinct = DistinctContent()
         weighted = (
-            apply_event_proximity_weights(tx, hydrated, working)
+            apply_event_proximity_weights(tx, hydrated, working, assistant_question=_asks_for_assistant(working.query))
             if (
-                working.automatic_injection
+                working.mode in {"auto", "current"}
                 and working.scope is None
                 and working.time is None
                 and self._remaining(working) > 0
@@ -2786,13 +3460,19 @@ class RetrievalPipeline(RecallChannels):
                     and not _is_same_session_candidate(tx, obj, working)
                     and (
                         (working.automatic_injection and obj.origin == "human_direct" and _is_bare_prompt(obj.content))
-                        or (working.time is None and obj.origin == "assistant_visible" and _is_ack_stub(obj.content))
+                        or (
+                            not _asks_for_assistant(working.query)
+                            and obj.origin == "assistant_visible"
+                            and _is_ack_stub(obj.content)
+                        )
                     )
                 ):
                     note_candidate(cand, "bare_question", obj=obj)
                     continue
                 non_bare.append((cand, obj))
             pool = non_bare
+        if review:
+            pool = _select_review_pool(tx, pool, assistant_question=_asks_for_assistant(working.query))
         # Equal bodies occupy one full slot. Each visible session still owns
         # its original record in a current lookup's matching list.
         overflow = (
@@ -2919,6 +3599,9 @@ class RetrievalPipeline(RecallChannels):
                         structured_anchors.add(cand.key)
                     if matches[cand.key]:
                         structured_matches.add(cand.key)
+            incompatible.update(
+                _incompatible_wrong_entity_events(review_pool, question, same_session, joined, target_keys)
+            )
         fallback_full = (
             frozenset(
                 candidate.key

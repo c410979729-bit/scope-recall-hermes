@@ -546,6 +546,20 @@ def test_consolidation_reply_cut_off_at_output_limit_is_a_named_derivation_failu
         assert db.execute("SELECT status,actual_output FROM requests").fetchall() == [("http_200", 512)]
 
 
+@pytest.mark.parametrize("reasoning_field", ["reasoning", "reasoning_content"])
+def test_truncated_reasoning_reply_reports_model_output_truncated(tmp_path, monkeypatch, reasoning_field):
+    config, _, _ = _runtime_config(tmp_path)
+    monkeypatch.setenv("SCOPE_RECALL_TEST_CHAT_KEY", "test-key")
+    message = {"role": "assistant", "content": None, reasoning_field: "working through the turns..."}
+    runtime = build_auxiliary_runtime(
+        config, transport=FakeTransport(lambda **kwargs: (200, _chat_reply(message, "length")))
+    )
+    with pytest.raises(ContractError) as exc:
+        runtime.consolidation.propose([{"role": "user", "content": "bounded input"}], remaining_seconds=2.0)
+    assert exc.value.code == "DERIVATION_INVALID"
+    assert exc.value.field == "model_output_truncated"
+
+
 @pytest.mark.parametrize(
     "message",
     [
@@ -888,6 +902,10 @@ def test_reasoning_none_is_allowed_only_for_opencode_go_route():
         **base, endpoint="https://opencode.ai/zen/go/v1/chat/completions", reasoning_effort="none"
     )
     assert route.reasoning_effort == "none"
+    loopback = ConsolidationRouteConfig(
+        **base, endpoint="http://127.0.0.1:18190/v1/chat/completions", reasoning_effort="none"
+    )
+    assert loopback.reasoning_effort == "none"
     for endpoint in (
         "https://api.deepseek.com/chat/completions",
         "https://opencode.ai/zen/v1/chat/completions",

@@ -203,6 +203,7 @@ SUITES = {
         "tests/unit/test_v410_pillar4_consolidation_resilience.py",
         "tests/unit/test_v410_root_architecture.py",
         "tests/unit/test_v410_unified_pipeline.py",
+        "tests/unit/test_recall_precision_and_coverage.py",
     ],
     "contract": [
         "tests/contract/test_revision_receipts.py",

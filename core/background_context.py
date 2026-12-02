@@ -206,9 +206,11 @@ def task_project_filter(context: TrustedContext, *, anchored: bool = False) -> t
     return where, params
 
 
-def claim_project_matches(tx, context: TrustedContext, ref: str, revision: int) -> bool:
+def claim_project_matches(
+    tx, context: TrustedContext, ref: str, revision: int, *, allow_same_root: bool = False
+) -> bool:
     """Check ownership against the exact version being rendered."""
-    where, params = claim_project_filter(context, revision=revision)
+    where, params = claim_project_filter(context, revision=revision, allow_same_root=allow_same_root)
     return (
         tx._check().execute(f"SELECT 1 FROM claims c WHERE c.claim_id=? AND {where}", (ref, *params)).fetchone()
         is not None
@@ -388,7 +390,10 @@ def personal_profile_candidates(tx, context: SearchContext, reader, clock, gaps:
         if clock.monotonic() >= context.deadline:
             note_truncation(gaps, "profile_deadline", considered=examined, available=len(rows))
             break
-        candidate = CandidateRef("claim", row[0], row[1], "claim_lexical", rank=examined + 1)
+        effective = select_effective(tx.claims.versions(row[0]), context.now)
+        if effective is None:
+            continue
+        candidate = CandidateRef("claim", row[0], effective.revision, "claim_lexical", rank=examined + 1)
         obj = reader.hydrate(tx, candidate, context)
         payload = profile_payload(obj, context)
         if payload is not None and payload.get("subject") == profile_owner(context.trusted_context):
@@ -528,12 +533,19 @@ def background_candidates(
         payload = profile_payload(obj, context)
         if payload is None:
             continue
-        if effective.revision != row[1]:
+        owner = profile_owner(context.trusted_context)
+        if (
+            effective.revision != row[1]
+            and payload.get("subject") != owner
+            and not claim_project_matches(
+                tx, context.trusted_context, candidate.ref, candidate.revision, allow_same_root=True
+            )
+        ):
             continue
         conditions = payload.get("conditions", [])
         text = " ".join(str(payload.get(key, "")) for key in ("subject", "predicate", "value_text", "conditions"))
         hits = len(terms.intersection(lexical_terms(text)))
-        if payload.get("subject") == profile_owner(context.trusted_context) and not hits:
+        if payload.get("subject") == owner and not hits:
             continue
         attribute = (
             effective.scope_id,

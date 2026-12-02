@@ -12,6 +12,7 @@ import ast
 import hashlib
 import json
 import math
+import threading
 import time
 import traceback
 from collections import Counter
@@ -23,7 +24,7 @@ from cases import category_counts, factconsolidation, fixed_splits, locomo, long
 from dataset_files import verify_inputs
 from lab import Lab
 from ports import Ports
-from scoring import BINARY_METRICS, score_local, summarize
+from scoring import BINARY_METRICS, score_local, summarize, summarize_retrieval
 
 ANSWER_SYSTEM = "Answer using only the supplied history. If the history does not answer the question, say so."
 
@@ -69,13 +70,61 @@ def wilson(successes: int, total: int) -> list[float] | None:
 
 
 def score_retrieval(case, lab: Lab, packet: dict) -> dict:
-    """Report session and turn evidence coverage; unlabeled gold stays null."""
+    """Report session/turn evidence coverage and Top-K purity; unlabeled gold stays null."""
     turns, sessions = lab.retrieved_sources(packet)
-    return evidence_metrics(case, turns, sessions)
+    items_fn = getattr(lab, "retrieved_items", None)
+    items = items_fn(packet) if callable(items_fn) else None
+    return evidence_metrics(case, turns, sessions, items=items)
 
 
-def evidence_metrics(case, turns: set, sessions: set) -> dict:
-    """Score the evidence actually selected by the measured retrieval method."""
+def _purity_metrics(case, gold_turns: set[str], gold_sessions: set[str], items: list[dict] | None) -> dict:
+    """Measure Top-K precision, noise-above-answer, clean abstention and noise token share."""
+    empty = {
+        "precision_at_3": None,
+        "precision_at_6": None,
+        "first_gold_rank": None,
+        "noise_above_answer": None,
+        "no_noise_above_answer": None,
+        "clean_abstention": None,
+        "noise_token_ratio": None,
+        "item_count": None if items is None else len(items),
+        "clue_count": None if items is None else sum(1 for item in items if item.get("is_clue")),
+    }
+    if items is None:
+        return empty
+    has_gold = bool(gold_turns or gold_sessions)
+    if not has_gold:
+        if case.category not in {"abstention", "adversarial"}:
+            return empty
+        polluted = bool(items)
+        return {
+            **empty,
+            "noise_above_answer": polluted,
+            "no_noise_above_answer": not polluted,
+            "clean_abstention": not polluted,
+            "noise_token_ratio": 1.0 if polluted else 0.0,
+        }
+    hits = [
+        bool(item["turns"] & gold_turns) if gold_turns else bool(item["sessions"] & gold_sessions) for item in items
+    ]
+    first_rank = next((index + 1 for index, hit in enumerate(hits) if hit), None)
+    top3, top6 = hits[:3], hits[:6]
+    total_tokens = sum(item["tokens"] for item in items)
+    noise_tokens = sum(item["tokens"] for item, hit in zip(items, hits, strict=True) if not hit)
+    polluted = bool(items) and (first_rank is None or first_rank > 1)
+    return {
+        **empty,
+        "precision_at_3": round(sum(top3) / len(top3), 4) if top3 else 0.0,
+        "precision_at_6": round(sum(top6) / len(top6), 4) if top6 else 0.0,
+        "first_gold_rank": first_rank,
+        "noise_above_answer": polluted,
+        "no_noise_above_answer": not polluted,
+        "noise_token_ratio": round(noise_tokens / total_tokens, 4) if total_tokens else 0.0,
+    }
+
+
+def evidence_metrics(case, turns: set, sessions: set, *, items: list[dict] | None = None) -> dict:
+    """Score evidence coverage and Top-K purity for the measured retrieval method."""
     gold_turns = {turn.key for turn in case.turns if turn.answer}
     gold_sessions = set(case.sessions)
     return {
@@ -83,6 +132,7 @@ def evidence_metrics(case, turns: set, sessions: set) -> dict:
         "session_recall_all": gold_sessions <= sessions if gold_sessions else None,
         "turn_recall": len(gold_turns & turns) / len(gold_turns) if gold_turns else None,
         "turn_recall_all": gold_turns <= turns if gold_turns else None,
+        **_purity_metrics(case, gold_turns, gold_sessions, items),
     }
 
 
@@ -102,8 +152,57 @@ def alternative_context(case, ports: Ports, method: str) -> tuple[str, dict, flo
         [{"role": turn.role, "content": turn.content, "at": turn.at, "session": turn.session} for turn in selected],
         ensure_ascii=False,
     )
-    metrics = evidence_metrics(case, {turn.key for turn in selected}, {turn.session for turn in selected})
+    ordered = [
+        {
+            "turns": {turn.key},
+            "sessions": {turn.session},
+            "tokens": max(1, len(turn.content.encode("utf-8")) // 4),
+            "is_clue": False,
+        }
+        for turn in selected
+    ]
+    metrics = evidence_metrics(
+        case, {turn.key for turn in selected}, {turn.session for turn in selected}, items=ordered
+    )
     return context, metrics, (time.perf_counter() - started) * 1000
+
+
+def build_gatekeeper(
+    mode: str, *, model_dir: Path | None = None, min_score: float = 0.75, empty_threshold: float = 0.75
+) -> tuple[object | None, dict]:
+    """Build a shared per-process gatekeeper matching the shipped 4.1.1+ local ONNX path."""
+    if mode == "none":
+        return None, {"mode": "none"}
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    if mode == "off":
+        return CompositeGatekeeper(mode="off"), {"mode": "off"}
+    if mode != "onnx":
+        raise ValueError(f"unsupported_gatekeeper_mode:{mode}")
+    from scope_recall.runtime.local_reranker import (
+        LocalOnnxReranker,
+        resolve_shared_model_dir,
+        warm_local_reranker,
+    )
+
+    target_dir = model_dir.expanduser().resolve() if model_dir is not None else resolve_shared_model_dir()
+    if not warm_local_reranker(target_dir, timeout_seconds=30.0):
+        raise RuntimeError(f"local_onnx_reranker_not_ready:{target_dir}")
+    reranker = LocalOnnxReranker.instance(target_dir)
+
+    def score(query: str, documents, budget: float) -> list[float]:
+        return reranker.score_pairs(query, documents, remaining_seconds=budget)
+
+    gatekeeper = CompositeGatekeeper(
+        mode="auto", local_scorer=score, local_min_score=min_score, local_empty_threshold=empty_threshold
+    )
+    record = {
+        "mode": "onnx",
+        "model_dir": str(target_dir),
+        "local_min_score": min_score,
+        "local_empty_threshold": empty_threshold,
+    }
+    return gatekeeper, record
 
 
 PACKET_STYLES = ("raw", "json", "compact", "outline")
@@ -155,6 +254,78 @@ def isolated(run, case, *, cache_only: bool) -> dict:
         }
 
 
+_REUSED_STORE_INIT_LOCK = threading.Lock()
+
+
+def _history_key(case) -> str:
+    """Stable store directory key for questions that share an identical ordered turn history."""
+    return "hist-" + digest([(t.key, t.session, t.role, t.content, t.at) for t in case.turns])[:15]
+
+
+def _discover_existing_stores(roots: list[Path]) -> dict[str, Path]:
+    """Index settled per-question or shared-history store directories by their directory name."""
+    found: dict[str, Path] = {}
+    for root in roots:
+        bases = [root, *sorted(root.glob("stores-*")), *sorted(root.glob("shard-*/stores-*"))]
+        for base in bases:
+            if not base.is_dir():
+                continue
+            for candidate in sorted(base.iterdir()):
+                if candidate.name not in found and (candidate / "truth" / "memory.sqlite3").is_file():
+                    found[candidate.name] = candidate
+    return found
+
+
+def _reused_store_state(lab: Lab) -> dict:
+    """Read the settled backend state from an existing store without re-running settle."""
+    raw = lab.state()
+    failed = sum(count for _, status, _, count in raw["work"] if status == "failed")
+    blocked = sum(count for status, _, count in raw["candidates"] if status == "blocked")
+    status = "unavailable" if blocked else "failed" if failed else "complete"
+    return {"status": status, "reused_store": True, **raw}
+
+
+def _settle_history_store(
+    case,
+    *,
+    root: Path,
+    ports: Ports,
+    settle_seconds: float,
+) -> tuple[Path, list[dict], dict]:
+    """Capture and settle one shared-history store once before replaying its questions."""
+    store_dir = root / _history_key(case)
+    lab = Lab(store_dir, ports, now=case.turns[0].at, existing=False)
+    try:
+        admissions = []
+        for turn in case.turns:
+            receipt = lab.capture(turn)
+            if receipt.durability != "persisted":
+                admissions.append({"turn": turn.key, "error": receipt.error_code, "gaps": list(receipt.gaps)})
+        state = lab.settle(wall_seconds=settle_seconds)
+        ports.cache.raise_if_missing()
+        return store_dir, admissions, state
+    finally:
+        lab.close()
+
+
+def _open_case_lab(
+    case,
+    *,
+    root: Path,
+    ports: Ports,
+    method: str,
+    gatekeeper,
+    existing_store: Path | None,
+) -> tuple[Lab | None, bool]:
+    """Open either a reused settled store (serialized init) or a fresh per-question store."""
+    if method != "scope-recall":
+        return None, False
+    if existing_store is not None:
+        with _REUSED_STORE_INIT_LOCK:
+            return Lab(existing_store, ports, now=case.turns[0].at, existing=True, gatekeeper=gatekeeper), True
+    return Lab(root / digest(case.id)[:20], ports, now=case.turns[0].at, existing=False, gatekeeper=gatekeeper), False
+
+
 def run_case(  # noqa: PLR0913 - keyword-only settings, one per command-line option of the run
     case,
     *,
@@ -166,20 +337,27 @@ def run_case(  # noqa: PLR0913 - keyword-only settings, one per command-line opt
     dataset="longmemeval",
     settle_seconds=900,
     packet_style="raw",
+    gatekeeper=None,
+    existing_store: Path | None = None,
 ) -> dict:
     """Capture, settle, recall, answer and judge a question without leaking gold."""
     started = time.perf_counter()
-    lab = Lab(root / digest(case.id)[:20], ports, now=case.turns[0].at) if method == "scope-recall" else None
+    lab, reused = _open_case_lab(
+        case, root=root, ports=ports, method=method, gatekeeper=gatekeeper, existing_store=existing_store
+    )
     try:
         admissions = []
         packet, state = None, {"status": "not_required"}
         if lab is not None:
-            for turn in case.turns:
-                receipt = lab.capture(turn)
-                if receipt.durability != "persisted":
-                    admissions.append({"turn": turn.key, "error": receipt.error_code, "gaps": list(receipt.gaps)})
-            state = lab.settle(wall_seconds=settle_seconds)
-            ports.cache.raise_if_missing()
+            if reused:
+                state = _reused_store_state(lab)
+            else:
+                for turn in case.turns:
+                    receipt = lab.capture(turn)
+                    if receipt.durability != "persisted":
+                        admissions.append({"turn": turn.key, "error": receipt.error_code, "gaps": list(receipt.gaps)})
+                state = lab.settle(wall_seconds=settle_seconds)
+                ports.cache.raise_if_missing()
             # The owner is answered from what the store holds when the question is asked, however the queue ended:
             # complete, with work the product gave up on, or still busy when a settle limit ran out (a candidate
             # whose evaluation keeps producing a new revision never settles). Only a missing capability leaves the
@@ -254,7 +432,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cache", type=Path, help="reuse request cache across separate result directories")
     parser.add_argument("--dataset", choices=["longmemeval", "locomo", "factconsolidation"], default="longmemeval")
-    parser.add_argument("--split", choices=["dev", "regression", "sealed"], default="dev")
+    parser.add_argument("--split", choices=["dev", "regression", "sealed", "all"], default="dev")
+    parser.add_argument("--category", action="append", default=[], help="filter selected questions to named categories")
     parser.add_argument("--limit", type=int)
     parser.add_argument(
         "--shard",
@@ -271,6 +450,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cache-only", action="store_true")
     parser.add_argument("--retrieval-only", action="store_true")
     parser.add_argument("--method", choices=["scope-recall", "full-context", "naive-rag"], default="scope-recall")
+    parser.add_argument("--gatekeeper", choices=["none", "off", "onnx"], default="none")
+    parser.add_argument("--reranker-model-dir", type=Path)
+    parser.add_argument("--local-min-score", type=float, default=0.75)
+    parser.add_argument("--local-empty-threshold", type=float, default=0.75)
+    parser.add_argument(
+        "--reuse-stores",
+        action="append",
+        type=Path,
+        default=[],
+        help="directory or shard parent with settled stores to replay recall without re-consolidating",
+    )
+    parser.add_argument(
+        "--share-history-stores",
+        action="store_true",
+        help="settle each distinct turn history once and share it across questions with identical turns",
+    )
     parser.add_argument(
         "--injection-format",
         choices=PACKET_STYLES,
@@ -288,6 +483,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("settle-seconds must be finite and positive")
     if not math.isfinite(args.start_interval_seconds) or args.start_interval_seconds < 0:
         parser.error("start-interval-seconds must be finite and not negative")
+    if not math.isfinite(args.local_min_score) or not math.isfinite(args.local_empty_threshold):
+        parser.error("local reranker thresholds must be finite")
     if args.shard is not None:
         try:
             index, count = (int(part) for part in args.shard.split("/"))
@@ -297,6 +494,35 @@ def parse_args() -> argparse.Namespace:
             parser.error("shard must be K/N with 0 <= K < N")
         args.shard = (index, count)
     return args
+
+
+def _select_cases(
+    dataset: str, split: str, cases: list, data_root: Path, *, categories: list[str] | None = None
+) -> tuple[list, str | None]:
+    """Resolve split selection, optional category filtering, and LongMemEval split-manifest hash."""
+    if dataset == "longmemeval":
+        splits = fixed_splits(cases)
+        split_file = data_root / "longmemeval-splits.json"
+        text = json.dumps(splits, indent=2) + "\n"
+        if split_file.exists() and split_file.read_text(encoding="utf-8") != text:
+            raise ValueError("frozen split differs")
+        split_file.write_text(text, encoding="utf-8")
+        by_id = {case.id: case for case in cases}
+        ids = [*splits["dev"], *splits["regression"], *splits["sealed"]] if split == "all" else splits[split]
+        selected, split_sha = [by_id[qid] for qid in ids], hashlib.sha256(split_file.read_bytes()).hexdigest()
+    elif split == "all":
+        selected, split_sha = list(cases), None
+    else:
+        # Local smoke covers every category rather than taking only the first
+        # conversation or the first FactConsolidation hop class.
+        selected, split_sha = (
+            [next(case for case in cases if case.category == cat) for cat in category_counts(cases)],
+            None,
+        )
+    if categories:
+        allowed = set(categories)
+        selected = [case for case in selected if case.category in allowed]
+    return selected, split_sha
 
 
 def main() -> None:
@@ -310,19 +536,7 @@ def main() -> None:
     manifest = verify_inputs(args.data, args.dataset)
     loader, filename = loaders[args.dataset]
     cases = loader(args.data / filename)
-    if args.dataset == "longmemeval":
-        splits = fixed_splits(cases)
-        split_file = args.data / "longmemeval-splits.json"
-        text = json.dumps(splits, indent=2) + "\n"
-        if split_file.exists() and split_file.read_text(encoding="utf-8") != text:
-            raise ValueError("frozen split differs")
-        split_file.write_text(text, encoding="utf-8")
-        by_id = {case.id: case for case in cases}
-        selected = [by_id[qid] for qid in splits[args.split]]
-    else:
-        # Local smoke covers every category rather than taking only the first
-        # conversation or the first FactConsolidation hop class.
-        selected = [next(case for case in cases if case.category == category) for category in category_counts(cases)]
+    selected, split_sha = _select_cases(args.dataset, args.split, cases, args.data, categories=args.category)
     if args.limit:
         selected = selected[: args.limit]
     # One runner process keeps about two cores busy, since its question threads share one interpreter; a long
@@ -333,10 +547,51 @@ def main() -> None:
     cache = RequestCache(args.cache or args.output / "requests.sqlite3", only=args.cache_only)
     config = json.loads(args.config.read_text(encoding="utf-8")) if args.config else None
     ports = Ports(cache, config, approved=args.approved_endpoint, ledger_root=args.output)
+    gatekeeper, gatekeeper_record = (
+        build_gatekeeper(
+            args.gatekeeper,
+            model_dir=args.reranker_model_dir,
+            min_score=args.local_min_score,
+            empty_threshold=args.local_empty_threshold,
+        )
+        if args.method == "scope-recall"
+        else (None, {"mode": "none"})
+    )
     prompts = official_prompts(args.data / "lme-evaluate-qa.py.txt") if args.dataset == "longmemeval" else {}
     started = time.perf_counter()
+    existing_stores = _discover_existing_stores(args.reuse_stores) if args.reuse_stores else {}
+
+    def lookup_store(case) -> Path | None:
+        return existing_stores.get(digest(case.id)[:20]) or existing_stores.get(_history_key(case))
+
+    if args.reuse_stores and not args.share_history_stores and args.method == "scope-recall":
+        missing = [case.id for case in selected if lookup_store(case) is None]
+        if missing:
+            raise SystemExit(f"missing_reused_stores:{len(missing)}:{missing[:3]}")
     stores = args.output / f"stores-{time.time_ns()}"
-    stores.mkdir()
+    needs_new_stores = args.method == "scope-recall" and any(lookup_store(case) is None for case in selected)
+    if needs_new_stores:
+        stores.mkdir()
+    if args.share_history_stores and args.method == "scope-recall":
+        missing_histories: dict[str, object] = {}
+        for case in selected:
+            if lookup_store(case) is None:
+                missing_histories.setdefault(_history_key(case), case)
+        if missing_histories:
+            with ThreadPoolExecutor(max_workers=min(args.workers, len(missing_histories))) as settle_pool:
+                settled = list(
+                    settle_pool.map(
+                        lambda item: (
+                            item[0],
+                            _settle_history_store(
+                                item[1], root=stores, ports=ports, settle_seconds=args.settle_seconds
+                            ),
+                        ),
+                        missing_histories.items(),
+                    )
+                )
+            for hkey, (store_dir, _admissions, _state) in settled:
+                existing_stores[hkey] = store_dir
 
     def execute(indexed):
         index, case = indexed
@@ -355,6 +610,8 @@ def main() -> None:
                 dataset=args.dataset,
                 settle_seconds=args.settle_seconds,
                 packet_style=args.injection_format,
+                gatekeeper=gatekeeper,
+                existing_store=lookup_store(one),
             ),
             case,
             cache_only=cache.only,
@@ -366,17 +623,17 @@ def main() -> None:
     incomplete = [row for row in results if row["status"] != "complete"]
     results = [row for row in results if row["status"] == "complete"]
     scores = summarize(results, incomplete, fake=args.fake, retrieval_only=args.retrieval_only)
+    retrieval_summary = summarize_retrieval(results)
     report = {
         "schema": "public-bench/1",
         "mode": "fake-smoke" if args.fake else "live",
         "dataset": args.dataset,
         "dataset_manifest": manifest,
         "split": args.split,
-        "split_manifest_sha256": hashlib.sha256(split_file.read_bytes()).hexdigest()
-        if args.dataset == "longmemeval"
-        else None,
+        "split_manifest_sha256": split_sha,
         "method": args.method,
         "injection_format": args.injection_format,
+        "gatekeeper": gatekeeper_record,
         "shard": f"{args.shard[0]}/{args.shard[1]}" if args.shard else None,
         "retrieval_only": args.retrieval_only,
         "models": ports.config,
@@ -393,6 +650,7 @@ def main() -> None:
         "start_interval_seconds": args.start_interval_seconds,
         "total_seconds": time.perf_counter() - started,
         "cache": {"hits": cache.hits, "misses": cache.misses, "operations": dict(cache.operations)},
+        "retrieval_summary": retrieval_summary,
         "scoring": scores,
         "accuracy": scores["accuracy"],
         "accuracy_ci95": wilson(round(scores["accuracy"] * len(results)), len(results))

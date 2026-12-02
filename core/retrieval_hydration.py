@@ -27,8 +27,16 @@ from .candidate_tables import awaits_first_judgement
 from .claim_storage import parse_source_ref
 from .claims import canonical_time, dated_after, holds_instead, select_effective, select_proposal, states_a_value
 from .episodes import source_origin
-from .events import withheld_tool_output
-from .recall_policy import applicability, in_time_window, numbered_link_conflict, numbered_links, parse_time
+from .events import lexical_terms, withheld_tool_output
+from .recall_needs import asks_for_history_or_change
+from .recall_policy import (
+    applicability,
+    in_time_window,
+    meaningful_query_terms,
+    numbered_link_conflict,
+    numbered_links,
+    parse_time,
+)
 from .reflection_validity import reflection_live
 from .resume_compaction import resume_evidence_refs
 from .retrieval import STALE_RESUME_GAPS, CandidateRef, RetrievedObject, SearchContext
@@ -109,6 +117,41 @@ def _prefetch(tx, pairs) -> None:
     prefetch = getattr(tx, "prefetch_sources", None)
     if prefetch is not None:
         prefetch(tuple(pairs))
+
+
+def _obsolete_matches_query(tx, obsolete: tuple, query: str) -> bool:
+    """Whether any superseded claim supported by an event actually touches the query's terms."""
+    qterms = set(meaningful_query_terms(query))
+    if not qterms:
+        return True
+    for claim_ref, rev in obsolete:
+        versions = tx.claims.versions(claim_ref)
+        stated = next((v for v in versions if v.revision == rev), None)
+        head = versions[-1] if versions else None
+        for version in (stated, head):
+            if version is None:
+                continue
+            payload = version.payload or {}
+            parts = [
+                str(payload.get(field, ""))
+                for field in ("subject", "predicate", "value_text")
+                if not str(payload.get(field, "")).startswith(("principal:", "unresolved-source:"))
+            ]
+            for span in payload.get("evidence_spans") or ():
+                if isinstance(span, dict) and isinstance(span.get("quote"), str):
+                    parts.append(span["quote"])
+            if qterms.intersection(lexical_terms(" ".join(parts))):
+                return True
+    return False
+
+
+def _should_withhold_obsolete(tx, obsolete: tuple, only_obsolete: bool, context: SearchContext) -> bool:
+    """Withhold obsolete-only events unless auto mode asks for history or obsolete claims are unrelated."""
+    if not only_obsolete or context.mode not in {"auto", "current"}:
+        return False
+    if context.mode == "auto" and asks_for_history_or_change(context.query):
+        return False
+    return _obsolete_matches_query(tx, obsolete, context.query)
 
 
 def _source_live(tx, ref: str, revision: int) -> bool:
@@ -539,7 +582,7 @@ class RetrievalHydration:
         obsolete, only_obsolete = lineage.source_evidence_status(
             tx, source.ref, source.revision, context.now, include_history=context.mode in {"history", "as_of"}
         )
-        if only_obsolete and context.mode in {"auto", "current"}:
+        if _should_withhold_obsolete(tx, obsolete, only_obsolete, context):
             tx.withheld_evidence.add((source.ref, source.revision))
             return None
         if context.mode in LIVE_MODES and not _source_live(tx, candidate.ref, candidate.revision):
@@ -694,15 +737,26 @@ class RetrievalHydration:
         evidence = self._evidence(tx, "claim", candidate.ref, candidate.revision, context)
         if evidence is None:
             return None
-        quarantined_auto = context.automatic_injection and version.reason in {
-            "other_speaker",
-            "question_not_asserted",
-            "hypothetical_or_undecided",
-            "statement_not_asserted",
-            "relative_scope_not_preserved",
-            "evidence_support_unsupported",
-        }
-        if admitted_proposal and (not _has_first_hand_root(tx, evidence) or quarantined_auto):
+        quarantined_reasons = (
+            {
+                "other_speaker",
+                "question_not_asserted",
+                "hypothetical_or_undecided",
+                "statement_not_asserted",
+                "relative_scope_not_preserved",
+                "evidence_support_unsupported",
+            }
+            if context.automatic_injection
+            else {
+                "other_speaker",
+                "hypothetical_or_undecided",
+                "statement_not_asserted",
+                "relative_scope_not_preserved",
+                "evidence_support_unsupported",
+            }
+        )
+        quarantined_live = context.mode in {"auto", "current"} and version.reason in quarantined_reasons
+        if admitted_proposal and (not _has_first_hand_root(tx, evidence) or quarantined_live):
             # Derived only from assistant echo, or quarantined from third-party/unasserted/ephemeral input.
             return None
         current_effective = (

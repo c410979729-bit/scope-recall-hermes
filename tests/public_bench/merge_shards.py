@@ -16,7 +16,7 @@ from collections import Counter
 from pathlib import Path
 
 from run import wilson
-from scoring import summarize
+from scoring import summarize, summarize_retrieval
 
 #: Report fields that describe the run's conditions; shards that differ in any of them cannot be one run.
 SAME = (
@@ -28,6 +28,7 @@ SAME = (
     "split_manifest_sha256",
     "method",
     "injection_format",
+    "gatekeeper",
     "retrieval_only",
     "models",
     "official_judge_prompts_sha256",
@@ -38,8 +39,8 @@ SAME = (
 )
 
 
-def merge(reports: list[dict], order: list[str]) -> dict:
-    """The single report for ``reports``, rows ordered by ``order`` (the split's question ids)."""
+def merge(reports: list[dict], order: list[str] | None = None) -> dict:
+    """The single report for ``reports``, rows ordered by ``order`` (or question id when absent)."""
     first = reports[0]
     for key in SAME:
         if any(report.get(key) != first.get(key) for report in reports):
@@ -47,11 +48,10 @@ def merge(reports: list[dict], order: list[str]) -> dict:
     count = len(reports)
     if sorted(report.get("shard") or "" for report in reports) != sorted(f"{k}/{count}" for k in range(count)):
         raise ValueError("shards_incomplete")
-    position = {qid: index for index, qid in enumerate(order)}
-    results = sorted((row for report in reports for row in report["results"]), key=lambda row: position[row["id"]])
-    incomplete = sorted(
-        (row for report in reports for row in report["incomplete_results"]), key=lambda row: position[row["id"]]
-    )
+    position = {qid: index for index, qid in enumerate(order)} if order is not None else None
+    key_fn = (lambda row: position[row["id"]]) if position is not None else (lambda row: row["id"])
+    results = sorted((row for report in reports for row in report["results"]), key=key_fn)
+    incomplete = sorted((row for report in reports for row in report["incomplete_results"]), key=key_fn)
     scores = summarize(results, incomplete, fake=first["mode"] == "fake-smoke", retrieval_only=first["retrieval_only"])
     operations: dict[str, dict[str, int]] = {}
     for report in reports:
@@ -63,10 +63,21 @@ def merge(reports: list[dict], order: list[str]) -> dict:
     for report in reports:
         selected.update(report["selected_categories"])
     return {
-        **{key: first[key] for key in SAME[:8]},
+        "schema": first["schema"],
+        "mode": first["mode"],
+        "dataset": first["dataset"],
+        "dataset_manifest": first["dataset_manifest"],
+        "split": first["split"],
+        "split_manifest_sha256": first["split_manifest_sha256"],
+        "method": first["method"],
+        "injection_format": first["injection_format"],
+        "gatekeeper": first.get("gatekeeper", {"mode": "none"}),
         "shard": None,
         "shards": count,
-        **{key: first[key] for key in SAME[8:12]},
+        "retrieval_only": first["retrieval_only"],
+        "models": first["models"],
+        "official_judge_prompts_sha256": first["official_judge_prompts_sha256"],
+        "corpus_categories": first["corpus_categories"],
         "selected_categories": dict(selected),
         "questions": sum(report["questions"] for report in reports),
         "completed_questions": len(results),
@@ -82,6 +93,7 @@ def merge(reports: list[dict], order: list[str]) -> dict:
             "misses": sum(report["cache"]["misses"] for report in reports),
             "operations": operations,
         },
+        "retrieval_summary": summarize_retrieval(results),
         "scoring": scores,
         "accuracy": scores["accuracy"],
         "accuracy_ci95": wilson(round(scores["accuracy"] * len(results)), len(results))
@@ -98,8 +110,12 @@ def main() -> None:
     parser.add_argument("shards", type=Path, nargs="+")
     args = parser.parse_args()
     reports = [json.loads((shard / "results.json").read_text(encoding="utf-8")) for shard in args.shards]
-    splits = json.loads((args.data / "longmemeval-splits.json").read_text(encoding="utf-8"))
-    report = merge(reports, splits[reports[0]["split"]])
+    order: list[str] | None = None
+    if reports[0]["dataset"] == "longmemeval":
+        splits = json.loads((args.data / "longmemeval-splits.json").read_text(encoding="utf-8"))
+        split = reports[0]["split"]
+        order = [*splits["dev"], *splits["regression"], *splits["sealed"]] if split == "all" else splits[split]
+    report = merge(reports, order)
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "results.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({key: value for key, value in report.items() if key not in {"results", "dataset_manifest"}}))

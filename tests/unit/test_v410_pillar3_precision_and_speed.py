@@ -31,7 +31,7 @@ def test_gatekeeper_reviews_candidate_twelve(tmp_path, monkeypatch):
         return [0.17] * (len(documents) - 1) + [0.93]
 
     core, ctx = _store(tmp_path, gatekeeper=CompositeGatekeeper(local_scorer=scorer))
-    sources = [capture(core, ctx, f"Orchard port note number {i}.") for i in range(15)]
+    sources = [capture(core, ctx, f"Orchard port note number {i}.") for i in range(MAX_GATEKEEPER_CANDIDATES + 4)]
     candidates = [
         CandidateRef("event", src.ref, 1, "lexical", fusion_score=2.0 - i / 100) for i, src in enumerate(sources)
     ]
@@ -42,10 +42,12 @@ def test_gatekeeper_reviews_candidate_twelve(tmp_path, monkeypatch):
         return [(cand, hydrate(tx, cand, working)) for cand in candidates], len(candidates), working
 
     monkeypatch.setattr(core.recall_pipeline, "_collect_rounds", collect)
-    result = core.recall(ctx, recall_request(query="Orchard port", mode="current", max_items=15))
-    assert MAX_GATEKEEPER_CANDIDATES == 12
-    assert batches == [12]
-    assert result.items[0].ref == sources[11].ref
+    result = core.recall(
+        ctx, recall_request(query="Orchard port", mode="current", max_items=MAX_GATEKEEPER_CANDIDATES + 4)
+    )
+    assert MAX_GATEKEEPER_CANDIDATES == 24
+    assert batches == [MAX_GATEKEEPER_CANDIDATES]
+    assert result.items[0].ref == sources[MAX_GATEKEEPER_CANDIDATES - 1].ref
     assert result.candidates[0].fusion_score > result.candidates[-1].fusion_score
 
 

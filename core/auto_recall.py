@@ -37,12 +37,16 @@ _FOLLOW_THROUGH = re.compile(
 )
 _SESSION_STATUS = re.compile(
     r"(?:(?:is|are) (?:it|that|this|you|the (?:agent|task|job|run|test|build)) "
-    r"(?:done|finished|running|ready|working|started)(?: yet)?|"
+    r"(?:done|finished|running|ready|working|started|online|up)(?: yet)?|"
     r"(?:did|have) you (?:finish|finished|start|started|delete|deleted)(?: it| that)?|"
     r"(?:any progress|how is it going|what(?:'s| is) the status))|"
+    r"(?:(?:请|帮我|帮忙|你)?(?:再)?(?:去)?(?:查|看|检查|确认)(?:一?下|看|查)?[，,\s]*)?"
     r"(?:(?:你|任务|测试|构建|进程|代理|codex|claude(?: code)?|workbuddy|dsh|hermes)"
     r"(?:已经|在|开始|还在)?(?:开始)?(?:跑|运行|执行|启动|完成|做完|结束|好了)(?:了|了吗|了没|没有|吗|没)?|"
-    r"(?:删(?:除|掉)?|完成|做完|结束|启动|开始|跑起来|好了)(?:了吗|了没|没有|没)|"
+    r"(?:删(?:除|掉)?|完成|做完|结束|启动|开始|跑起来|好了|开机|关机|重启(?:好|完)?|上线|恢复|连上|接通|起来)"
+    r"(?:了吗|了没|没有|没)|"
+    r"好像(?:开机|关机|重启|上线|恢复|好了|完成了|跑起来|连上)了"
+    r"(?:[，,\s]*(?:你)?(?:去)?(?:看看|看下|看一下|查查|查下|查一下|确认一下))?|"
     r"(?:现在)?(?:进度|进展)(?:怎么样|如何|呢)|现在怎么样了)",
     re.I,
 )

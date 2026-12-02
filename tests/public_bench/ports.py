@@ -296,6 +296,8 @@ class EvaluatorChat:
             body["temperature"] = self.route["temperature"]
         if self.route.get("thinking") is not None:
             body["thinking"] = self.route["thinking"]
+        if self.route.get("reasoning_effort") is not None:
+            body["reasoning_effort"] = self.route["reasoning_effort"]
         request = urllib.request.Request(
             self.route["endpoint"], data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST"
         )
@@ -359,12 +361,12 @@ def retry_hint(error: urllib.error.HTTPError) -> float | None:
 
 
 class EvaluatorEmbedding:
-    """Embed baseline histories directly, using the product's Gemini wire encoding.
+    """Embed baseline histories directly, using the route's Gemini or OpenAI-compatible wire encoding.
 
     Public corpus text bypasses product request checks and budget accounting.
-    Credentials travel only in the request header and never enter cache inputs.
-    Requests share one per-minute text window per process, and an HTTP 429 is
-    asked again only as the provider's reply allows.
+    Credentials travel only in the request header over HTTPS (never over plaintext loopback
+    or into cache inputs). Requests share one per-minute text window per process, and an
+    HTTP 429 is asked again only as the provider's reply allows.
     """
 
     def __init__(self, route: dict, *, window: TextWindow | None = None, sleep=time.sleep):
@@ -373,6 +375,17 @@ class EvaluatorEmbedding:
         self.route = EmbeddingRouteConfig(**route)
         self.window = window or _EVALUATOR_WINDOW
         self.sleep = sleep
+
+    def _headers(self, *, dialect: str, endpoint: str) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.route.credential_env is None or not endpoint.startswith("https://"):
+            return headers
+        key = os.environ[self.route.credential_env]
+        if dialect == "gemini":
+            headers["x-goog-api-key"] = key
+        else:
+            headers["Authorization"] = f"Bearer {key}"
+        return headers
 
     def _post(self, request: urllib.request.Request, count: int, timeout: float) -> dict:
         """One chunk's response, waiting for the window, for each named retry wait and once after a stall."""
@@ -398,24 +411,36 @@ class EvaluatorEmbedding:
 
     def _embed(self, texts, *, kind, remaining_seconds):
         from scope_recall.core.recall_policy import encode_embedding_text
-        from scope_recall.runtime.embedding_models import MAX_EMBED_BATCH, _embedding_vectors, build_gemini_embed_body
+        from scope_recall.runtime.embedding_models import (
+            MAX_EMBED_BATCH,
+            _embedding_vectors,
+            build_gemini_embed_body,
+            build_openai_embed_body,
+        )
 
-        if self.route.wire_dialect() != "gemini":
-            raise ValueError("evaluator_embedding_requires_gemini")
+        dialect = self.route.wire_dialect()
+        if dialect not in {"gemini", "openai"}:
+            raise ValueError(f"evaluator_embedding_unsupported_dialect:{dialect}")
         space = self.route.space()
-        encoded = [encode_embedding_text(text, kind=kind) for text in texts]
+        prompt_encoding = space.get("prompt_encoding")
+        encoded = [encode_embedding_text(text, kind=kind, prompt_encoding=prompt_encoding) for text in texts]
+        headers = self._headers(dialect=dialect, endpoint=space["endpoint"])
         vectors = []
         for start in range(0, len(encoded), MAX_EMBED_BATCH):
             chunk = encoded[start : start + MAX_EMBED_BATCH]
-            request = urllib.request.Request(
-                space["endpoint"],
-                data=build_gemini_embed_body(chunk, model=space["model"], dimensions=space["dimensions"]),
-                headers={"Content-Type": "application/json", "x-goog-api-key": os.environ[self.route.credential_env]},
-                method="POST",
-            )
+            if dialect == "gemini":
+                body = build_gemini_embed_body(chunk, model=space["model"], dimensions=space["dimensions"])
+            else:
+                body = build_openai_embed_body(
+                    chunk,
+                    model=space["model"],
+                    dimensions=space["dimensions"],
+                    dimensions_field=self.route.dimensions_field,
+                )
+            request = urllib.request.Request(space["endpoint"], data=body, headers=headers, method="POST")
             payload = self._post(request, len(chunk), remaining_seconds)
             vectors.extend(
-                _embedding_vectors(payload, dialect="gemini", dimensions=space["dimensions"], count=len(chunk))
+                _embedding_vectors(payload, dialect=dialect, dimensions=space["dimensions"], count=len(chunk))
             )
         return tuple(vectors)
 

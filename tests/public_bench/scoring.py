@@ -101,3 +101,38 @@ def summarize(results: list[dict], incomplete: list[dict], *, fake=False, retrie
     )
     score = sum(scores) / len(scores) if complete and not fake and not retrieval_only else None
     return {"status": status, "score": score, "accuracy": score if binary else None, "categories": groups}
+
+
+_RETRIEVAL_METRICS = (
+    "session_recall",
+    "session_recall_all",
+    "turn_recall",
+    "turn_recall_all",
+    "precision_at_3",
+    "precision_at_6",
+    "noise_above_answer",
+    "no_noise_above_answer",
+    "clean_abstention",
+    "noise_token_ratio",
+    "item_count",
+    "clue_count",
+)
+
+
+def _mean_metrics(rows: list[dict]) -> dict[str, float | None]:
+    summary: dict[str, float | None] = {}
+    for key in _RETRIEVAL_METRICS:
+        values = [float(value) for row in rows if (value := (row.get("retrieval") or {}).get(key)) is not None]
+        summary[key] = round(sum(values) / len(values), 4) if values else None
+    return summary
+
+
+def summarize_retrieval(results: list[dict]) -> dict:
+    """Aggregate evidence coverage and Top-K purity metrics overall and per category."""
+    by_category: dict[str, list[dict]] = {}
+    for row in results:
+        by_category.setdefault(row["category"], []).append(row)
+    return {
+        "overall": _mean_metrics(results),
+        "categories": {category: _mean_metrics(rows) for category, rows in sorted(by_category.items())},
+    }

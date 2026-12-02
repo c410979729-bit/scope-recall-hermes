@@ -1963,3 +1963,268 @@ def test_latency_pair_workers_keep_temporary_files_in_the_output_tree(tmp_path, 
         assert Path(launched[0]["TEMP"]).is_dir()
     finally:
         error.close()
+
+
+def test_evaluator_embedding_supports_openai_loopback_without_credentials(tmp_path, monkeypatch):
+    import ports as ports_module
+
+    route = {
+        "credential_env": None,
+        "model": "TEST-local-embed",
+        "endpoint": "http://127.0.0.1:18200/v1/embeddings",
+        "dimensions": 8,
+        "dialect": "openai",
+        "query_prefix": "Query: ",
+        "document_prefix": "Doc: ",
+    }
+    calls = []
+
+    def send(request, *, timeout):
+        body = json.loads(request.data)
+        calls.append((request, body))
+        data = [{"index": i, "embedding": [float(i + 1), *([0.0] * 6), 1.0]} for i in range(len(body["input"]))]
+        return _JsonResponse({"data": data})
+
+    monkeypatch.setattr(ports_module.urllib.request, "urlopen", send)
+    cache = RequestCache(tmp_path / "cache.sqlite3")
+    embedder = CachedEmbedder(EvaluatorEmbedding(route), cache, route)
+    docs = embedder.embed_texts(["TEST alpha", "TEST beta"], remaining_seconds=15)
+    query = embedder.embed_query("TEST gamma")
+    assert len(docs) == 2 and len(query) == 8
+    assert calls[0][0].get_header("Authorization") is None
+    assert calls[0][1]["dimensions"] == 8
+    assert calls[0][1]["input"] == ["Doc: TEST alpha", "Doc: TEST beta"]
+    assert calls[1][1]["input"] == ["Query: TEST gamma"]
+
+
+def test_lab_uses_configured_vector_dimensions_and_wires_gatekeeper(tmp_path):
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    cache = RequestCache(tmp_path / "cache.sqlite3")
+    ports = Ports(cache)
+    ports.config = {**ports.config, "embedding": {"model": "TEST-local", "dimensions": 1024}}
+    gate = CompositeGatekeeper(mode="off")
+    store = Lab(tmp_path / "store", ports, now=_question().at, gatekeeper=gate)
+    try:
+        assert store.companion.dimensions == 1024
+        assert store.core.gatekeeper is gate
+        assert store.core.recall_pipeline.gatekeeper is gate
+        receipt = store.capture(_question().turns[0])
+        ref = receipt.event_refs[0].ref
+        items = store.retrieved_items({"items": [{"evidence_refs": [f"{ref}@1"], "applicability": "trusted scope"}]})
+        assert len(items) == 1
+        assert items[0]["turns"] == {"TEST-turn"} and items[0]["sessions"] == {"TEST-session"}
+        assert items[0]["is_clue"] is False and items[0]["tokens"] >= 1
+    finally:
+        store.close()
+
+
+def test_evidence_metrics_and_retrieval_summary_score_topk_purity_and_abstention():
+    import run
+    from scoring import summarize_retrieval
+
+    answerable = _question()
+    ranked_noise_first = [
+        {"turns": {"TEST-other"}, "sessions": {"TEST-s2"}, "tokens": 30, "is_clue": False},
+        {"turns": {"TEST-turn"}, "sessions": {"TEST-session"}, "tokens": 10, "is_clue": True},
+    ]
+    polluted = run.evidence_metrics(
+        answerable, {"TEST-other", "TEST-turn"}, {"TEST-s2", "TEST-session"}, items=ranked_noise_first
+    )
+    assert polluted["precision_at_3"] == 0.5 and polluted["precision_at_6"] == 0.5
+    assert polluted["first_gold_rank"] == 2
+    assert polluted["noise_above_answer"] is True and polluted["no_noise_above_answer"] is False
+    assert polluted["noise_token_ratio"] == 0.75 and polluted["clue_count"] == 1
+    assert polluted["clean_abstention"] is None
+
+    abstention = Case(
+        "TEST-abs_abs",
+        "abstention",
+        "Unknown?",
+        "2020-02-01T00:00:00Z",
+        "unknown",
+        (),
+        (Turn("TEST-t0", "TEST-s0", "user", "unrelated", "2020-01-01T00:00:00Z", False),),
+    )
+    clean = run.evidence_metrics(abstention, set(), set(), items=[])
+    dirty = run.evidence_metrics(
+        abstention, {"TEST-t0"}, {"TEST-s0"}, items=[{"turns": {"TEST-t0"}, "sessions": {"TEST-s0"}, "tokens": 20}]
+    )
+    assert clean["clean_abstention"] is True and clean["noise_above_answer"] is False
+    assert dirty["clean_abstention"] is False and dirty["noise_above_answer"] is True
+    summary = summarize_retrieval(
+        [
+            {"category": "single-session-user", "retrieval": polluted},
+            {"category": "abstention", "retrieval": clean},
+            {"category": "abstention", "retrieval": dirty},
+        ]
+    )
+    assert summary["overall"]["precision_at_3"] == 0.5
+    assert summary["overall"]["clean_abstention"] == 0.5
+    assert summary["categories"]["abstention"]["noise_above_answer"] == 0.5
+
+
+def test_gatekeeper_differs_in_merge_shards_and_paired_statistics_accepts_purity_metrics(tmp_path, monkeypatch):
+    import merge_shards
+    import paired_statistics
+
+    report, data = _fake_reports(tmp_path, monkeypatch)
+    shards = [report(f"g-shard-{k}", "--shard", f"{k}/2", "--gatekeeper", "off") for k in (0, 1)]
+    order = json.loads((data / "longmemeval-splits.json").read_text(encoding="utf-8"))["dev"]
+    merged = merge_shards.merge(shards, order)
+    assert merged["gatekeeper"] == {"mode": "off"}
+    assert "retrieval_summary" in merged
+    with pytest.raises(ValueError, match="shards_differ:gatekeeper"):
+        merge_shards.merge([{**shards[0], "gatekeeper": {"mode": "none"}}, shards[1]], order)
+
+    before_path, after_path, out_path = tmp_path / "b.json", tmp_path / "a.json", tmp_path / "cmp.json"
+    base = {
+        "dataset": "longmemeval",
+        "dataset_manifest": {},
+        "models": {},
+        "split_manifest_sha256": "s",
+        "official_judge_prompts_sha256": "p",
+        "questions": 2,
+        "incomplete_results": [],
+    }
+    before_path.write_text(
+        json.dumps(
+            {
+                **base,
+                "results": [
+                    {"id": "q1", "category": "abstention", "retrieval": {"clean_abstention": False}},
+                    {"id": "q2", "category": "abstention", "retrieval": {"clean_abstention": True}},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    after_path.write_text(
+        json.dumps(
+            {
+                **base,
+                "results": [
+                    {"id": "q1", "category": "abstention", "retrieval": {"clean_abstention": True}},
+                    {"id": "q2", "category": "abstention", "retrieval": {"clean_abstention": True}},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    paired_statistics.main(
+        [
+            "--before",
+            str(before_path),
+            "--after",
+            str(after_path),
+            "--output",
+            str(out_path),
+            "--metric",
+            "clean_abstention",
+        ]
+    )
+    compared = json.loads(out_path.read_text(encoding="utf-8"))
+    assert compared["metric"] == "clean_abstention" and compared["overall"]["wins"] == 1
+
+
+def test_reuse_stores_replays_recall_without_rebuilding(tmp_path):
+    import run
+    from cache import RequestCache, digest
+    from cases import Case, Turn
+    from ports import Ports
+
+    case = Case(
+        id="TEST-reuse-1",
+        category="single-session-user",
+        question="What color is my desk lamp?",
+        at="2026-02-01T12:00:00+00:00",
+        gold="amber",
+        sessions=("s1",),
+        turns=(
+            Turn("s1:0", "s1", "user", "My desk lamp is amber.", "2026-01-10T10:00:00+00:00", True),
+            Turn("s1:1", "s1", "assistant", "Got it, an amber desk lamp.", "2026-01-10T10:00:10+00:00", False),
+        ),
+    )
+    ports = Ports(RequestCache(tmp_path / "cache.sqlite3"))
+    stores_root = tmp_path / "run-1" / "stores-1"
+    stores_root.mkdir(parents=True)
+    first = run.run_case(
+        case,
+        root=stores_root,
+        ports=ports,
+        prompts={},
+        method="scope-recall",
+        retrieval_only=True,
+    )
+    discovered = run._discover_existing_stores([tmp_path / "run-1"])
+    store_key = digest(case.id)[:20]
+    assert store_key in discovered
+    replayed = run.run_case(
+        case,
+        root=tmp_path / "unused",
+        ports=ports,
+        prompts={},
+        method="scope-recall",
+        retrieval_only=True,
+        existing_store=discovered[store_key],
+    )
+    assert replayed["backend_state"]["reused_store"] is True
+    assert replayed["retrieval"] == first["retrieval"]
+    assert replayed["retrieval"]["turn_recall"] == 1.0
+
+
+def test_share_history_stores_settles_identical_history_once(tmp_path):
+    import run
+    from cache import RequestCache
+    from cases import Case, Turn
+    from ports import Ports
+
+    turns = (
+        Turn("f:0", "row:0", "document", "1. Cobalt runs in Berlin.", "2020-01-01T00:00:00+00:00"),
+        Turn("f:1", "row:0", "document", "2. Amber uses Postgres.", "2020-01-01T00:00:01+00:00"),
+    )
+    c1 = Case("fc-1", "single-hop", "Where does Cobalt run?", "2020-01-02T00:00:00+00:00", '["Berlin"]', (), turns)
+    c2 = Case(
+        "fc-2", "single-hop", "What database does Amber use?", "2020-01-02T00:00:00+00:00", '["Postgres"]', (), turns
+    )
+    assert run._history_key(c1) == run._history_key(c2)
+    ports = Ports(RequestCache(tmp_path / "cache.sqlite3"))
+    stores_root = tmp_path / "run-fc" / "stores-1"
+    stores_root.mkdir(parents=True)
+    store_dir, admissions, state = run._settle_history_store(c1, root=stores_root, ports=ports, settle_seconds=30)
+    assert not admissions and state["status"] == "complete"
+    discovered = run._discover_existing_stores([tmp_path / "run-fc"])
+    assert run._history_key(c2) in discovered and discovered[run._history_key(c2)] == store_dir
+    r1 = run.run_case(
+        c1,
+        root=tmp_path / "u",
+        ports=ports,
+        prompts={},
+        method="scope-recall",
+        retrieval_only=True,
+        existing_store=store_dir,
+    )
+    r2 = run.run_case(
+        c2,
+        root=tmp_path / "u",
+        ports=ports,
+        prompts={},
+        method="scope-recall",
+        retrieval_only=True,
+        existing_store=store_dir,
+    )
+    assert r1["backend_state"]["reused_store"] is True and r2["backend_state"]["reused_store"] is True
+    assert r1["status"] == "complete" and r2["status"] == "complete"
+
+
+def test_select_cases_filters_by_category(tmp_path):
+    import run
+    from cases import Case, Turn
+
+    turn = Turn("f:0", "row:0", "document", "1. Cobalt runs in Berlin.", "2020-01-01T00:00:00+00:00")
+    cases = [
+        Case("mh-1", "multi-hop", "Q1", "2020-01-02T00:00:00+00:00", '["A"]', (), (turn,)),
+        Case("sh-1", "single-hop", "Q2", "2020-01-02T00:00:00+00:00", '["B"]', (), (turn,)),
+    ]
+    selected, _ = run._select_cases("factconsolidation", "all", cases, tmp_path, categories=["single-hop"])
+    assert [case.id for case in selected] == ["sh-1"]
