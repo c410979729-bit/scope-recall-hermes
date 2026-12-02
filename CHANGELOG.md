@@ -1,9 +1,44 @@
 # Changelog
 
-## [4.1.2.dev0]
+## [4.2.0] - 2026-12-02
 
-- **Repository documentation.** Expanded the repository homepage with an architecture overview, host capability matrix,
-  and a Chinese README (`README.zh-CN.md`).
+No schema change is needed: stores from `4.1.x` work directly with this release.
+
+- **Recall precision, coverage, and local ONNX calibration.** Preserved fused semantic similarity scores (`semantic_score`)
+  when lexical channels outrank vector channels in RRF fusion, expanded the gatekeeper review pool to 24 candidates with
+  per-`(session_id, origin)` diversification (`per_session=3`) and protected direct-user vector slots, and added
+  calibrated local ONNX rescue paths for multi-item aggregation, two-sided comparisons, multi-hop secondary facts,
+  open-ended preference/recommendation queries, and named-entity lookups. Humanized speaker labels in structured claim
+  views, raised the default `gatekeeper_text_view` window to 480 characters, and restricted sentence-focus reordering to
+  `human_direct` turns so structured assistant replies keep their original layout.
+- **Relative-time parsing and narrow-window recall.** `query_time` now resolves English and Chinese relative offsets
+  (such as `5 days ago`, `a week ago`, `two weeks ago`, `Wednesday two months ago`, `5天前`, `两周前`, `两个月前`) into
+  tight date windows without relaxing single-day `query_scope` rules. When an active semantic gatekeeper is configured
+  and lexical search finds nothing inside a narrow window (`<= 5 days`), `RetrievalStorage.dated_window` supplies direct
+  user turns from that window for cross-encoder review.
+- **Current-over-outdated accuracy and explicit lookup hygiene.** Extended cross-project and assistant-reply proximity
+  downweighting plus quarantined-proposal filtering to `mode="current"` while preserving current-value ordering and
+  relation expansion contracts. Refined obsolete-source withholding so unrelated claims do not suppress answers while
+  strict `mode="current"` historical boundaries remain intact. Anchored active direct claims ahead of their own earliest
+  evidence in `prioritize_current_claims`, fixed future-revision reads in `background_context`, and expanded unanchored
+  session-status filters in `auto_recall`.
+- **Consolidation route compatibility.** Handled thinking-model responses that terminate with `finish_reason="length"`
+  and empty `content`, and permitted `reasoning_effort="none"` on loopback endpoints.
+- **Benchmarks and documentation.** Added `--reuse-stores`, `--share-history-stores`, `--category`, and Top-K purity /
+  noise-token reporting to `tests/public_bench/run.py`, refreshed `README.md` with an architecture overview, host matrix,
+  and verified benchmark summary, and added `README.zh-CN.md`.
+- **Verification (LongMemEval-S 500q, FactConsolidation, `compare_modes`).** Under identical local routes
+  (`DeepSeek-V4.1-Flash` + `Qwen3-Embedding-4B` + local `hs-rerank-1` ONNX, single-pass automatic recall), accuracy on
+  the strictly blind 300-question LongMemEval-S `sealed` split rose from `52.0%` (`4.1.1`) to `61.7%` (`+9.7pp`,
+  `50 wins / 21 losses`, Holm-significant `p = 0.00077`; `65.8%` on the 275 causally valid questions vs `70.5%` for
+  Naive RAG, `p = 0.14` n.s.), and across all 500 questions rose from `51.2%` to `63.0%` (`+11.8pp`, `p = 5.69e-8`;
+  `67.1%` vs `70.4%` on the 456 causally valid questions, `p = 0.17` n.s.). Against Naive RAG across all 500 questions,
+  `4.2.0` achieved `1.72x` Top-6 precision (`40.2%` vs `23.4%`), `+24.0pp` cleaner top-of-packet ordering (`79.8%` vs
+  `55.8%`, `p = 2.15e-20`), `-30.7pp` lower noise-token ratio (`46.1%` vs `76.8%`), `45%` fewer items per turn (`3.28`
+  vs `6.00`), and higher accuracy on `knowledge-update` (`83.3%` vs `76.4%`; `85.7%` vs `75.5%` on `sealed`) and
+  `single-session-preference` (`33.3%` vs `20.0%`), with `100.0%` abstention on `sealed`. `FactConsolidation
+  single-hop 6k` scored `98.0%` (`100/100` retrieval parity); real-ONNX `compare_modes` passed 14/14 hard limits on
+  `dev` with `outdated_above_current` halved (`6.7% -> 3.3%`) and negated distractors eliminated (`14.3% -> 0.0%`).
 
 ## [4.1.1]
 
