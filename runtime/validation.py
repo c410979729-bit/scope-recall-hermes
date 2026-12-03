@@ -23,9 +23,17 @@ T = TypeVar("T")
 DAILY_COUNTER_MAX = 100_000_000
 
 
+_WORKER_DAY_REQUIRED = frozenset({"installation_id", "day", "used"})
+_WORKER_DAY_OPTIONAL = frozenset({"reserved", "completed"})
+_WORKER_DAY_ALLOWED = _WORKER_DAY_REQUIRED | _WORKER_DAY_OPTIONAL
+
+
 def validate_worker_day(raw: object, installation_id: str) -> dict[str, Any]:
-    """Validate an installation-bound UTC day and its consumed queue-item count."""
-    if type(raw) is not dict or set(raw) != {"installation_id", "day", "used"}:
+    """Validate an installation-bound UTC day and its queue-item counters."""
+    if type(raw) is not dict:
+        raise ValueError("worker_budget_invalid")
+    keys = set(raw)
+    if not _WORKER_DAY_REQUIRED <= keys or not keys <= _WORKER_DAY_ALLOWED:
         raise ValueError("worker_budget_invalid")
     if raw["installation_id"] != installation_id:
         raise ValueError("worker_budget_binding_mismatch")
@@ -33,6 +41,9 @@ def validate_worker_day(raw: object, installation_id: str) -> dict[str, Any]:
     if type(day) is not str or date.fromisoformat(day).isoformat() != day:
         raise ValueError("worker_budget_invalid")
     strict_int("worker_budget_invalid", raw["used"], minimum=0, maximum=DAILY_COUNTER_MAX)
+    for optional in _WORKER_DAY_OPTIONAL:
+        if optional in raw:
+            strict_int("worker_budget_invalid", raw[optional], minimum=0, maximum=DAILY_COUNTER_MAX)
     return raw
 
 

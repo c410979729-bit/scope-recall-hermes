@@ -11,10 +11,11 @@ import argparse
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from ..core.file_lock import advisory_file_lock
 from .scheduling import SupervisorControl, next_wake, read_control
-from .worker_entry import credential_environment, load_config, write_worker_metadata
+from .worker_entry import credential_environment, ignored_env_file_keys, load_config, write_worker_metadata
 from .worker_launch import launch_worker
 
 
@@ -39,13 +40,22 @@ def resume_once(config_path, *, launcher=launch_worker, now=None):
             pass
     except TimeoutError:
         return dict(status="running", launched=False)
-    environment = credential_environment(config, control.get("env_file"))
+    raw_allow = control.get("env_allow")
+    if raw_allow is not None and not isinstance(raw_allow, list):
+        raise ValueError("autostart_env_allow_invalid")
+    allowed = tuple(raw_allow or ())
+    environment = credential_environment(config, control.get("env_file"), allowed_names=allowed)
+    ignored = ignored_env_file_keys(config, control.get("env_file"), allowed_names=allowed)
     worker = launcher(path, python_executable=control["python_executable"], detach_output=True, environment=environment)
-    write_worker_metadata(
-        config.binding.data_directory / "runtime-autostart-status.json",
-        dict(installation_id=config.binding.installation_id, last_wake_at=now.isoformat(), last_worker_pid=worker.pid),
+    status_record: dict[str, Any] = dict(
+        installation_id=config.binding.installation_id, last_wake_at=now.isoformat(), last_worker_pid=worker.pid
     )
-    return dict(status="launched", launched=True, worker_pid=worker.pid)
+    result: dict[str, Any] = dict(status="launched", launched=True, worker_pid=worker.pid)
+    if ignored:
+        status_record["ignored_env_keys"] = list(ignored)
+        result["ignored_env_keys"] = list(ignored)
+    write_worker_metadata(config.binding.data_directory / "runtime-autostart-status.json", status_record)
+    return result
 
 
 def main(argv=None):

@@ -848,3 +848,47 @@ def test_the_doctor_flags_an_operator_timer_whose_interpreter_cannot_import_pack
     assert "autostart_python_invalid" in result.capability_gaps
     [check] = [item for item in result.checks if item["name"] == "autostart"]
     assert check["result"] == "python_invalid"
+
+
+def test_the_doctor_flags_never_woken_operator_timer_and_ignored_env_keys(app, monkeypatch, tmp_path):
+    """Enabled ``operator_timer`` without wakes flags ``autostart_never_woken``; ignored ``SCOPE_RECALL_*`` keys gap."""
+    import os
+    import sys
+    import time
+    from pathlib import Path
+
+    from scope_recall.maintenance import autostart
+
+    _core, ctx = app
+    _config_, path = _config(ctx)
+    env_file = tmp_path / "TEST-ignored.env"
+    env_file.write_text("EXTRA_WORKER_FLAG=do_not_leak_value\n", encoding="utf-8")
+    monkeypatch.setattr(autostart, "_windows", lambda: False)
+    autostart.apply(autostart.plan(path, Path(sys.executable), user_id=None, env_file=env_file))
+    control_file = ctx.binding.data_directory / "runtime-autostart.json"
+    stale = time.time() - 3600
+    os.utime(control_file, (stale, stale))
+    (ctx.binding.data_directory / "installation.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(doctor, "load_binding", lambda *args: (ctx.binding, ctx.binding.data_directory))
+    monkeypatch.setattr(doctor, "_hermes_data_dir", lambda root: ctx.binding.data_directory)
+
+    result = doctor.run_doctor(host="hermes", instance_root=ctx.binding.data_directory)
+    assert result.autostart_status == "operator_timer_never_woken"
+    assert "autostart_never_woken" in result.capability_gaps
+    # Unrelated host env keys stay informational in checks without marking a healthy shared .env degraded.
+    assert "autostart_env_keys_ignored" not in result.capability_gaps
+    env_checks = [item for item in result.checks if item["name"] == "autostart_env"]
+    assert len(env_checks) == 1
+    assert "EXTRA_WORKER_FLAG" in env_checks[0]["detail"]
+    assert "do_not_leak_value" not in env_checks[0]["detail"]
+
+    # An ignored SCOPE_RECALL_* key is an actionable configuration mismatch and raises a capability gap.
+    env_file.write_text(
+        "EXTRA_WORKER_FLAG=do_not_leak_value\nSCOPE_RECALL_HERMES_ATTEMPT_AUTHORIZATION=secret_token\n",
+        encoding="utf-8",
+    )
+    result2 = doctor.run_doctor(host="hermes", instance_root=ctx.binding.data_directory)
+    assert "autostart_env_keys_ignored" in result2.capability_gaps
+    env_checks2 = [item for item in result2.checks if item["name"] == "autostart_env"]
+    assert "SCOPE_RECALL_HERMES_ATTEMPT_AUTHORIZATION" in env_checks2[0]["detail"]
+    assert "secret_token" not in env_checks2[0]["detail"]

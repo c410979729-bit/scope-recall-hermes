@@ -96,10 +96,35 @@ _WORKER_ENV_NAMES = (
 )
 
 
-def _worker_environment(config_path: Path, environment: dict[str, str] | None) -> dict[str, str]:
+def _autostart_env_allow(config) -> set[str]:
+    """Read validated explicit ``env_allow`` names from this installation's autostart control file, if present."""
+    from .scheduling import read_control
+    from .worker_entry import _validate_env_allow
+
+    try:
+        control = read_control(config)
+    except (OSError, ValueError):
+        return set()
+    raw_allow = control.get("env_allow") if isinstance(control, dict) else None
+    if not isinstance(raw_allow, list) or not raw_allow:
+        return set()
+    try:
+        return _validate_env_allow(raw_allow)
+    except ValueError:
+        return set()
+
+
+def _worker_environment(
+    config_path: Path,
+    environment: dict[str, str] | None,
+    *,
+    allowed_env_names: tuple[str, ...] | list[str] = (),
+) -> dict[str, str]:
     """Select child settings and declared route credentials, with caller values taking precedence.
 
-    Overrides pass through the same selection as the parent, including explicitly requested deployment names.
+    Overrides pass through the same selection as the parent, including explicitly requested deployment names
+    and explicit ``env_allow`` keys from the store's validated autostart control file or ``allowed_env_names``
+    (always subject to ``WORKER_ENVIRONMENT_FORBIDDEN``).
     Windows aliases merge case-insensitively; the last explicit item in mapping iteration order wins when aliases
     collide. POSIX names remain distinct. Values may contain secrets, and the watchdog's descendants inherit the
     selected environment without a separate filtering policy.
@@ -113,7 +138,12 @@ def _worker_environment(config_path: Path, environment: dict[str, str] | None) -
     if windows:
         overrides = {name.upper(): value for name, value in overrides.items()}
     source = ChainMap(overrides, os.environ)
-    names: set[str] = set(_WORKER_ENV_NAMES) | set(config.worker_environment_names)
+    names: set[str] = (
+        set(_WORKER_ENV_NAMES)
+        | set(config.worker_environment_names)
+        | _autostart_env_allow(config)
+        | set(allowed_env_names)
+    )
     # Plugin-owned settings include runtime authorization paths and the isolated test process guard.
     names.update(name for name in source if name.startswith("SCOPE_RECALL_"))
     auxiliary = config.auxiliary

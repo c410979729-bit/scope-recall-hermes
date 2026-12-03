@@ -65,22 +65,51 @@ def load_config(path: str | Path) -> RuntimeInstanceConfig:
     return RuntimeInstanceConfig.from_mapping(raw)
 
 
-def credential_environment(config, env_file):
-    """Read only the configured credential keys; never execute/interpolate dotenv."""
-    names = {
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MAX_IGNORED_ENV_KEYS = 32
+
+
+def _validate_env_allow(allowed_names) -> set[str]:
+    """Validate explicit env-file allowlist key names; reject malformed or loader-forbidden identifiers."""
+    if not allowed_names:
+        return set()
+    from .instance_config import WORKER_ENVIRONMENT_FORBIDDEN
+
+    validated: set[str] = set()
+    for raw in allowed_names:
+        if type(raw) is not str or not _ENV_KEY_RE.fullmatch(raw) or raw.upper() in WORKER_ENVIRONMENT_FORBIDDEN:
+            raise ValueError("autostart_env_allow_invalid")
+        validated.add(raw)
+    return validated
+
+
+def _configured_credential_names(config) -> set[str]:
+    return {
         name
         for route in (getattr(config.auxiliary, "embedding", None), getattr(config.auxiliary, "consolidation", None))
         if route is not None and (name := getattr(route, "credential_env", None))
     }
-    if not env_file or not names:
-        return {}
+
+
+def _parse_env_file(env_file, allowed_names: set[str]) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Read only ``allowed_names`` from ``env_file``; return ``(values, ignored_key_names)``."""
     path = Path(env_file)
-    if not path.is_absolute() or path.is_symlink() or path.stat().st_size > 1048576:
+    if (
+        not path.is_absolute()
+        or any(_is_reparse_point(part) for part in (path, *path.parents))
+        or not path.is_file()
+        or path.stat().st_size > 1048576
+    ):
         raise ValueError("autostart_environment_invalid")
-    result = {}
+    result: dict[str, str] = {}
+    ignored: set[str] = set()
     for line in path.read_text(encoding="utf-8-sig").splitlines():
         match = re.fullmatch(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*", line)
-        if match is None or match[1] not in names:
+        if match is None:
+            continue
+        key = match[1]
+        if key not in allowed_names:
+            ignored.add(key)
             continue
         value = match[2]
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
@@ -88,8 +117,34 @@ def credential_environment(config, env_file):
         else:
             value = re.split(r"\s+#", value, maxsplit=1)[0]
         if value and "\x00" not in value and len(value) <= 8192:
-            result[match[1]] = value
-    return result
+            result[key] = value
+    return result, tuple(sorted(ignored)[:_MAX_IGNORED_ENV_KEYS])
+
+
+def credential_environment(config, env_file, *, allowed_names=()):
+    """Read configured credential keys plus explicit ``allowed_names``; never execute/interpolate dotenv."""
+    names = _configured_credential_names(config) | _validate_env_allow(allowed_names)
+    if not env_file or not names:
+        return {}
+    return _parse_env_file(env_file, names)[0]
+
+
+def inspect_env_file_keys(config, env_file, *, allowed_names=()) -> tuple[str, ...]:
+    """Validate ``env_file`` and ``allowed_names``, returning sorted unforwarded key names (never values)."""
+    if not env_file:
+        return ()
+    names = _configured_credential_names(config) | _validate_env_allow(allowed_names)
+    return _parse_env_file(env_file, names)[1]
+
+
+def ignored_env_file_keys(config, env_file, *, allowed_names=()) -> tuple[str, ...]:
+    """Return sorted key names present in ``env_file`` that will not be forwarded (never values)."""
+    if not env_file:
+        return ()
+    try:
+        return inspect_env_file_keys(config, env_file, allowed_names=allowed_names)
+    except (OSError, UnicodeError, ValueError):
+        return ()
 
 
 def host_process_credential_environment(runtime_config_path, env_file):
@@ -327,6 +382,8 @@ def _persist_worker_status_unlocked(
             "deferred",
             "recovered",
             "daily_queue_used",
+            "daily_queue_reserved",
+            "daily_queue_completed",
             "pending_work",
             "failed_work",
             "terminal_failed_work",
@@ -379,8 +436,18 @@ def _reserve_daily_work(config: RuntimeInstanceConfig) -> tuple[Path, dict[str, 
     if prior.get("installation_id") not in (None, config.binding.installation_id):
         raise ValueError("worker_budget_binding_mismatch")
     day = utc_now()[:10]
-    used = prior.get("used", 0) if prior.get("day") == day else 0
+    same_day = prior.get("day") == day
+    used = prior.get("used", 0) if same_day else 0
     if type(used) is not int or not 0 <= used <= DAILY_COUNTER_MAX:
+        raise ValueError("worker_budget_invalid")
+    reserved_total = prior.get("reserved", used) if same_day else 0
+    completed_total = prior.get("completed", used) if same_day else 0
+    if (
+        type(reserved_total) is not int
+        or not 0 <= reserved_total <= DAILY_COUNTER_MAX
+        or type(completed_total) is not int
+        or not 0 <= completed_total <= DAILY_COUNTER_MAX
+    ):
         raise ValueError("worker_budget_invalid")
     # 0 means uncapped: take a full page every pass and let the auxiliary ledger,
     # the only layer that knows what a request costs, be the limit.  The counter
@@ -390,7 +457,13 @@ def _reserve_daily_work(config: RuntimeInstanceConfig) -> tuple[Path, dict[str, 
         if config.daily_work_limit == 0
         else min(config.max_items, max(0, config.daily_work_limit - used))
     )
-    state = dict(installation_id=config.binding.installation_id, day=day, used=used + count)
+    state = dict(
+        installation_id=config.binding.installation_id,
+        day=day,
+        used=min(DAILY_COUNTER_MAX, used + count),
+        reserved=min(DAILY_COUNTER_MAX, reserved_total + count),
+        completed=completed_total,
+    )
     write_worker_metadata(path, state)
     return path, state, count
 
@@ -464,7 +537,13 @@ def _report(
 
 
 def _drain_once(config: RuntimeInstanceConfig, instance: Any, deadline: float) -> dict[str, Any]:
+    prior_day_meta = read_worker_metadata(worker_metadata_path(config, "runtime-worker-day.json"))
     budget_path, budget_state, reserved = _reserve_daily_work(config)
+    prior_used = (
+        prior_day_meta.get("used", 0)
+        if prior_day_meta.get("day") == budget_state.get("day") and type(prior_day_meta.get("used")) is int
+        else None
+    )
     # Read before draining so the status file describes the pass it reports
     # on.  A refusing provider is reported, never used to cut the page:
     # core/worker already stands a rate-limited work type down for the rest of
@@ -489,7 +568,11 @@ def _drain_once(config: RuntimeInstanceConfig, instance: Any, deadline: float) -
         )
         for item in receipt.items
     )
-    budget_state["used"] -= max(0, reserved - used)
+    if prior_used is not None and 0 <= prior_used <= DAILY_COUNTER_MAX:
+        budget_state["used"] = min(DAILY_COUNTER_MAX, prior_used + used)
+    else:
+        budget_state["used"] = max(0, min(DAILY_COUNTER_MAX, budget_state["used"] - max(0, reserved - used)))
+    budget_state["completed"] = min(DAILY_COUNTER_MAX, int(budget_state.get("completed", 0)) + used)
     write_worker_metadata(budget_path, budget_state)
     background_gaps = tuple(instance.background_gaps)
     # A held provider is the one refusal that does steer the pass: its work
@@ -506,6 +589,8 @@ def _drain_once(config: RuntimeInstanceConfig, instance: Any, deadline: float) -
     payload.update(counts)
     payload["source_only"] = sum(item.disposition == "source_only" for item in receipt.items)
     payload["daily_queue_used"] = budget_state["used"]
+    payload["daily_queue_reserved"] = budget_state["reserved"]
+    payload["daily_queue_completed"] = budget_state["completed"]
     # The admission counts scan every source's JSON and the queue age walks every
     # queued row; a pass reports ``source_only`` from its own items and its depth
     # from a count, and the doctor is where the age is read.
@@ -842,8 +927,8 @@ def run_retry_failed(
             instance.close()
 
 
-def load_credential_environment(config_path: str | Path, env_file: str | Path) -> int:
-    """Put the credential names this instance's config declares into this process.
+def load_credential_environment(config_path: str | Path, env_file: str | Path, *, allowed_names=()) -> int:
+    """Put the credential names this instance's config declares (plus explicit ``allowed_names``) into this process.
 
     Without this, a pass started by hand would reach every provider with nothing: the
     scheduled wake carries the environment, and this entry point has no other way to
@@ -852,12 +937,14 @@ def load_credential_environment(config_path: str | Path, env_file: str | Path) -
     success that had done nothing.
 
     Reads under the same contract as the autostart wake and the Codex hook: only the
-    names the trusted runtime config declares, never an interpolated dotenv, and never
-    overwriting a variable this process was already given, so the wake's own
-    environment always wins.  Returns how many names were set, never their values.
+    names the trusted runtime config declares (and explicitly allowed names), never an
+    interpolated dotenv, and never overwriting a variable this process was already given,
+    so the wake's own environment always wins.  Returns how many names were set, never their values.
     """
     added = 0
-    for name, value in credential_environment(load_config(config_path), str(env_file)).items():
+    for name, value in credential_environment(
+        load_config(config_path), str(env_file), allowed_names=allowed_names
+    ).items():
         if name not in os.environ:
             os.environ[name] = value
             added += 1
@@ -873,13 +960,26 @@ def main(argv: list[str] | None = None) -> int:
         "instance's runtime config declares; a scheduled wake "
         "carries them in its environment instead.",
     )
+    parser.add_argument(
+        "--env-allow",
+        action="append",
+        default=None,
+        help="Extra key name(s) from --env-file to load (repeatable or comma-separated).",
+    )
     parser.add_argument("--retry-failed", nargs="+", type=int, metavar="WORK_ID")
     parser.add_argument("--retry-operation-id")
     parser.add_argument("--memory-epoch", type=int)
     args = parser.parse_args(argv)
     if args.env_file is not None:
+        allowed: list[str] = []
+        for entry in args.env_allow or ():
+            parts = [part.strip() for part in entry.split(",")]
+            if not parts or any(not part for part in parts):
+                sys.stderr.write("worker_entry:env_file_invalid:ValueError\n")
+                return 2
+            allowed.extend(parts)
         try:
-            load_credential_environment(args.config, args.env_file)
+            load_credential_environment(args.config, args.env_file, allowed_names=allowed)
         except (OSError, ValueError) as exc:
             # Never run a pass believing it has credentials it does not: a pass that
             # cannot ask is the failure this argument exists to prevent.

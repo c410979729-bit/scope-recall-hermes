@@ -620,6 +620,20 @@ def close_audience_workers(host: TrustedHostRuntime, *, detach: bool) -> None:
                     pass
 
 
+def resume_tick(config_path: str | Path) -> dict[str, Any]:
+    """Run one bounded, idempotent autostart wake for a store kept alive by this host.
+
+    Delegates to ``scope_recall.runtime.resume_entry.resume_once`` and never raises, so host
+    event loops in container environments without systemd or cron can schedule periodic wakes.
+    """
+    from scope_recall.runtime.resume_entry import resume_once
+
+    try:
+        return dict(resume_once(config_path))
+    except Exception as exc:  # noqa: BLE001 - host tick contract: never raise
+        return {"status": "failed", "launched": False, "error_type": type(exc).__name__}
+
+
 __all__ = [
     "GAP_BINDING_MISMATCH",
     "GAP_INVALID",
@@ -629,5 +643,6 @@ __all__ = [
     "TrustedHostRuntime",
     "attach_trusted_host_runtime",
     "bindings_match",
+    "resume_tick",
     "write_ephemeral_worker_config",
 ]

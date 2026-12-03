@@ -297,3 +297,195 @@ def test_no_gui_interpreter_fails_closed_instead_of_registering_a_flashing_task(
     monkeypatch.setattr(windows_wake.subprocess, "run", probe)
     with pytest.raises(ValueError, match="^autostart_gui_interpreter_unavailable$"):
         windows_wake.wake_command(python, tmp_path / "config.json")
+
+
+def test_env_allow_forwards_explicit_keys_and_reports_ignored_key_names(tmp_path, monkeypatch):
+    """Explicit ``--env-allow`` forwards non-credential keys while unallowed keys are reported by name only."""
+    from datetime import timedelta
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from scope_recall.runtime.resume_entry import resume_once
+    from scope_recall.runtime.worker_entry import read_worker_metadata
+    from test_finite_supervisor import NOW, fixture, queue
+
+    core, config, written = fixture(tmp_path)
+    path = config.binding.data_directory / "runtime-config.json"
+    path.write_bytes(written.read_bytes())
+    env = tmp_path / "TEST-worker.env"
+    env.write_text("ALLOWED_FLAG=yes_value\nUNLISTED_KEY=secret_should_not_appear\n", encoding="utf-8")
+    monkeypatch.setattr(autostart, "_windows", lambda: False)
+
+    planned = autostart.plan(path, Path(sys.executable), user_id=None, env_file=env, env_allow=["ALLOWED_FLAG"])
+    assert planned["env_allow"] == ["ALLOWED_FLAG"]
+    assert planned["ignored_env_keys"] == ["UNLISTED_KEY"]
+    assert "secret_should_not_appear" not in json.dumps(planned)
+
+    enabled = autostart.apply(planned)
+    assert enabled["ignored_env_keys"] == ["UNLISTED_KEY"]
+
+    seen_env: dict[str, str] = {}
+    queue(core, config, due=NOW)
+    resumed = resume_once(
+        path,
+        launcher=lambda *args, **kwargs: seen_env.update(kwargs.get("environment") or {}) or SimpleNamespace(pid=77),
+        now=NOW + timedelta(minutes=1),
+    )
+    assert resumed["launched"] is True
+    assert resumed["ignored_env_keys"] == ["UNLISTED_KEY"]
+    assert seen_env == {"ALLOWED_FLAG": "yes_value"}
+
+    # Verify the real worker_launch._worker_environment honors control's env_allow and blocks loader injection keys.
+    from scope_recall.runtime.worker_launch import _worker_environment
+
+    child_env = _worker_environment(path, {**seen_env, "LD_PRELOAD": "/tmp/bad.so"})
+    assert child_env.get("ALLOWED_FLAG") == "yes_value"
+    assert "LD_PRELOAD" not in child_env
+
+    status = read_worker_metadata(config.binding.data_directory / "runtime-autostart-status.json")
+    assert status["ignored_env_keys"] == ["UNLISTED_KEY"]
+    assert "secret_should_not_appear" not in json.dumps(status)
+
+    for bad in ("BAD-NAME", "LD_PRELOAD", "PYTHONSTARTUP", "", "FOO,,BAR"):
+        with pytest.raises(ValueError, match="^autostart_env_allow_invalid$"):
+            autostart.plan(path, Path(sys.executable), user_id=None, env_file=env, env_allow=[bad])
+
+
+def test_posix_enable_install_reports_no_scheduler_available_with_wake_command(tmp_path, monkeypatch, capsys):
+    """Without systemd or crontab, ``enable --install`` writes control and reports ``no_scheduler_available``."""
+    from pathlib import Path
+
+    from scope_recall.runtime.scheduling import read_control
+    from test_finite_supervisor import fixture
+
+    _core, config, written = fixture(tmp_path)
+    path = config.binding.data_directory / "runtime-config.json"
+    path.write_bytes(written.read_bytes())
+    monkeypatch.setattr(autostart, "_windows", lambda: False)
+    monkeypatch.setattr(autostart.shutil, "which", lambda _name: None)
+
+    code = autostart.main(["enable", "--config", str(path), "--python", str(Path(sys.executable)), "--install"])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert out["status"] == "no_scheduler_available"
+    assert out["code"] == "no_scheduler_available"
+    assert out["installed"] is None
+    assert "resume_entry" in out["wake_command_shell"]
+    control = read_control(config)
+    assert control is not None and control["enabled"] is True and control["registration"] == "operator_timer"
+
+
+def test_posix_enable_install_crontab_is_idempotent_and_disable_removes_it(tmp_path, monkeypatch):
+    """Opt-in ``--install`` writes an idempotent tagged crontab line and ``disable`` removes it."""
+    from pathlib import Path
+
+    from scope_recall.runtime.scheduling import read_control
+    from test_finite_supervisor import fixture
+
+    _core, config, written = fixture(tmp_path)
+    path = config.binding.data_directory / "runtime-config.json"
+    path.write_bytes(written.read_bytes())
+    monkeypatch.setattr(autostart, "_windows", lambda: False)
+    monkeypatch.setattr(autostart, "_has_systemd_user", lambda: False)
+    monkeypatch.setattr(autostart.shutil, "which", lambda name: "/usr/bin/crontab" if name == "crontab" else None)
+
+    store = {"crontab": "0 * * * * /usr/bin/true\n"}
+
+    def fake_run(cmd, **kwargs):
+        if cmd == ["crontab", "-l"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=store["crontab"], stderr="")
+        if cmd == ["crontab", "-"]:
+            store["crontab"] = kwargs["input"]
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(autostart.subprocess, "run", fake_run)
+    planned = autostart.plan(path, Path(sys.executable), user_id=None)
+    first = autostart.apply(planned, install=True)
+    second = autostart.apply(planned, install=True)
+    assert first["status"] == "installed" and first["installed"] == "crontab"
+    assert second["installed"] == "crontab"
+    marker = f"# scope-recall:{planned['task_name']}"
+    assert store["crontab"].count(marker) == 1
+    assert "0 * * * * /usr/bin/true" in store["crontab"]
+    assert read_control(config)["registration"] == "crontab"
+
+    paused = autostart.disable(path, remove=False)
+    assert paused["status"] == "paused"
+    assert marker in store["crontab"], "pausing keeps the crontab line while control.enabled=False stops wakes"
+
+    # Re-enabling without --install transitions back to operator_timer and cleans up the prior crontab entry.
+    re_enabled = autostart.apply(autostart.plan(path, Path(sys.executable), user_id=None), install=False)
+    assert re_enabled["registration"] == "operator_timer"
+    assert marker not in store["crontab"]
+
+    # Re-install crontab and verify explicit removal also cleans it up.
+    autostart.apply(planned, install=True)
+    assert marker in store["crontab"]
+    removed = autostart.disable(path, remove=True)
+    assert removed["status"] == "removed"
+    assert marker not in store["crontab"]
+    assert "0 * * * * /usr/bin/true" in store["crontab"]
+
+
+def test_posix_enable_install_systemd_user_and_disable_removes_units(tmp_path, monkeypatch):
+    """Opt-in ``--install`` installs systemd user units when available and removes them on ``disable(remove=True)``."""
+    from pathlib import Path
+
+    from scope_recall.runtime.scheduling import read_control
+    from test_finite_supervisor import fixture
+
+    _core, config, written = fixture(tmp_path)
+    path = config.binding.data_directory / "runtime-config.json"
+    path.write_bytes(written.read_bytes())
+    xdg_dir = tmp_path / "TEST-xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.setattr(autostart, "_windows", lambda: False)
+    monkeypatch.setattr(autostart.shutil, "which", lambda name: "/usr/bin/systemctl" if name == "systemctl" else None)
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(autostart.subprocess, "run", fake_run)
+    planned = autostart.plan(path, Path(sys.executable), user_id=None)
+    applied = autostart.apply(planned, install=True)
+    assert applied["status"] == "installed" and applied["installed"] == "systemd_user"
+    unit_dir = xdg_dir / "systemd" / "user"
+    unit_base = planned["task_name"].lower()
+    assert (unit_dir / f"{unit_base}.service").is_file()
+    assert (unit_dir / f"{unit_base}.timer").is_file()
+    assert read_control(config)["registration"] == "systemd_user"
+
+    # Tampering systemd_unit / systemd_unit_dir in the control JSON must not delete external files.
+    victim_dir = tmp_path / "TEST-victim"
+    victim_dir.mkdir()
+    victim_timer = victim_dir / "outside.timer"
+    victim_timer.write_text("keep", encoding="utf-8")
+    control_file = config.binding.data_directory / "runtime-autostart.json"
+    tampered = json.loads(control_file.read_text(encoding="utf-8"))
+    tampered["systemd_unit"] = "outside.timer"
+    tampered["systemd_unit_dir"] = str(victim_dir)
+    control_file.write_text(json.dumps(tampered), encoding="utf-8")
+
+    removed = autostart.disable(path, remove=True)
+    assert removed["status"] == "removed"
+    assert victim_timer.is_file(), "external victim file must never be deleted"
+    assert not (unit_dir / f"{unit_base}.service").exists()
+    assert not (unit_dir / f"{unit_base}.timer").exists()
+    assert any(cmd[:5] == ["systemctl", "--user", "disable", "--now", "--"] for cmd in calls)
+
+
+def test_runtime_wiring_resume_tick_never_raises(tmp_path, monkeypatch):
+    """``adapters.runtime_wiring.resume_tick`` wraps ``resume_once`` and converts errors to bounded dicts."""
+    from scope_recall.adapters.runtime_wiring import resume_tick
+
+    missing = tmp_path / "missing-runtime-config.json"
+    failed = resume_tick(missing)
+    assert failed["status"] == "failed" and failed["launched"] is False and failed["error_type"] == "ValueError"
+
+    from scope_recall.runtime import resume_entry
+
+    monkeypatch.setattr(resume_entry, "resume_once", lambda _p: {"status": "running", "launched": False})
+    assert resume_tick(missing) == {"status": "running", "launched": False}

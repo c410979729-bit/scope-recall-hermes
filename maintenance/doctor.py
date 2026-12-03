@@ -420,6 +420,8 @@ _WORKER_STATUS_KEYS = frozenset(
         "deferred",
         "recovered",
         "daily_queue_used",
+        "daily_queue_reserved",
+        "daily_queue_completed",
         "capability_gaps",
         "unavailable_work_types",
         "pending_work",
@@ -914,6 +916,98 @@ def _probe_timer_python(timer_python: object) -> dict[str, Any]:
     return probe_python_package(path)
 
 
+#: Grace period (two missed 5-minute POSIX wake intervals) before flagging an enabled ``operator_timer`` with no wakes.
+_AUTOSTART_NEVER_WOKEN_GRACE_SECONDS = 600.0
+
+
+def _check_autostart_env(report: DoctorReport, runtime_config, control: dict[str, Any]) -> None:
+    """Flag unforwarded keys in ``env_file`` by name only (never values).
+
+    Unrelated host app keys in a shared ``.env`` stay informational in ``checks``; only ignored
+    ``SCOPE_RECALL_*`` keys raise an actionable ``capability_gap`` so shared env files do not
+    mark healthy stores as degraded.
+    """
+    from scope_recall.runtime.worker_entry import _validate_env_allow, inspect_env_file_keys
+
+    raw_allow = control.get("env_allow")
+    if raw_allow is not None:
+        if not isinstance(raw_allow, list):
+            report.capability_gaps.append("autostart_env_allow_invalid")
+            record_check(report, "autostart_env", "invalid", "env_allow must be a list of environment variable names")
+            return
+        try:
+            _validate_env_allow(raw_allow)
+        except ValueError:
+            report.capability_gaps.append("autostart_env_allow_invalid")
+            record_check(report, "autostart_env", "invalid", "env_allow contains an invalid or forbidden variable name")
+            return
+    if not control.get("env_file"):
+        return
+    allowed = tuple(raw_allow or ())
+    try:
+        ignored = inspect_env_file_keys(runtime_config, control.get("env_file"), allowed_names=allowed)
+    except (OSError, UnicodeError, ValueError) as exc:
+        report.capability_gaps.append("autostart_env_unreadable")
+        record_check(report, "autostart_env", "unreadable", type(exc).__name__)
+        return
+    if not ignored:
+        return
+    if any(key.startswith("SCOPE_RECALL_") for key in ignored):
+        report.capability_gaps.append("autostart_env_keys_ignored")
+    record_check(
+        report,
+        "autostart_env",
+        "keys_ignored",
+        f"ignored keys in env_file: {', '.join(ignored)}; pass --env-allow to forward explicit keys",
+    )
+
+
+def _check_posix_autostart(
+    report: DoctorReport, control: dict[str, Any], control_file: Path, data_directory: Path, registration: str
+) -> None:
+    """Verify the registered interpreter, version, and wake activity for a POSIX autostart control file."""
+    timer_probe = _probe_timer_python(control.get("python_executable"))
+    expected_version = report.package_version or __version__
+    if not timer_probe:
+        report.autostart_status = f"{registration}_python_invalid"
+        report.capability_gaps.append("autostart_python_invalid")
+        record_check(
+            report,
+            "autostart",
+            "python_invalid",
+            "the operator timer's registered python_executable cannot import scope_recall; "
+            "re-run scope-recall autostart plan or enable with the active environment's --python",
+        )
+        return
+    if timer_probe["version"] != expected_version:
+        report.autostart_status = f"{registration}_version_mismatch"
+        report.capability_gaps.append("autostart_package_version_mismatch")
+        record_check(
+            report,
+            "autostart",
+            "version_mismatch",
+            f"operator timer imports {timer_probe['version']}, expected {expected_version}",
+        )
+        return
+    autostart_status_file = data_directory / "runtime-autostart-status.json"
+    if (
+        not autostart_status_file.exists()
+        and (time.time() - control_file.stat().st_mtime) >= _AUTOSTART_NEVER_WOKEN_GRACE_SECONDS
+    ):
+        report.autostart_status = f"{registration}_never_woken"
+        report.capability_gaps.append("autostart_never_woken")
+        record_check(
+            report,
+            "autostart",
+            "never_woken",
+            f"autostart control is enabled under {registration}, but no wake has ever run; "
+            "install a timer with scope-recall autostart enable --install or call "
+            "resume_tick/resume_entry from the host",
+        )
+        return
+    report.autostart_status = registration
+
+
 def _check_autostart(report: DoctorReport, binding, data_directory: Path) -> float | None:
     """Autostart registration, plus the budget state its runtime config points at.
 
@@ -925,7 +1019,8 @@ def _check_autostart(report: DoctorReport, binding, data_directory: Path) -> flo
 
     wake_seconds: float | None = None
     try:
-        entry = _read_control_file(data_directory / "runtime-autostart.json")
+        control_file = data_directory / "runtime-autostart.json"
+        entry = _read_control_file(control_file)
         if entry is None:
             return None
         runtime_config = load_config(entry["config_path"])
@@ -941,32 +1036,12 @@ def _check_autostart(report: DoctorReport, binding, data_directory: Path) -> flo
         control = read_control(runtime_config)
         if control is None:
             return wake_seconds
+        _check_autostart_env(report, runtime_config, control)
+        registration = control.get("registration")
         if not control["enabled"]:
             report.autostart_status = "paused"
-        elif control.get("registration") == "operator_timer":
-            timer_probe = _probe_timer_python(control.get("python_executable"))
-            expected_version = report.package_version or __version__
-            if not timer_probe:
-                report.autostart_status = "operator_timer_python_invalid"
-                report.capability_gaps.append("autostart_python_invalid")
-                record_check(
-                    report,
-                    "autostart",
-                    "python_invalid",
-                    "the operator timer's registered python_executable cannot import scope_recall; "
-                    "re-run scope-recall autostart plan or enable with the active environment's --python",
-                )
-            elif timer_probe["version"] != expected_version:
-                report.autostart_status = "operator_timer_version_mismatch"
-                report.capability_gaps.append("autostart_package_version_mismatch")
-                record_check(
-                    report,
-                    "autostart",
-                    "version_mismatch",
-                    f"operator timer imports {timer_probe['version']}, expected {expected_version}",
-                )
-            else:
-                report.autostart_status = "operator_timer"
+        elif registration in {"operator_timer", "systemd_user", "crontab"}:
+            _check_posix_autostart(report, control, control_file, data_directory, str(registration))
         elif os.name != "nt":
             report.autostart_status = "unsupported_platform"
         else:

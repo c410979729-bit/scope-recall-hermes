@@ -1768,3 +1768,91 @@ def test_credential_file_only_needs_variables_of_routes_that_use_credentials(tmp
         )
     )
     assert credential_environment(config, str(file)) == {"TEST_EMBED_ENV": "synthetic"}
+
+
+def test_daily_work_budget_tracks_reserved_and_completed_separately(tmp_path, monkeypatch):
+    """``runtime-worker-day.json`` keeps ``used`` crash-safe while separating ``reserved`` from ``completed``."""
+    from types import SimpleNamespace
+
+    from scope_recall.runtime import worker_entry
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    cfg = RuntimeInstanceConfig.from_mapping(_config_payload(_binding(data_dir), max_items=10, daily_work_limit=10))
+    monkeypatch.setattr(worker_entry, "utc_now", lambda: "2026-12-03T01:00:00Z")
+
+    path, state, reserved = worker_entry._reserve_daily_work(cfg)
+    assert reserved == 10
+    assert state["used"] == 10 and state["reserved"] == 10 and state["completed"] == 0
+
+    # Simulate a second pass running cleanly with 1 billable item after resetting day file.
+    path.unlink()
+    item = SimpleNamespace(work_id=1, work_type="embed", disposition="completed", state="done", error_code=None)
+    receipt = SimpleNamespace(
+        status="ok",
+        processed=1,
+        completed=1,
+        failed=0,
+        retried=0,
+        skipped=0,
+        stale=0,
+        obsolete=0,
+        deferred=0,
+        recovered=0,
+        idle=False,
+        items=(item,),
+        unavailable_work_types=(),
+    )
+    fake_instance = SimpleNamespace(
+        auxiliary=SimpleNamespace(ledger_path=None, capability_gaps=()),
+        background_gaps=(),
+        provider_holds={},
+        ingress_receipts=(),
+        drain=lambda **_kw: receipt,
+        status=lambda **_kw: SimpleNamespace(
+            pending_work=0, failed_work=0, terminal_failed_work=0, oldest_pending_at=None
+        ),
+    )
+    payload = worker_entry._drain_once(cfg, fake_instance, time.monotonic() + 30.0)
+    persisted = worker_entry.read_worker_metadata(path)
+    assert persisted["used"] == 1
+    assert persisted["reserved"] == 10
+    assert persisted["completed"] == 1
+    assert payload["daily_queue_used"] == 1
+    assert payload["daily_queue_reserved"] == 10
+    assert payload["daily_queue_completed"] == 1
+
+    # Next pass sees the refunded 9 items remaining instead of 0.
+    _path2, state2, reserved2 = worker_entry._reserve_daily_work(cfg)
+    assert reserved2 == 9
+    assert state2["used"] == 10 and state2["reserved"] == 19 and state2["completed"] == 1
+
+    # Backup validation accepts both legacy 3-field records and new reserved/completed records, rejecting unknown keys.
+    from scope_recall.runtime.validation import validate_worker_day
+
+    assert validate_worker_day(persisted, cfg.binding.installation_id) == persisted
+    legacy = {"installation_id": cfg.binding.installation_id, "day": "2026-12-03", "used": 1}
+    assert validate_worker_day(legacy, cfg.binding.installation_id) == legacy
+    with pytest.raises(ValueError, match="worker_budget_invalid"):
+        validate_worker_day({**persisted, "unexpected": 1}, cfg.binding.installation_id)
+
+    # At DAILY_COUNTER_MAX boundary (uncapped), reservation clamps safely without breaking backup validation
+    # or over-refunding when 0 items run.
+    uncapped = RuntimeInstanceConfig.from_mapping(_config_payload(_binding(data_dir), max_items=32, daily_work_limit=0))
+    near_max = worker_entry.DAILY_COUNTER_MAX - 10
+    worker_entry.write_worker_metadata(
+        path,
+        {
+            "installation_id": uncapped.binding.installation_id,
+            "day": "2026-12-03",
+            "used": near_max,
+            "reserved": near_max,
+            "completed": near_max,
+        },
+    )
+    empty_receipt = SimpleNamespace(**{**receipt.__dict__, "processed": 0, "completed": 0, "items": ()})
+    empty_instance = SimpleNamespace(**{**fake_instance.__dict__, "drain": lambda **_kw: empty_receipt})
+    worker_entry._drain_once(uncapped, empty_instance, time.monotonic() + 30.0)
+    after_empty = worker_entry.read_worker_metadata(path)
+    assert after_empty["used"] == near_max, "clamped reservation must not under-refund used below prior_used"
+    assert validate_worker_day(after_empty, uncapped.binding.installation_id) == after_empty
