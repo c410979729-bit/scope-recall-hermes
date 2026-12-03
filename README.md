@@ -10,7 +10,7 @@ English | [简体中文](README.zh-CN.md)
 **Local-first, source-backed long-term memory for AI coding and desktop assistants.**  
 Keep memory on one machine or share one SQLite truth store across your own agents, with verifiable source references, explicit scope boundaries, and optional local ONNX reranking.
 
-*Release: `4.2.0` · [PyPI](https://pypi.org/project/hermes-scope-recall/) · [GitHub Releases](https://github.com/c410979729-bit/scope-recall-hermes/releases/latest) · [Changelog](CHANGELOG.md).*
+*Current cycle: `4.2.1.dev0` (latest release: `4.2.0`) · [PyPI](https://pypi.org/project/hermes-scope-recall/) · [GitHub Releases](https://github.com/c410979729-bit/scope-recall-hermes/releases/latest) · [Changelog](CHANGELOG.md).*
 
 ---
 

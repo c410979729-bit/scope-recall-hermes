@@ -1,6 +1,6 @@
 {
   "schema": "scope-recall.v11-module-allowlist.v1",
-  "package_version": "4.2.0",
+  "package_version": "4.2.1.dev0",
   "packages": [
     "scope_recall",
     "scope_recall.adapters",
@@ -289,6 +289,7 @@
     "maintenance/backup_relocation.py",
     "maintenance/backup_replay.py",
     "maintenance/budget.py",
+    "maintenance/candidate_flow.py",
     "maintenance/cli.py",
     "maintenance/compact_candidates.py",
     "maintenance/compact_lexical.py",

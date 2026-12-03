@@ -1,5 +1,25 @@
 # Changelog
 
+## [4.2.1.dev0]
+
+- **Candidate flow diagnostics (#27).** Added the read-only `scope-recall-maintenance candidate-flow` command
+  (`maintenance/candidate_flow.py`) reporting how many candidate evaluations were answered locally before queueing vs.
+  queued for a model, how often a rule answer arrived after queueing, and pending `evaluate_candidate` queue age
+  buckets.
+- **Resident cold-start latency (#8).** Launched the resident prompt recall server directly without `-B` or the
+  `--detach` double-import wrapper so Python can reuse bytecode caches and avoid importing the package twice, and added
+  on-demand cold start with a bounded wait (capped at 2.0 s while reserving at least 1.0 s for recall/fallback) in
+  `resident_hermes_recall` while keeping the 120-minute idle exit intact.
+- **Autostart environment allowlist and daily work accounting (#24, #25).** Added explicit `--env-allow` key
+  forwarding for `--env-file` alongside diagnostic reporting of ignored key names (never values) across `autostart`,
+  `resume_entry`, and `doctor`. Split `runtime-worker-day.json` and worker status reporting to record `reserved` and
+  `completed` alongside backwards-compatible `used`.
+- **POSIX autostart opt-in installation and host wake interface (#23).** Added opt-in `autostart enable --install`
+  (installing a `systemd --user` timer or idempotent `crontab` entry when available, or reporting
+  `no_scheduler_available` with the ready-to-run wake command), a `doctor` check (`autostart_never_woken`) for enabled
+  `operator_timer` controls that have never recorded a wake, and `adapters.runtime_wiring.resume_tick(config_path)` as a
+  non-raising host wake entry point.
+
 ## [4.2.0] - 2026-12-02
 
 No schema change is needed: stores from `4.1.x` work directly with this release.
