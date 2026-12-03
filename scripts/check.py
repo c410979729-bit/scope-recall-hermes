@@ -286,6 +286,7 @@ SUITES = {
         "tests/contract/test_synthetic_inputs.py",
         "tests/contract/test_recall_budget_config.py",
         "tests/contract/test_autostart_cli.py",
+        "tests/contract/test_candidate_flow.py",
         "tests/contract/test_companion_publish.py",
         "tests/contract/test_upgrade_store_cli.py",
         "tests/contract/test_request_guard_escaping.py",

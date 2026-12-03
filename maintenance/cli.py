@@ -35,6 +35,7 @@ from scope_recall.core.writer_lease import TruthWriterBusyError, TruthWriterLeas
 from scope_recall.host_registry import ENTRY_HOSTS, INSTALL_HOSTS, LOCAL_STORE_HOSTS
 
 from .backup import BackupError, sqlite_busy
+from .candidate_flow import summarize as summarize_candidate_flow
 from .compact_store import add_arguments as _add_compact_store_arguments
 from .compact_store import compact_store
 from .doctor import run_doctor
@@ -801,6 +802,39 @@ def _apply_uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_candidate_flow_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--host", required=True, choices=ENTRY_HOSTS)
+    parser.add_argument("--instance-root", required=True)
+    parser.add_argument("--hours", type=int, default=24)
+
+
+def _candidate_flow(args: argparse.Namespace) -> int:
+    """Read-only: how much of the candidate intake needed no model, and how old the queue is."""
+    from scope_recall.adapters.audiences import HermesIdentityError
+    from scope_recall.adapters.clients.config import CodexConfigError
+
+    from .doctor import load_binding
+
+    if args.hours <= 0:
+        raise InstallError("hours must be a positive integer")
+    try:
+        _binding, data_directory = load_binding(args.host, _path(args.instance_root, "instance_root"))
+    except (InstallError, BackupError):
+        raise
+    except (CodexConfigError, HermesIdentityError, OSError, ValueError) as exc:
+        raise InstallError(f"candidate-flow binding unavailable ({type(exc).__name__})") from exc
+    db_path = data_directory / "memory.sqlite3"
+    if not db_path.is_file():
+        raise InstallError("store database not found")
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            _emit(summarize_candidate_flow(connection, window_hours=args.hours))
+    except (sqlite3.Error, ValueError, OverflowError) as exc:
+        raise InstallError(f"candidate-flow failed ({type(exc).__name__})") from exc
+    return 0
+
+
 # name, help, argument builder, handler
 _COMMANDS: tuple[
     tuple[str, str | None, Callable[[argparse.ArgumentParser], None], Callable[[argparse.Namespace], int]], ...
@@ -851,6 +885,12 @@ _COMMANDS: tuple[
     ("plan-install", None, _add_install_arguments, _plan_install),
     ("apply-install", None, _add_install_arguments, _apply_install),
     ("doctor", None, _add_doctor_arguments, _doctor),
+    (
+        "candidate-flow",
+        "how many candidate evaluations were answered without a model call, and how old the queue is",
+        _add_candidate_flow_arguments,
+        _candidate_flow,
+    ),
     (
         "warmup-reranker",
         "download and verify the shared local reranker model",
