@@ -2,6 +2,12 @@
 
 ## [4.1.2.dev0]
 
+- **Candidate flow, visible.** `scope-recall-maintenance candidate-flow --host <host> --instance-root <root>` reports,
+  read-only, how many candidate evaluations a local rule answered before a work item existed against how many were
+  queued for a model, how often a rule answer arrived after queueing (the intake and dequeue gates disagreeing), and
+  how long the pending `evaluate_candidate` rows have waited in four buckets. Nothing is added to a pass. Numbers from
+  one running install over 24 h: 2,146 of 2,457 evaluations answered before the queue (87.3%), 311 queued, 141 model
+  attempts, 10 rule answers after the queue across ~45,000 rows, and 901 pending rows overdue by more than a day.
 - **Repository documentation.** Expanded the repository homepage with an architecture overview, host capability matrix,
   and a Chinese README (`README.zh-CN.md`).
 

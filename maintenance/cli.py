@@ -37,6 +37,7 @@ from scope_recall.host_registry import ENTRY_HOSTS, INSTALL_HOSTS, LOCAL_STORE_H
 from .backup import BackupError, sqlite_busy
 from .compact_store import add_arguments as _add_compact_store_arguments
 from .compact_store import compact_store
+from .candidate_flow import summarize
 from .doctor import run_doctor
 from .doctor_store import read_journal_mode, recorded_schema_under_stale_header, schema_on_disk
 from .install import InstallError, apply_install, apply_uninstall, default_target, plan_install, plan_uninstall
@@ -802,6 +803,22 @@ def _apply_uninstall(args: argparse.Namespace) -> int:
 
 
 # name, help, argument builder, handler
+def _add_candidate_flow_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--host", required=True, choices=("hermes", "codex", "claude-code", "workbuddy", "dsh"))
+    parser.add_argument("--instance-root", required=True)
+    parser.add_argument("--hours", type=int, default=24)
+
+
+def _candidate_flow(args: argparse.Namespace) -> int:
+    """Read-only: how much of the candidate intake needed no model, and how old the queue is."""
+    from .doctor import load_binding
+
+    _binding, data_directory = load_binding(args.host, _path(args.instance_root, "instance_root"))
+    with closing(sqlite3.connect(f"file:{data_directory / 'memory.sqlite3'}?mode=ro", uri=True)) as connection:
+        _emit(summarize(connection, window_hours=args.hours))
+    return 0
+
+
 _COMMANDS: tuple[
     tuple[str, str | None, Callable[[argparse.ArgumentParser], None], Callable[[argparse.Namespace], int]], ...
 ] = (
@@ -851,6 +868,12 @@ _COMMANDS: tuple[
     ("plan-install", None, _add_install_arguments, _plan_install),
     ("apply-install", None, _add_install_arguments, _apply_install),
     ("doctor", None, _add_doctor_arguments, _doctor),
+    (
+        "candidate-flow",
+        "how many candidate evaluations were answered without a model call, and how old the queue is",
+        _add_candidate_flow_arguments,
+        _candidate_flow,
+    ),
     (
         "warmup-reranker",
         "download and verify the shared local reranker model",
