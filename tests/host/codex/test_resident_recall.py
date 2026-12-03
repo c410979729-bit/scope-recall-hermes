@@ -308,14 +308,12 @@ def test_a_client_starts_a_resident_server_once_and_not_while_one_runs(entry, mo
         [
             sys.executable,
             "-I",
-            "-B",
             "-m",
             "scope_recall.adapters.codex.resident_entry",
             "--home",
             str(entry),
             "--host",
             "workbuddy",
-            "--detach",
             "--env-file",
             str(env_file),
         ]
@@ -478,7 +476,6 @@ def test_a_detached_start_starts_the_server_from_a_process_that_ends_at_once(ent
             [
                 sys.executable,
                 "-I",
-                "-B",
                 "-m",
                 "scope_recall.adapters.codex.resident_entry",
                 "--home",
@@ -649,7 +646,8 @@ def test_a_prompt_hook_replaces_a_resident_server_of_another_version_and_an_mcp_
         stamp.write_text("1", encoding="ascii")  # a start less than a minute ago
         assert local_endpoint.ensure_resident(entry, "workbuddy", minutes=120, replace=True) == "replaced:3.6.0rc0"
         assert holder.wait(10) is not None, "the prompt hook stopped it"
-        assert len(started) == 1 and started[0][-1] == "--detach"
+        assert len(started) == 1 and started[0][-2:] == ["--host", "workbuddy"]
+        assert "--detach" not in started[0] and "-B" not in started[0]
     finally:
         if holder.poll() is None:
             holder.kill()

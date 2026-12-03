@@ -759,3 +759,112 @@ def test_prefetch_resident_refused_falls_back_to_in_process_recall(
         assert "private passphrase policy" in text
     finally:
         provider.shutdown()
+
+
+def test_prefetch_cold_starts_hermes_resident_and_waits_within_bounded_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When no resident is running on a Hermes recall, prefetch starts it on demand and waits within its cap."""
+    hermes_home, _attached = _seed_shared_hermes_store(tmp_path)
+    provider = ScopeRecallHermesAdapter()
+    provider.initialize(
+        "TEST-cold-start-cli",
+        hermes_home=str(hermes_home),
+        agent_identity="TEST-agent",
+        agent_workspace="default",
+        platform="cli",
+    )
+    ensure_calls: list[tuple[Path, str, int]] = []
+    waits: list[float] = []
+    ready = {"up": False}
+
+    def fake_ensure(home, host, *, minutes, env_file=None, replace=False):
+        ensure_calls.append((Path(home), host, minutes))
+        ready["up"] = True
+        return "started"
+
+    class FakeColdStartRecaller:
+        def __init__(self, _home: Path, _host: str) -> None:
+            self.outcome: str | None = None
+
+        def wait_for_endpoint(self, timeout_seconds: float, *, poll_seconds: float = 0.05) -> bool:
+            waits.append(timeout_seconds)
+            return ready["up"]
+
+        def __call__(self, _payload, _refs, _fences, budget_seconds: float):
+            if not ready["up"]:
+                self.outcome = "none"
+                return None
+            self.outcome = "answered"
+            return (
+                {
+                    "packet": {"request_id": "TEST-cold-req", "status": "ok", "items": [], "gaps": []},
+                    "canonical_text": '{"items":[]}',
+                    "render_ref": None,
+                    "context": {"items": []},
+                },
+                {"last_reason": "answered"},
+            )
+
+    try:
+        monkeypatch.setattr(local_endpoint, "ensure_resident", fake_ensure)
+        monkeypatch.setattr(local_endpoint, "Recaller", FakeColdStartRecaller)
+        monkeypatch.setattr(
+            provider._require_core(),
+            "recall_packet",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should answer via cold-started resident")),
+        )
+        provider.on_turn_start(1, "OrchidVault policy check", session_id="TEST-cold-start-cli")
+        text = provider.prefetch("What is the OrchidVault policy?", session_id="TEST-cold-start-cli")
+        assert isinstance(text, str)
+        assert len(ensure_calls) == 1
+        assert ensure_calls[0][1:] == ("hermes", 120)
+        assert len(waits) == 1 and 0.0 < waits[0] <= 2.0
+    finally:
+        provider.shutdown()
+
+
+def test_prefetch_cold_start_does_not_repeat_wait_after_stale_recent_stamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a crashed launch (>5 s ago, no lock), ``recent`` skips the 2 s wait and falls back immediately."""
+    import os
+
+    hermes_home, _attached = _seed_shared_hermes_store(tmp_path)
+    folder = local_endpoint.endpoints(hermes_home)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = folder / "resident.start"
+    stamp.write_text("999999", encoding="ascii")
+    old = time.time() - 20.0
+    os.utime(stamp, (old, old))
+
+    provider = ScopeRecallHermesAdapter()
+    provider.initialize(
+        "TEST-stale-recent-cli",
+        hermes_home=str(hermes_home),
+        agent_identity="TEST-agent",
+        agent_workspace="default",
+        platform="cli",
+    )
+    waits: list[float] = []
+
+    class FakeNeverUpRecaller:
+        def __init__(self, _home: Path, _host: str) -> None:
+            self.outcome: str | None = None
+
+        def wait_for_endpoint(self, timeout_seconds: float, *, poll_seconds: float = 0.05) -> bool:
+            waits.append(timeout_seconds)
+            return False
+
+        def __call__(self, _payload, _refs, _fences, budget_seconds: float):
+            self.outcome = "none"
+            return None
+
+    try:
+        monkeypatch.setattr(local_endpoint, "Recaller", FakeNeverUpRecaller)
+        provider.on_turn_start(1, "OrchidVault policy check", session_id="TEST-stale-recent-cli")
+        text = provider.prefetch("What is the OrchidVault policy?", session_id="TEST-stale-recent-cli")
+        assert "private passphrase policy" in text
+        assert waits == [], "must not waste 2 s waiting after a stale crashed launch stamp"
+    finally:
+        provider.shutdown()

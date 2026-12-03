@@ -86,7 +86,6 @@ def main(argv: list[str] | None = None) -> int:
         command = [
             sys.executable,
             "-I",
-            "-B",
             "-m",
             "scope_recall.adapters.codex.resident_entry",
             "--home",

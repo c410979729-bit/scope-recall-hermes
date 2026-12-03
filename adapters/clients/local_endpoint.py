@@ -529,6 +529,19 @@ class Recaller:
                 return None  # the next would take this request no differently
         return None
 
+    def wait_for_endpoint(self, timeout_seconds: float, *, poll_seconds: float = 0.05) -> bool:
+        """Wait boundedly for a newly started live endpoint to advertise itself."""
+        if timeout_seconds <= 0:
+            return bool(self._live_endpoints())
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            if self._live_endpoints():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(poll_seconds, remaining))
+
     def rerank(self, query: str, documents: list[str], budget: float) -> dict[str, Any] | None:
         """Score candidate documents via a live resident endpoint's proof-authenticated ``/rerank`` route."""
         if (
@@ -1400,19 +1413,18 @@ def ensure_resident(
         return "recent"
     except OSError:
         return "failed"
-    # Through a process that starts the server and ends at once (``--detach``): the server then has no living parent
-    # in the client's process tree, which the client may end as a whole (``resident_entry``).
+    # Start the resident server directly without ``-B`` or the ``--detach`` double-import wrapper:
+    # ``start_detached`` already isolates the child into its own session / detached process group,
+    # and omitting ``-B`` lets Python reuse bytecode caches on cold starts.
     command = [
         sys.executable,
         "-I",
-        "-B",
         "-m",
         "scope_recall.adapters.codex.resident_entry",
         "--home",
         str(Path(home)),
         "--host",
         host,
-        "--detach",
     ]
     if env_file is not None:
         command += ["--env-file", str(env_file)]

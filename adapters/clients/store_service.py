@@ -53,7 +53,7 @@ def _receipt_env_file(binding, config) -> Path | None:
     return _verified_env_path(receipt.get("env_file"))
 
 
-def _resident_env_file(binding, config) -> Path | None:
+def resident_env_file(binding, config) -> Path | None:
     """Resolve library-scoped credentials for shared stores or verified single-entry credentials."""
     if binding.installation_kind == "shared":
         loaders = (
@@ -74,6 +74,9 @@ def _resident_env_file(binding, config) -> Path | None:
         if candidate is not None:
             return candidate
     return None
+
+
+_resident_env_file = resident_env_file
 
 
 def library_minutes(binding, *, missing: int | None = 0) -> int | None:

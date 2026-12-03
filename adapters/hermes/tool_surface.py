@@ -7,9 +7,11 @@ identity and Core port; it never constructs identity from tool arguments.
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from collections.abc import Mapping
 from datetime import tzinfo
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
 from scope_recall.contracts import ContractError, validate_model_request
@@ -18,7 +20,7 @@ from scope_recall.core.handoff import tool_schemas as handoff_schemas
 from scope_recall.core.read_views import DEFAULT_BUDGET_TOKENS, DEFAULT_MAX_ITEMS
 from scope_recall.core.trace import fence_trace_epoch, trace_tool_schema
 
-from ..clients import local_endpoint
+from ..clients import local_endpoint, store_service
 from ..clients.hook_answer import server_own_vector_fault
 from ..runtime_wiring import (
     FORGET_GUIDANCE,
@@ -293,6 +295,66 @@ def _interpret_resident_answer(
     return result
 
 
+#: Upper bound on waiting for a cold-started resident server to advertise itself.
+_RESIDENT_COLD_WAIT_MAX_S = 2.0
+#: Wall-clock budget always kept back for the recall request (or local fallback) after cold wait.
+_RESIDENT_COLD_RECALL_RESERVE_S = 1.0
+#: Maximum age of a ``resident.start`` stamp for which a concurrent ``"recent"`` caller still waits.
+_RESIDENT_RECENT_LAUNCH_WINDOW_S = 5.0
+
+
+def _recent_launch_still_warming(home: Any, host: str) -> bool:
+    """Whether a ``"recent"`` resident launch is still plausibly starting up (avoids repeated 2 s waits after crash)."""
+    if local_endpoint.resident_running(home, host):
+        return True
+    try:
+        stamp = local_endpoint.endpoints(home) / "resident.start"
+        age = time.time() - stamp.stat().st_mtime
+    except (OSError, RuntimeError):
+        return False
+    return -5.0 <= age < _RESIDENT_RECENT_LAUNCH_WINDOW_S
+
+
+def _cold_start_hermes_resident(
+    identity: Any,
+    recaller: Any,
+    payload: dict[str, Any],
+    current_refs: tuple[str, ...],
+    *,
+    minutes: int,
+    started: float,
+    budget_seconds: float,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Start the Hermes resident server on demand when none is listening and retry within a bounded wait."""
+    wait_for_endpoint = getattr(recaller, "wait_for_endpoint", None)
+    if not callable(wait_for_endpoint):
+        return None
+    wait_cap = min(_RESIDENT_COLD_WAIT_MAX_S, budget_seconds - _RESIDENT_COLD_RECALL_RESERVE_S)
+    if wait_cap <= 0:
+        return None
+    try:
+        env_file = store_service.resident_env_file(
+            identity.binding, SimpleNamespace(home=identity.hermes_home, host="hermes")
+        )
+    except Exception:  # noqa: BLE001 - cold start falls back cleanly if env lookup fails
+        env_file = None
+    launch = local_endpoint.ensure_resident(identity.hermes_home, "hermes", minutes=minutes, env_file=env_file)
+    if launch == "recent" and not _recent_launch_still_warming(identity.hermes_home, "hermes"):
+        return None
+    if launch not in {"started", "recent", "running"} and not launch.startswith("replaced:"):
+        return None
+    wait_deadline = min(started + budget_seconds - _RESIDENT_COLD_RECALL_RESERVE_S, time.monotonic() + wait_cap)
+    if not wait_for_endpoint(max(0.0, wait_deadline - time.monotonic())):
+        return None
+    remaining = started + budget_seconds - time.monotonic()
+    if remaining <= local_endpoint.ANSWER_MARGIN_SECONDS + 0.5:
+        return None
+    try:
+        return recaller(payload, current_refs, (), remaining)
+    except Exception:  # noqa: BLE001 - fall back to direct in-process recall
+        return None
+
+
 def resident_hermes_recall(
     adapter: Any,
     identity: Any,
@@ -312,8 +374,10 @@ def resident_hermes_recall(
     """
     if getattr(adapter, "_injected_core", False) or getattr(adapter, "_explicit_runtime_config", False):
         return None
-    if budget_seconds <= 0 or local_endpoint.resident_minutes(identity.hermes_home, "hermes") <= 0:
+    minutes = local_endpoint.resident_minutes(identity.hermes_home, "hermes")
+    if budget_seconds <= 0 or minutes <= 0:
         return None
+    started = time.monotonic()
     local_endpoint.request_recall(identity.hermes_home, "hermes")
     prepare_render = host_memory_entries is not None
     zone = display_zone()
@@ -348,6 +412,16 @@ def resident_hermes_recall(
         answered = recaller(payload, current_refs, (), budget_seconds)
     except Exception:  # noqa: BLE001 - fall back to direct in-process recall
         return None
+    if answered is None and recaller.outcome == "none":
+        answered = _cold_start_hermes_resident(
+            identity,
+            recaller,
+            payload,
+            current_refs,
+            minutes=minutes,
+            started=started,
+            budget_seconds=budget_seconds,
+        )
     return _interpret_resident_answer(adapter, recaller, answered, timeout_sentinel=prepare_render)
 
 
