@@ -84,6 +84,27 @@ def _normalize_env_allow(raw) -> list[str]:
     return sorted(_validate_env_allow(tokens))
 
 
+def _inherit_env_settings(
+    previous: dict[str, object] | None,
+    env_file: str | os.PathLike[str] | None,
+    env_allow,
+) -> tuple[str | os.PathLike[str] | None, object]:
+    """Preserve saved ``env_file`` and ``env_allow`` across pause/re-enable when ``--env-file`` is omitted.
+
+    An explicit empty string clears the saved env file (and its allowlist) rather than inheriting it.
+    """
+    if env_file is not None or previous is None:
+        return env_file, env_allow
+    saved_env = previous.get("env_file")
+    if not isinstance(saved_env, str) or not saved_env:
+        return env_file, env_allow
+    if env_allow == ():
+        saved_allow = previous.get("env_allow")
+        if isinstance(saved_allow, list) and saved_allow:
+            return saved_env, saved_allow
+    return saved_env, env_allow
+
+
 def plan(config_path, python_executable, *, user_id, env_file=None, env_allow=()):
     config_path, python = Path(config_path), Path(python_executable)
     if not config_path.is_absolute() or not python.is_absolute() or not python.is_file():
@@ -94,6 +115,8 @@ def plan(config_path, python_executable, *, user_id, env_file=None, env_allow=()
 
     with SQLiteStorage(config.binding).read(config.context()) as tx:
         tx.status()
+    previous = read_control(config)
+    env_file, env_allow = _inherit_env_settings(previous, env_file, env_allow)
     allowed = _normalize_env_allow(env_allow)
     resolved_env: str | None = None
     ignored: list[str] = []
@@ -106,7 +129,6 @@ def plan(config_path, python_executable, *, user_id, env_file=None, env_allow=()
         resolved_env = str(env_path.resolve())
         ignored = list(inspect_env_file_keys(config, resolved_env, allowed_names=allowed))
     copy_id = installation_copy_id(config.binding.data_directory, config.binding.installation_id)
-    previous = read_control(config)
     # Keep an already registered task's name when binding legacy control to its
     # copy identity; a fresh recovery has no registration to inherit.
     name = previous["task_name"] if previous is not None else copy_task_name(copy_id)
@@ -449,7 +471,10 @@ def main(argv=None):
         help="the Windows task's principal; defaults to the current account (a timer elsewhere runs "
         "as the user who installs it)",
     )
-    parser.add_argument("--env-file")
+    parser.add_argument(
+        "--env-file",
+        help="env file for worker credentials; omitted preserves a previously saved path, empty string clears it",
+    )
     parser.add_argument(
         "--env-allow",
         action="append",

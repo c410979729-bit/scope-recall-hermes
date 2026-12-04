@@ -489,3 +489,39 @@ def test_runtime_wiring_resume_tick_never_raises(tmp_path, monkeypatch):
 
     monkeypatch.setattr(resume_entry, "resume_once", lambda _p: {"status": "running", "launched": False})
     assert resume_tick(missing) == {"status": "running", "launched": False}
+
+
+def test_plan_and_enable_preserve_saved_env_file_and_allow_when_omitted_and_clear_on_empty(tmp_path, monkeypatch):
+    """Re-enabling after pause without ``--env-file`` keeps saved credentials; ``--env-file ""`` clears them."""
+    from pathlib import Path
+
+    from scope_recall.runtime.scheduling import read_control
+    from test_finite_supervisor import fixture
+
+    _core, config, written = fixture(tmp_path)
+    path = config.binding.data_directory / "runtime-config.json"
+    path.write_bytes(written.read_bytes())
+    env = tmp_path / "TEST-shared.env"
+    env.write_text("ALLOWED_FLAG=1\n", encoding="utf-8")
+    monkeypatch.setattr(autostart, "_windows", lambda: False)
+
+    initial = autostart.apply(
+        autostart.plan(path, Path(sys.executable), user_id=None, env_file=env, env_allow=["ALLOWED_FLAG"])
+    )
+    assert initial["env_file"] == str(env.resolve())
+    assert initial["env_allow"] == ["ALLOWED_FLAG"]
+
+    assert autostart.disable(path)["status"] == "paused"
+    resumed = autostart.apply(autostart.plan(path, Path(sys.executable), user_id=None))
+    assert resumed["env_file"] == str(env.resolve())
+    assert resumed["env_allow"] == ["ALLOWED_FLAG"]
+    control = read_control(config)
+    assert control is not None and control["env_file"] == str(env.resolve())
+    assert control["env_allow"] == ["ALLOWED_FLAG"]
+
+    cleared = autostart.apply(autostart.plan(path, Path(sys.executable), user_id=None, env_file=""))
+    assert cleared["env_file"] is None
+    assert "env_allow" not in cleared
+    control_after_clear = read_control(config)
+    assert control_after_clear is not None and control_after_clear["env_file"] is None
+    assert "env_allow" not in control_after_clear

@@ -416,6 +416,43 @@ def test_a_hermes_that_runs_plugins_in_its_venv_has_no_environment_to_read(tmp_p
     assert _runtime_gaps(report) == set() and report.hermes_runtime is None
 
 
+def test_doctor_prefers_newest_existing_hermes_runtime_environment_over_stale_install(tmp_path, monkeypatch):
+    """Historical ``installs/*/facts.json`` records that sort earlier must not shadow the active Hermes venv."""
+    import os
+
+    _app, ctx = _doctor_app(tmp_path, monkeypatch)
+    home = ctx.binding.data_directory
+    _write_runtime_config(ctx)
+
+    stale_env = tmp_path / "TEST-pm" / "environments" / "stale-env" / "venv"
+    stale_site = stale_env / "Lib" / "site-packages"
+    stale_site.mkdir(parents=True)
+    (stale_site / "hermes_scope_recall-3.10.0.dist-info").mkdir()
+
+    active_env = tmp_path / "TEST-pm" / "environments" / "active-env" / "venv"
+    active_site = active_env / "Lib" / "site-packages"
+    active_site.mkdir(parents=True)
+    (active_site / f"hermes_scope_recall-{__version__}.dist-info").mkdir()
+    (active_site / "numpy-2.5.4.dist-info").mkdir()
+
+    missing_env = tmp_path / "TEST-pm" / "environments" / "removed-env" / "venv"
+
+    stale_facts = home / "installs" / "2e964eabc7d462b5" / "facts.json"
+    active_facts = home / "installs" / "b17b84f0190c2a11" / "facts.json"
+    missing_facts = home / "installs" / "z999999999999999" / "facts.json"
+    for facts, env in ((stale_facts, stale_env), (active_facts, active_env), (missing_facts, missing_env)):
+        facts.parent.mkdir(parents=True, exist_ok=True)
+        facts.write_text(json.dumps({"packages": {"venv": {"environment": str(env)}}, "schema": 1}), encoding="utf-8")
+
+    os.utime(stale_facts, (1_700_000_000, 1_700_000_000))
+    os.utime(active_facts, (1_700_001_000, 1_700_001_000))
+    os.utime(missing_facts, (1_700_002_000, 1_700_002_000))
+
+    report = doctor.run_doctor(host="hermes", instance_root=home)
+    assert report.hermes_runtime["environment"] == str(active_env)
+    assert _runtime_gaps(report) == set()
+
+
 @pytest.mark.parametrize(
     ("installed", "missing"),
     [

@@ -100,16 +100,23 @@ def _hermes_runtime_environment(instance_root: Path) -> Path | None:
     """The environment a Hermes that builds its own runs its plugins in, as its package manager records it
     (``installs/<id>/facts.json``); None for a Hermes that runs them in its own venv.  Read, never run: the
     environment's interpreter may be one only an elevated process can start."""
-    for facts in sorted((instance_root / "installs").glob("*/facts.json")):
+    best: tuple[bool, int, str, Path] | None = None
+    for facts in (instance_root / "installs").glob("*/facts.json"):
         try:
-            if facts.stat().st_size > _CONTROL_FILE_LIMIT:
+            stat = facts.stat()
+            if stat.st_size > _CONTROL_FILE_LIMIT:
                 continue
             environment = json.loads(facts.read_text(encoding="utf-8"))["packages"]["venv"]["environment"]
         except (OSError, ValueError, KeyError, TypeError):
             continue
         if isinstance(environment, str) and Path(environment).is_absolute():
-            return Path(environment)
-    return None
+            env_path = Path(environment)
+            # Prefer an existing environment directory and the newest facts record so stale
+            # historical installs cannot shadow the active runtime by sorting earlier.
+            candidate = (env_path.is_dir(), stat.st_mtime_ns, str(facts), env_path)
+            if best is None or candidate > best:
+                best = candidate
+    return best[3] if best is not None else None
 
 
 def _listed(folder: Path) -> list[str]:
