@@ -437,3 +437,45 @@ def test_repeated_collector_loads_replace_middleware_without_stacking(surface, m
     )
     assert "error" not in result
     assert surface.core.current_claim(surface.context, claim.ref).revision == 2
+
+
+def test_hermes_nested_cross_thread_tool_call_does_not_deadlock_on_request_lock(native_hermes):
+    """A tool call dispatched on another thread while an outer tool is running must not block on ``self.lock``."""
+    from threading import Thread
+
+    w = native_hermes
+    w.observe()
+    w.evidence()
+    w.seal()
+    inner_outcome: dict[str, object] = {}
+
+    def nested_rpc_tool():
+        inner_outcome["result"] = w.middleware["tool_execution"](
+            **w.ids,
+            tool_name="terminal",
+            tool_call_id="TEST-nested-rpc",
+            args={"command": "echo hi"},
+            next_call=lambda _args: {
+                "nested_active": w.adapter._native_requests.active.get(),
+                "nested_revise": w.call("revise", w.body),
+            },
+        )
+
+    def outer_dispatch(args):
+        rpc_thread = Thread(target=nested_rpc_tool, daemon=True)
+        rpc_thread.start()
+        rpc_thread.join(timeout=2.0)
+        assert not rpc_thread.is_alive(), "nested cross-thread tool call deadlocked on NativeRequests.lock"
+        return w.call("revise", args)
+
+    outer = w.middleware["tool_execution"](
+        **w.ids,
+        tool_name="revise",
+        tool_call_id="TEST-tool",
+        args=w.body,
+        next_call=outer_dispatch,
+    )
+    assert inner_outcome["result"]["nested_active"] is None
+    assert inner_outcome["result"]["nested_revise"]["error"]["field"] == "request_message_binding"
+    assert "error" not in outer, outer
+    assert w.core.current_claim(w.context, w.claim.ref).revision == 2

@@ -266,14 +266,17 @@ class NativeRequests:
                 and candidate.identity is adapter._identity
             )
             self.calls.pop(fields.get("tool_call_id"), None)
-            lease = [True]
-            handle = (candidate, lease) if eligible and candidate is not None else None
-            token = self.active.set(handle)
-            try:
-                return next_call(args)
-            finally:
-                lease[0] = False
-                self.active.reset(token)
+        # Release the cross-thread lock before invoking next_call (matching llm()), so nested
+        # tool calls dispatched from another thread (such as a code-execution RPC thread) do not
+        # deadlock on this RLock while self.active keeps the binding scoped to this context.
+        lease = [True]
+        handle = (candidate, lease) if eligible and candidate is not None else None
+        token = self.active.set(handle)
+        try:
+            return next_call(args)
+        finally:
+            lease[0] = False
+            self.active.reset(token)
 
     def context(self, adapter, context):
         """Resolve the sealed occurrence through Core without repairing model refs."""
