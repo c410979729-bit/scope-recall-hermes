@@ -92,6 +92,16 @@ interpreter that has the same package version as every entry:
 scope-recall autostart enable --config "<store>/runtime-config.json" --python "<worker-python>" --env-file "<credential-file>"
 ```
 
+On POSIX hosts, `autostart enable` writes the control file and prints the timer/cron entry without
+registering a timer; pass `--install` to opt into registering a `systemd --user` timer or `crontab`
+entry. When neither scheduler is available, `--install` reports `no_scheduler_available` together
+with the exact wake command so a host process can drive periodic wakes via
+`scope_recall.adapters.runtime_wiring.resume_tick(config_path)`. By default `--env-file` forwards
+only configured route credentials and reports unforwarded key names in diagnostics; pass
+`--env-allow KEY` (repeatable or comma-separated) to forward explicit non-credential keys. Running
+`autostart enable` again without `--env-file` preserves the previously saved `--env-file` and
+`--env-allow`; pass `--env-file ""` to clear them.
+
 An entry never starts a worker of its own. Leave the instance's own autostart paused or
 removed; the shared store's worker does all background work.
 
