@@ -434,6 +434,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset", choices=["longmemeval", "locomo", "factconsolidation"], default="longmemeval")
     parser.add_argument("--split", choices=["dev", "regression", "sealed", "all"], default="dev")
     parser.add_argument("--category", action="append", default=[], help="filter selected questions to named categories")
+    parser.add_argument(
+        "--id-prefix", action="append", default=[], help="filter selected questions whose id starts with any prefix"
+    )
     parser.add_argument("--limit", type=int)
     parser.add_argument(
         "--shard",
@@ -497,16 +500,24 @@ def parse_args() -> argparse.Namespace:
 
 
 def _select_cases(
-    dataset: str, split: str, cases: list, data_root: Path, *, categories: list[str] | None = None
+    dataset: str,
+    split: str,
+    cases: list,
+    data_root: Path,
+    *,
+    categories: list[str] | None = None,
+    id_prefixes: list[str] | None = None,
 ) -> tuple[list, str | None]:
-    """Resolve split selection, optional category filtering, and LongMemEval split-manifest hash."""
+    """Resolve split selection, optional category/prefix filters, and LongMemEval split-manifest hash."""
     if dataset == "longmemeval":
         splits = fixed_splits(cases)
         split_file = data_root / "longmemeval-splits.json"
         text = json.dumps(splits, indent=2) + "\n"
-        if split_file.exists() and split_file.read_text(encoding="utf-8") != text:
-            raise ValueError("frozen split differs")
-        split_file.write_text(text, encoding="utf-8")
+        if split_file.exists():
+            if split_file.read_text(encoding="utf-8") != text:
+                raise ValueError("frozen split differs")
+        else:
+            split_file.write_text(text, encoding="utf-8")
         by_id = {case.id: case for case in cases}
         ids = [*splits["dev"], *splits["regression"], *splits["sealed"]] if split == "all" else splits[split]
         selected, split_sha = [by_id[qid] for qid in ids], hashlib.sha256(split_file.read_bytes()).hexdigest()
@@ -522,6 +533,9 @@ def _select_cases(
     if categories:
         allowed = set(categories)
         selected = [case for case in selected if case.category in allowed]
+    if id_prefixes:
+        prefixes = tuple(id_prefixes)
+        selected = [case for case in selected if case.id.startswith(prefixes)]
     return selected, split_sha
 
 
@@ -536,7 +550,9 @@ def main() -> None:
     manifest = verify_inputs(args.data, args.dataset)
     loader, filename = loaders[args.dataset]
     cases = loader(args.data / filename)
-    selected, split_sha = _select_cases(args.dataset, args.split, cases, args.data, categories=args.category)
+    selected, split_sha = _select_cases(
+        args.dataset, args.split, cases, args.data, categories=args.category, id_prefixes=args.id_prefix
+    )
     if args.limit:
         selected = selected[: args.limit]
     # One runner process keeps about two cores busy, since its question threads share one interpreter; a long

@@ -6,8 +6,9 @@ import inspect
 import re
 import sqlite3
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import Any
 
@@ -65,11 +66,16 @@ from .recall_channels import RetrievalClock as RetrievalClock
 from .recall_confirmation import (
     MAX_AUTO_NEIGHBORS_PER_SEED,
     apply_event_proximity_weights,
+    asks_compositional_chain,
+    bridge_entities,
+    is_negated_statement,
     join_anchor,
     join_terms,
     joins_statement,
+    primary_question_names,
     same_source_session,
     select_auto_expansion_seeds,
+    statement_slot_key,
 )
 from .recall_diagnostics import RecallTimings
 from .recall_gatekeeper import (
@@ -92,6 +98,7 @@ from .recall_needs import (
     _resumes,
     answering,
     asks_for_history_or_change,
+    asks_for_inference_or_likelihood,
     asks_for_multiple_items,
     asks_for_recommendation_or_advice,
     asks_to_resume,
@@ -300,6 +307,21 @@ def _said_within(obj: RetrievedObject, windows: tuple[tuple[str, str], ...]) -> 
     return moment is not None and any(start <= moment < end for start, end in windows)
 
 
+def _is_narrow_time_window(windows: tuple[tuple[str, str], ...], *, max_days: int = 35) -> bool:
+    """Distinguish bounded date windows (a day, week, or month) from open-ended 'before/after/in <year>' spans."""
+    if not windows:
+        return False
+    limit = timedelta(days=max_days)
+    for start, end in windows:
+        try:
+            span = datetime.fromisoformat(utc_timestamp(end)) - datetime.fromisoformat(utc_timestamp(start))
+        except (ContractError, ValueError, TypeError, AttributeError):
+            return False
+        if span <= timedelta(0) or span > limit:
+            return False
+    return True
+
+
 def _weighed_by_time(
     hydrated: list[tuple[CandidateRef, RetrievedObject]], context: SearchContext
 ) -> list[tuple[CandidateRef, RetrievedObject]]:
@@ -489,6 +511,9 @@ def _summary_review_window(
     return [*prefix, *(ranked[index] for index in retained)]
 
 
+_SAME_SESSION_BARE_PROMPT_GRACE_SECONDS = 3600.0
+
+
 def _is_same_session_candidate(tx: Any, obj: RetrievedObject, context: SearchContext) -> bool:
     """Use the persisted entry and session identity even for recent candidates."""
     return (
@@ -496,6 +521,40 @@ def _is_same_session_candidate(tx: Any, obj: RetrievedObject, context: SearchCon
         and hasattr(tx, "source")
         and same_source_session(tx.source(obj.ref, obj.revision), context.trusted_context)
     )
+
+
+def _has_active_context_boundary(boundary: str | NativeContextBoundary | None) -> bool:
+    """Whether the host supplied a concrete timestamp boundary for what the model still holds."""
+    if boundary is None:
+        return False
+    if isinstance(boundary, NativeContextBoundary):
+        return boundary.original is not None or boundary.legacy_since is not None
+    return True
+
+
+def _is_recent_same_session_event(tx: Any, obj: RetrievedObject, context: SearchContext) -> bool:
+    """Whether ``obj`` keeps the same-session exemption from bare-prompt filtering.
+
+    Once a session compacts (any surviving same-session candidate predates ``in_context_since``),
+    bare questions and ack stubs carry no durable answer and are filtered like cross-session turns.
+    In uncompacted sessions, preserve turns inside the active turn window and explicitly anchored
+    open questions that share a code identifier with the query, while filtering aged generic prompts.
+    """
+    if not _is_same_session_candidate(tx, obj, context):
+        return False
+    if _has_active_context_boundary(context.in_context_since):
+        return False
+    q_codes = code_identifiers(context.query)
+    if q_codes and q_codes.intersection(code_identifiers(obj.content)):
+        return True
+    occurred = _event_occurred_epoch(obj)
+    if occurred is None or not context.now:
+        return True
+    try:
+        now_epoch = datetime.fromisoformat(utc_timestamp(context.now)).timestamp()
+    except ContractError:
+        return True
+    return (now_epoch - occurred) < _SAME_SESSION_BARE_PROMPT_GRACE_SECONDS
 
 
 _BARE_ACTION_REQUEST = re.compile(
@@ -520,12 +579,85 @@ def _unmatched_auto_claim_condition(obj: RetrievedObject, context: SearchContext
     return isinstance(conditions, list) and bool(conditions) and not _conditions_apply(conditions, context)
 
 
+_LEADING_GREETING = re.compile(
+    r"^(?:(?:hey|hi|hello|yo|good\s+(?:morning|afternoon|evening)|happy\s+\w+)(?:[\s,!]+(?:there|[A-Z][\w'-]{1,24}))?[\s,!.]+\s*)+",
+    re.I,
+)
+_ANAPHORIC_OPENER = re.compile(
+    r"^(?:yeah|yes|yep|nope|nah|no,|thanks|thank\s+you|actually|i\s+actually|that['’]?s|it['’]?s|oh,|ah,|"
+    r"aww?|wow|glad|great|sure|same\s+here|me\s+too|right|totally|definitely|probably|maybe|not\s+really)\b"
+    r"|^(?:是的|对的|对呀|对，|嗯|好吧|好的|确实|其实|谢谢|感谢|那[个里边]|这[个里边])",
+    re.I,
+)
+_ANAPHORIC_PRONOUN = re.compile(r"\b(?:this|that|those|these|there|it)\b", re.I)
+
+
+def _spoken_body(text: str) -> str:
+    return RetrievalStorage.parse_dialogue_speaker(text)[1]
+
+
+def _dialogue_speaker_name(text: str) -> str:
+    return RetrievalStorage.parse_dialogue_speaker(text)[0]
+
+
+def _dialogue_question_snippet(text: str, query_stems: set[str]) -> str:
+    """Extract the interrogative portion of a dialogue turn for Q->A gatekeeper context."""
+    cleaned = " ".join(scrub_for_external_gatekeeper(text).split())
+    if not cleaned:
+        return ""
+    speaker, body = RetrievalStorage.parse_dialogue_speaker(cleaned)
+    prefix = cleaned[: len(cleaned) - len(body)] if speaker else ""
+    body = body.strip()
+    sentences = [part.strip() for part in SENTENCE_BREAK.split(body) if part.strip()]
+    q_indices = [idx for idx, sent in enumerate(sentences) if "?" in sent or "？" in sent]
+    if not q_indices:
+        return ""
+    best_idx = max(
+        q_indices,
+        key=lambda idx: (len(query_stems.intersection(_stemmed_terms(lexical_terms(sentences[idx])))), idx),
+    )
+    parts = [sentences[best_idx]]
+    if not query_stems.intersection(_stemmed_terms(lexical_terms(sentences[best_idx]))):
+        context_candidates = [
+            (len(query_stems.intersection(_stemmed_terms(lexical_terms(sentences[i])))), i) for i in range(best_idx)
+        ]
+        best_ctx = max(context_candidates, default=(0, -1))
+        if best_ctx[0] > 0:
+            parts.insert(0, sentences[best_ctx[1]])
+    return f"{prefix}{' '.join(parts)}"[:120].rstrip()
+
+
 def _is_bare_prompt(text: str) -> bool:
     """Whether a short user message only asks or dispatches an action without stating durable facts."""
     if asks_without_answering(text) or is_transient_request(text):
         return True
     stripped = text.strip()
     return 0 < len(stripped) <= 120 and "。" not in stripped[:-1] and bool(_BARE_ACTION_REQUEST.search(stripped))
+
+
+def _is_bare_prompt_event(obj: RetrievedObject) -> bool:
+    """Detect bare question-only turns across both ``human_direct`` and dialogue ``external_document`` events."""
+    if obj.kind != "event":
+        return False
+    if obj.origin == "human_direct":
+        return _is_bare_prompt(obj.content)
+    if obj.origin == "external_document":
+        body = _spoken_body(obj.content)
+        stripped = _LEADING_GREETING.sub("", body).strip()
+        return bool(stripped) and asks_without_answering(stripped)
+    return False
+
+
+def _needs_preceding_context(obj: RetrievedObject) -> bool:
+    """Whether a top conversational event opens anaphorically and may rely on the immediately preceding turn."""
+    if obj.kind != "event" or obj.origin not in _DIRECT_EVENT_ORIGINS:
+        return False
+    body = _spoken_body(obj.content)
+    if not body:
+        return False
+    if _ANAPHORIC_OPENER.match(body) is not None:
+        return True
+    return len(body) <= 180 and _ANAPHORIC_PRONOUN.search(body) is not None
 
 
 def _seeks_turn_reply(text: str) -> bool:
@@ -584,6 +716,26 @@ _DENIAL_CONTRAST = re.compile(
     r"而是|改用|改为|改成|换成|换用|换为|实际(?:上)?是|其实是|\b(?:but|instead|rather|actually)\b",
     re.I,
 )
+
+
+def _entity_attribute_terms(question: str) -> set[str]:
+    """Return non-name asked terms when ``question`` targets named entities alongside a specific attribute."""
+    names = _question_names(question)
+    if not names:
+        return set()
+    name_terms = {term for name in names for term in lexical_terms(name)}
+    asked = set(asked_terms(question)) or set(meaningful_query_terms(question))
+    return asked - name_terms
+
+
+def _claim_matches_attribute(obj: RetrievedObject, matched: set[str], attr_terms: set[str]) -> bool:
+    """Prevent entity-only claim matches from acting as anchors when the question asks a specific attribute."""
+    if not attr_terms:
+        return bool(matched)
+    stemmed_attr = _stemmed_terms(attr_terms)
+    if stemmed_attr.intersection(_stemmed_terms(matched)):
+        return True
+    return bool(stemmed_attr.intersection(_stemmed_terms(lexical_terms(statement_text(obj)))))
 
 
 def _is_unasserted_raw_event(obj: RetrievedObject) -> bool:
@@ -968,18 +1120,283 @@ def _ordered_join_group(ranked, joined, working):
     ]
 
 
+def _event_occurred_epoch(obj: RetrievedObject) -> float | None:
+    stamp = dict(obj.metadata).get("occurred_at")
+    if not stamp:
+        return None
+    try:
+        return datetime.fromisoformat(utc_timestamp(stamp)).timestamp()
+    except ContractError:
+        return None
+
+
+def _asserted_slot_event(obj: RetrievedObject) -> bool:
+    """Whether ``obj`` is a live, positively asserted direct event eligible to supersede older facts on its slot."""
+    return (
+        obj.kind == "event"
+        and obj.origin in _DIRECT_EVENT_ORIGINS
+        and obj.temporal_status == "current"
+        and not replacements(obj)
+        and not _is_bare_prompt_event(obj)
+        and not _is_unasserted_raw_event(obj)
+        and not uncertain_turn_outcome(obj.content)
+        and CONDITIONAL.match(obj.content.lstrip()) is None
+        and not is_negated_statement(obj.content)
+    )
+
+
+def _dedup_latest_slot_events(
+    pairs: list[tuple[CandidateRef, RetrievedObject]],
+) -> list[tuple[CandidateRef, RetrievedObject]]:
+    """Keep only the newest asserted direct event when multiple short facts update the same slot."""
+    max_ts: dict[str, float] = {}
+    for _, obj in pairs:
+        if not _asserted_slot_event(obj):
+            continue
+        slot = statement_slot_key(obj.content)
+        ts = _event_occurred_epoch(obj) if slot is not None else None
+        if slot is not None and ts is not None and (slot not in max_ts or ts > max_ts[slot]):
+            max_ts[slot] = ts
+    if not max_ts:
+        return list(pairs)
+    kept: list[tuple[CandidateRef, RetrievedObject]] = []
+    for cand, obj in pairs:
+        if _asserted_slot_event(obj):
+            slot = statement_slot_key(obj.content)
+            ts = _event_occurred_epoch(obj) if slot is not None else None
+            if slot is not None and ts is not None and slot in max_ts and ts < max_ts[slot]:
+                continue
+        kept.append((cand, obj))
+    return kept
+
+
+def _semantic_term_stem(term: str) -> str:
+    """Fold basic English derivational pairs (citizenship/citizen, birthplace/born) for uncovered-term checks."""
+    base = _english_stem(term) if term.isascii() and term.isalpha() and len(term) >= 4 else term
+    aliases = {
+        "citizenship": "citizen",
+        "birthplac": "born",
+        "birth": "born",
+        "educat": "university",
+        "education": "university",
+        "partn": "spous",
+        "marri": "spous",
+        "death": "died",
+        "pass": "died",
+        "origin": "creat",
+        "creator": "creat",
+        "spoken": "languag",
+        "speak": "languag",
+        "written": "languag",
+        "faith": "religion",
+        "titl": "field",
+        "occupation": "field",
+        "profession": "field",
+        "job": "field",
+        "ceo": "executiv",
+        "director": "manag",
+    }
+    return aliases.get(base, base)
+
+
+def _question_semantic_stems(text: str) -> set[str]:
+    return {_semantic_term_stem(t) for t in asked_terms(text) or meaningful_query_terms(text)}
+
+
+def _text_semantic_stems(text: str) -> set[str]:
+    return {_semantic_term_stem(t) for t in lexical_terms(text)}
+
+
+def _dedup_current_slot_conflicts(
+    pairs: list[tuple[CandidateRef, RetrievedObject]],
+) -> list[tuple[CandidateRef, RetrievedObject]]:
+    """Drop older direct events on the same factual slot and stale claims superseded by a newer direct event."""
+    deduped = _dedup_latest_slot_events(pairs)
+    newest_slots: list[tuple[str, set[str], float, str]] = []
+    for _, obj in deduped:
+        if not _asserted_slot_event(obj):
+            continue
+        slot = statement_slot_key(obj.content)
+        ts = _event_occurred_epoch(obj) if slot is not None else None
+        if slot is not None and ts is not None:
+            slot_stems = _stemmed_terms(asked_terms(slot) or meaningful_query_terms(slot))
+            newest_slots.append((slot, slot_stems, ts, obj.content.casefold()))
+    if not newest_slots:
+        return deduped
+    out: list[tuple[CandidateRef, RetrievedObject]] = []
+    for cand, obj in deduped:
+        if obj.kind == "claim":
+            claim_ts = _event_occurred_epoch(obj)
+            payload = optional_json(obj.content) if claim_ts is not None else None
+            if isinstance(payload, dict) and payload.get("kind") == "fact":
+                names = _named_subjects(payload)
+                name_stems = _stemmed_terms(term for name in names for term in lexical_terms(name))
+                pred_terms = _stemmed_terms(asked_terms(str(payload.get("predicate") or ""))) - name_stems
+                val = str(payload.get("value_text") or "").strip().casefold()
+                if (
+                    claim_ts is not None
+                    and names
+                    and pred_terms
+                    and val
+                    and any(
+                        claim_ts < ev_ts
+                        and any(next(_mention_spans(slot, name), None) is not None for name in names)
+                        and bool(pred_terms.intersection(slot_stems))
+                        and val not in ev_text
+                        for slot, slot_stems, ev_ts, ev_text in newest_slots
+                    )
+                ):
+                    continue
+        out.append((cand, obj))
+    return out
+
+
+def _filter_superseded_slot_peers(
+    ranked: list[tuple[CandidateRef, RetrievedObject]],
+    joined_keys: dict[tuple[str, str, int], tuple[CandidateRef, RetrievedObject]],
+) -> list[tuple[CandidateRef, RetrievedObject]]:
+    """Drop older same-slot events that directly contradict a newer event inside an approved multi-hop chain."""
+    chain_slots: dict[str, float] = {}
+    for _, obj in joined_keys.values():
+        if _asserted_slot_event(obj):
+            slot = statement_slot_key(obj.content)
+            ts = _event_occurred_epoch(obj) if slot is not None else None
+            if slot is not None and ts is not None and (slot not in chain_slots or ts > chain_slots[slot]):
+                chain_slots[slot] = ts
+    if not chain_slots:
+        return ranked
+    out: list[tuple[CandidateRef, RetrievedObject]] = []
+    for cand, obj in ranked:
+        if cand.key not in joined_keys and _asserted_slot_event(obj):
+            slot = statement_slot_key(obj.content)
+            peer_ts = _event_occurred_epoch(obj) if slot is not None else None
+            if slot is not None and peer_ts is not None and slot in chain_slots and peer_ts < chain_slots[slot]:
+                continue
+        out.append((cand, obj))
+    return out
+
+
+def _fetch_join_hop_candidates(known, prev_content, bridges, terms, uncovered, raw_asked, sources, *, sparse: bool):
+    """Fetch next-hop join candidates via pure bridge terms, plus a guided query on hub entities (>= 12 hits)."""
+    if sparse:
+        return [*known.values(), *((cand, None) for cand in sources(prev_content, terms, per_hop_limit=4))]
+    bridge_q = " ".join(bridges[:3]) if bridges else prev_content
+    fetched = list(sources(bridge_q, terms, per_hop_limit=24))
+    if len(fetched) >= 12 and uncovered:
+        uncovered_raw = tuple(t for t in raw_asked if _semantic_term_stem(t) in uncovered)
+        guided_q = f"{bridge_q} {' '.join(uncovered_raw)}".strip()
+        fetched.extend(sources(guided_q, frozenset((*terms, *uncovered_raw)), per_hop_limit=16))
+    return [*known.values(), *((cand, None) for cand in fetched)]
+
+
+def _filter_join_hops(hop_cands, prev_content, covered_text, used_slots, visited, evidence):
+    """Keep unique join-eligible next hops whose slot has not already appeared in the chain."""
+    matched: list[tuple[CandidateRef, RetrievedObject]] = []
+    seen: set[tuple[str, str, int]] = set()
+    for cand, _ in hop_cands:
+        if cand.key in visited or cand.key in seen:
+            continue
+        seen.add(cand.key)
+        obj = evidence(cand)
+        if obj is None or not joins_statement(prev_content, obj.content, covered_text):
+            continue
+        slot = statement_slot_key(obj.content)
+        if slot is not None and slot in used_slots:
+            continue
+        matched.append((cand, obj))
+    return matched
+
+
+def _rank_compositional_hops(matched_hops, uncovered, bridges):
+    """Deduplicate same-slot hop updates and rank by uncovered question-stem hits, bridge match, and recency."""
+    deduped = _dedup_latest_slot_events(matched_hops)
+    bridge_folded = tuple(b.casefold() for b in bridges[:3])
+    deduped.sort(
+        key=lambda pair: (
+            len(uncovered.intersection(_text_semantic_stems(pair[1].content))),
+            any(b in pair[1].content.casefold() for b in bridge_folded),
+            ts if (ts := _event_occurred_epoch(pair[1])) is not None else float("-inf"),
+        ),
+        reverse=True,
+    )
+    return deduped
+
+
+def _collect_alt_terminal_chains(chain, matched_hops, uncovered, alt_chains) -> None:
+    """Keep up to two distinct-slot alternate terminal branches when a hub entity has competing attributes."""
+    if len(matched_hops) < 2 or len(alt_chains) >= 2:
+        return
+    top_slot = statement_slot_key(matched_hops[0][1].content)
+    for alt in matched_hops[1:3]:
+        alt_slot = statement_slot_key(alt[1].content)
+        if (
+            (top_slot is None or alt_slot != top_slot)
+            and uncovered.intersection(_text_semantic_stems(alt[1].content))
+            and len(alt_chains) < 2
+        ):
+            alt_chains.append([*chain, alt])
+
+
+@dataclass(frozen=True)
+class _JoinEnv:
+    question: str
+    q_stems: set[str]
+    raw_asked: tuple[str, ...]
+    known: dict
+    sources: Any
+    evidence: Any
+    compositional: bool
+    sparse: bool
+    max_hops: int
+
+
+def _register_join_chains(
+    chains: list[tuple[tuple[str, str, int], ...]],
+    chain: list[tuple[CandidateRef, RetrievedObject]],
+    alt_chains: list[list[tuple[CandidateRef, RetrievedObject]]],
+    *,
+    seed: CandidateRef,
+    known: dict,
+    hydrated: list[tuple[CandidateRef, RetrievedObject]],
+    rrf_k: int,
+    compositional: bool,
+) -> None:
+    """Insert newly discovered hop objects into ``hydrated`` and emit candidate chain tuples."""
+    for full_chain in (chain, *alt_chains):
+        for index, (cand, obj) in enumerate(full_chain):
+            if cand.key not in known:
+                ranked = replace(
+                    cand,
+                    source="relation" if index else cand.source,
+                    fusion_score=(seed.fusion_score or rrf_score((1,), k=rrf_k)) / (index + 1),
+                )
+                known[cand.key] = (ranked, obj)
+                hydrated.append((ranked, obj))
+    if compositional and len(chain) > 2:
+        chains.extend(tuple(cand.key for cand, _ in chain[:end]) for end in range(len(chain), 1, -1))
+    else:
+        chains.append(tuple(cand.key for cand, _ in chain))
+    for alt_chain in alt_chains:
+        key_tuple = tuple(cand.key for cand, _ in alt_chain)
+        if key_tuple not in chains:
+            chains.append(key_tuple)
+
+
 def _joinable_event(candidate, obj, working) -> bool:
-    """Sparse joins require a short, current assertion from its original source."""
+    """Multi-hop joins require a concise, current direct assertion from its original source."""
     return (
         obj is not None
         and obj.kind == "event"
-        and obj.origin == "human_direct"
+        and obj.origin in _DIRECT_EVENT_ORIGINS
         and obj.temporal_status == "current"
         and not replacements(obj)
         and f"{candidate.ref}@{candidate.revision}" not in working.current_source_refs
-        and 0 < len(obj.content) <= 240
-        and not _is_bare_prompt(obj.content)
+        and 0 < len(obj.content) <= 360
+        and not _is_bare_prompt_event(obj)
+        and not _is_unasserted_raw_event(obj)
+        and CONDITIONAL.match(obj.content.lstrip()) is None
         and not uncertain_turn_outcome(obj.content)
+        and not is_negated_statement(obj.content)
     )
 
 
@@ -1086,7 +1503,10 @@ def _calibrated_relevance(
     )
     unasserted = not same_session and _is_unasserted_raw_event(obj)
     assertive_human = (
-        obj.kind == "event" and obj.origin == "human_direct" and not unasserted and not _is_bare_prompt(obj.content)
+        obj.kind == "event"
+        and obj.origin in _DIRECT_EVENT_ORIGINS
+        and not unasserted
+        and not _is_bare_prompt_event(obj)
     )
     unpaired_retelling = _assistant_reply(obj) and not assistant_question and "turn_prompt" not in dict(obj.metadata)
     if personal_question and not assistant_question and _assistant_reply(obj):
@@ -1137,27 +1557,23 @@ def _review_pool_fits(
     return not (obj.kind == "event" and obj.origin == "assistant_visible" and asst_count >= max_assistant)
 
 
-def _select_review_pool(
+def _fill_review_pool(
     tx,
     pool: list[tuple[CandidateRef, RetrievedObject]],
     *,
-    limit: int = MAX_GATEKEEPER_CANDIDATES,
-    preserve_head: int = 6,
-    vector_slots: int = 12,
-    per_session: int = 3,
-    max_assistant: int = 8,
-    assistant_question: bool = False,
+    limits: tuple[int, int, int, int, int],
+    assistant_question: bool,
+    protected_keys: frozenset[tuple[str, str, int]],
+    protected_groups: tuple[tuple[tuple[str, str, int], ...], ...] = (),
 ) -> list[tuple[CandidateRef, RetrievedObject]]:
-    """Keep top fusion hits, reserve slots for semantic events, and diversify remaining slots across sessions."""
+    """Select head fusion hits, atomic protected join chains, side keys, semantic events, and diverse session slots."""
+    limit, preserve_head, vector_slots, per_session, max_assistant = limits
     if len(pool) <= limit:
         return pool
     selected: list[tuple[CandidateRef, RetrievedObject]] = []
     picked: set[tuple[str, str, int]] = set()
     session_counts: dict[tuple[str, str], int] = {}
     asst_count = 0
-    head_asst_cap = preserve_head if assistant_question else 3
-    effective_max_asst = limit if assistant_question else max_assistant
-    vec_origins = _DIRECT_EVENT_ORIGINS | {"assistant_visible"} if assistant_question else _DIRECT_EVENT_ORIGINS
 
     def take(pair: tuple[CandidateRef, RetrievedObject]) -> None:
         nonlocal asst_count
@@ -1169,11 +1585,26 @@ def _select_review_pool(
             session_counts[skey] = session_counts.get(skey, 0) + 1
         asst_count += int(obj.kind == "event" and obj.origin == "assistant_visible")
 
-    for pair in pool:
-        if len(selected) >= preserve_head:
-            break
-        if not (pair[1].kind == "event" and pair[1].origin == "assistant_visible" and asst_count >= head_asst_cap):
+    _take_review_head(
+        pool, take, preserve_head=preserve_head, assistant_question=assistant_question, asst_ref=lambda: asst_count
+    )
+    protected_budget = 8
+    if protected_groups:
+        by_key = {pair[0].key: pair for pair in pool}
+        for group in protected_groups:
+            if not all(key in by_key for key in group):
+                continue
+            missing = [by_key[key] for key in group if key not in picked]
+            if len(missing) <= protected_budget and len(selected) + len(missing) <= limit:
+                for pair in missing:
+                    take(pair)
+                protected_budget -= len(missing)
+    if protected_keys and protected_budget > 0:
+        for pair in [p for p in pool if p[0].key in protected_keys and p[0].key not in picked][:protected_budget]:
+            if len(selected) >= limit:
+                break
             take(pair)
+    vec_origins = _DIRECT_EVENT_ORIGINS | {"assistant_visible"} if assistant_question else _DIRECT_EVENT_ORIGINS
     vec_pairs = sorted(
         (
             pair
@@ -1192,6 +1623,46 @@ def _select_review_pool(
         if _review_pool_fits(tx, pair[1], session_counts, per_session=per_session):
             take(pair)
             vec_added += 1
+    deferred = _take_review_tail(
+        tx,
+        pool,
+        (picked, selected, session_counts),
+        take,
+        (limit, per_session, limit if assistant_question else max_assistant),
+        asst_ref=lambda: asst_count,
+    )
+    need = max(0, limit - len(selected))
+    return [*selected, *deferred[:need], *deferred[need:]]
+
+
+def _take_review_head(pool, take, *, preserve_head: int, assistant_question: bool, asst_ref) -> None:
+    head_asst_cap = preserve_head if assistant_question else 3
+    head_claims = 0
+    count = 0
+    for pair in pool:
+        if count >= preserve_head:
+            break
+        obj = pair[1]
+        if obj.kind == "event" and obj.origin == "assistant_visible" and asst_ref() >= head_asst_cap:
+            continue
+        if obj.kind != "event" and head_claims >= 3:
+            continue
+        take(pair)
+        count += 1
+        head_claims += int(obj.kind != "event")
+
+
+def _take_review_tail(
+    tx,
+    pool,
+    state: tuple[set[tuple[str, str, int]], list[tuple[CandidateRef, RetrievedObject]], dict[tuple[str, str], int]],
+    take,
+    bounds: tuple[int, int, int],
+    *,
+    asst_ref,
+) -> list[tuple[CandidateRef, RetrievedObject]]:
+    picked, selected, session_counts = state
+    limit, per_session, effective_max_asst = bounds
     deferred: list[tuple[CandidateRef, RetrievedObject]] = []
     tail_claims = 0
     for pair in pool:
@@ -1202,15 +1673,35 @@ def _select_review_pool(
             pair[1],
             session_counts,
             per_session=per_session,
-            counts=(tail_claims, asst_count),
+            counts=(tail_claims, asst_ref()),
             limits=(4, effective_max_asst),
         ):
             take(pair)
             tail_claims += int(pair[1].kind != "event")
         else:
             deferred.append(pair)
-    need = max(0, limit - len(selected))
-    return [*selected, *deferred[:need], *deferred[need:]]
+    return deferred
+
+
+def _select_review_pool(
+    tx,
+    pool: list[tuple[CandidateRef, RetrievedObject]],
+    *,
+    limit: int = MAX_GATEKEEPER_CANDIDATES,
+    preserve_head: int = 6,
+    vector_slots: int = 12,
+    per_session: int = 3,
+    max_assistant: int = 8,
+    assistant_question: bool = False,
+) -> list[tuple[CandidateRef, RetrievedObject]]:
+    """Keep top fusion hits, semantic direct events, and diverse session slots in the review pool."""
+    return _fill_review_pool(
+        tx,
+        pool,
+        limits=(limit, preserve_head, vector_slots, per_session, max_assistant),
+        assistant_question=assistant_question,
+        protected_keys=frozenset(),
+    )
 
 
 def _incompatible_wrong_entity_events(
@@ -1253,7 +1744,7 @@ def _incompatible_wrong_entity_events(
     return wrong
 
 
-def _side_covered(side_terms: frozenset[str], kept_terms: set[str]) -> bool:
+def _side_covered(side_terms: frozenset[str], kept_terms: Iterable[str]) -> bool:
     """Require full distinctive-term coverage (or at least two terms) before treating one comparison side as covered."""
     overlap = len(_stemmed_terms(side_terms).intersection(_stemmed_terms(kept_terms)))
     return overlap >= min(2, len(side_terms))
@@ -1302,10 +1793,15 @@ def _complementary_side_keys(
                     and (
                         ((sem := _cand_semantic(cand)) is not None and sem >= min_vec)
                         or (kept and _content_term_hits(qterms, obj) >= 2)
+                        or _side_covered(side_terms, lexical_terms(statement_text(obj)))
                     )
-                    and (kept or _content_term_hits(qterms, obj) >= 2)
+                    and (
+                        kept
+                        or _content_term_hits(qterms, obj) >= 2
+                        or _side_covered(side_terms, lexical_terms(statement_text(obj)))
+                    )
                     and scores.get(candidate_score_key(cand.key), 0.0)
-                    >= (0.001 if (not kept or (_cand_semantic(cand) or 0.0) >= 0.46) else 0.01)
+                    >= (0.001 if (not kept or (_cand_semantic(cand) or 0.0) >= 0.46) else 0.005)
                 ),
                 default=None,
             )
@@ -1319,27 +1815,48 @@ def _complementary_side_keys(
     kept_dates = {
         dict(by_key[key][1].metadata).get("occurred_at", "")[:10]
         for key in kept
-        if key in by_key and by_key[key][1].kind == "event"
+        if key in by_key
+        and by_key[key][1].kind == "event"
+        and not _is_bare_prompt_event(by_key[key][1])
+        and not _is_unasserted_raw_event(by_key[key][1])
     }
     kept_dates.discard("")
-    if len(kept_dates) != 1:
+    if not kept_dates:
         return added
+    direct_kept = sum(
+        1
+        for key in kept
+        if key in by_key and by_key[key][1].kind == "event" and by_key[key][1].origin in _DIRECT_EVENT_ORIGINS
+    )
+    if direct_kept >= 5:
+        return added
+    earliest_kept = min(kept_dates)
     other_day = sorted(
         (
-            (scores.get(candidate_score_key(cand.key), 0.0), cand.key)
+            (
+                day < earliest_kept,
+                scores.get(candidate_score_key(cand.key), 0.0),
+                _cand_semantic(cand) or 0.0,
+                cand.key,
+            )
             for cand, obj in review_pool
             if cand.key not in kept
             and eligible(cand, obj)
             and obj.kind == "event"
-            and dict(obj.metadata).get("occurred_at", "")[:10] not in kept_dates
-            and _content_term_hits(qterms, obj) >= 1
-            and _cand_semantic(cand) is not None
+            and (day := dict(obj.metadata).get("occurred_at", "")[:10])
+            and day not in kept_dates
+            and _content_term_hits(qterms, obj) >= (1 if len(kept_dates) == 1 else 2)
+            and (
+                ((sem := _cand_semantic(cand)) is not None and sem >= 0.44)
+                or scores.get(candidate_score_key(cand.key), 0.0) >= 0.05
+            )
             and scores.get(candidate_score_key(cand.key), 0.0) >= 0.03
         ),
         reverse=True,
     )
     if other_day:
-        added.add(other_day[0][1])
+        limit = 1 if len(kept_dates) == 1 else min(2, max(0, 6 - direct_kept))
+        added.update(item[3] for item in other_day[:limit])
     return added
 
 
@@ -1350,7 +1867,7 @@ def _dual_channel_aggregation_keys(
     question: str,
     eligible,
 ) -> set[tuple[str, str, int]]:
-    """Rescue high-agreement lexical+vector user records for multi-instance counting and aggregation queries."""
+    """Rescue high-agreement lexical+vector or lexical+ONNX records for multi-instance counting/aggregation."""
     by_key = {cand.key: obj for cand, obj in review_pool}
     direct_count = sum(
         1
@@ -1360,7 +1877,7 @@ def _dual_channel_aggregation_keys(
     if direct_count >= 5:
         return set()
     qterms = set(meaningful_query_terms(question))
-    hits = sorted(
+    vec_hits = sorted(
         (
             (
                 sem,
@@ -1373,13 +1890,46 @@ def _dual_channel_aggregation_keys(
             and obj.kind == "event"
             and (sem := _cand_semantic(cand)) is not None
             and sem >= 0.46
-            and (_content_term_hits(qterms, obj) >= 2 or sem >= 0.62)
+            and (
+                _content_term_hits(qterms, obj) >= 2
+                or sem >= 0.62
+                or (sem >= 0.60 and scores.get(candidate_score_key(cand.key), 0.0) >= 0.01)
+            )
         ),
         reverse=True,
     )
-    if not kept and len(hits) < 2 and (not hits or hits[0][0] < 0.58):
-        return set()
-    return {key for _, _, key in hits[: max(0, 6 - direct_count)]}
+    lex_hits = sorted(
+        (
+            (
+                scores.get(candidate_score_key(cand.key), 0.0),
+                _content_term_hits(qterms, obj),
+                cand.key,
+            )
+            for cand, obj in review_pool
+            if cand.key not in kept
+            and eligible(cand, obj)
+            and (obj.kind == "event" or obj.kind == "claim")
+            and _cand_semantic(cand) is None
+            and not _is_unasserted_raw_event(obj)
+            and not _is_bare_prompt_event(obj)
+            and _content_term_hits(qterms, obj) >= 2
+            and scores.get(candidate_score_key(cand.key), 0.0) >= (0.015 if obj.kind == "claim" else 0.005)
+        ),
+        reverse=True,
+    )
+    slots = max(0, 6 - direct_count)
+    picked: list[tuple[str, str, int]] = []
+    if kept or len(vec_hits) >= 2 or (vec_hits and vec_hits[0][0] >= 0.58):
+        picked.extend(key for _, _, key in vec_hits[:slots])
+    if len(picked) < slots and (kept or len(lex_hits) >= 2 or (lex_hits and lex_hits[0][0] >= 0.025)):
+        seen = set(picked)
+        for _, _, key in lex_hits:
+            if key not in seen:
+                picked.append(key)
+                seen.add(key)
+                if len(picked) >= slots:
+                    break
+    return set(picked)
 
 
 def _named_entity_empty_rescues(
@@ -1400,9 +1950,19 @@ def _named_entity_empty_rescues(
             for cand, obj in review_pool
             if eligible(cand, obj)
             and (sem := _cand_semantic(cand)) is not None
-            and sem >= 0.48
-            and scores.get(candidate_score_key(cand.key), 0.0) >= 0.05
-            and (_content_term_hits(qterms, obj) >= 2 or sem >= 0.56)
+            and (
+                (
+                    sem >= 0.48
+                    and scores.get(candidate_score_key(cand.key), 0.0) >= 0.05
+                    and (_content_term_hits(qterms, obj) >= 2 or sem >= 0.56)
+                )
+                or (
+                    obj.kind == "event"
+                    and sem >= 0.52
+                    and _content_term_hits(qterms, obj) >= 2
+                    and scores.get(candidate_score_key(cand.key), 0.0) >= 0.025
+                )
+            )
             and any(
                 next(_mention_spans(unicodedata.normalize("NFKC", statement_text(obj)).casefold(), name), None)
                 is not None
@@ -1419,26 +1979,49 @@ def _recommendation_preference_rescues(
     scores: dict[str, float],
     kept: set[tuple[str, str, int]],
     eligible,
+    *,
+    question: str = "",
 ) -> set[tuple[str, str, int]]:
-    """Rescue strong semantic personal context for open-ended recommendation or advice requests."""
+    """Rescue strong semantic personal context for open-ended recommendation, advice, or inference requests."""
     by_key = {cand.key: obj for cand, obj in review_pool}
-    direct_count = sum(1 for key in kept if (o := by_key.get(key)) is not None and o.origin in _DIRECT_EVENT_ORIGINS)
-    if direct_count >= 2:
+    direct_count = sum(
+        1
+        for key in kept
+        if (o := by_key.get(key)) is not None and o.kind == "event" and o.origin in _DIRECT_EVENT_ORIGINS
+    )
+    qnames = _question_names(question) if question else ()
+    q_folded = tuple(unicodedata.normalize("NFKC", n).casefold() for n in qnames)
+    target_count = 4 if q_folded else 3
+    if direct_count >= (3 if q_folded else 2):
         return set()
+    min_sem = 0.46 if q_folded else 0.49
+
+    def mentions_entity(obj: RetrievedObject) -> bool:
+        if not q_folded:
+            return False
+        body = unicodedata.normalize("NFKC", statement_text(obj)).casefold()
+        return any(next(_mention_spans(body, name), None) is not None for name in q_folded)
+
     hits = sorted(
         (
-            (sem, scores.get(candidate_score_key(cand.key), 0.0), cand.key)
+            (mentions_entity(obj), obj.kind == "event", sem, scores.get(candidate_score_key(cand.key), 0.0), cand.key)
             for cand, obj in review_pool
             if cand.key not in kept
             and eligible(cand, obj)
             and obj.origin in _DIRECT_EVENT_ORIGINS
             and (obj.kind == "event" or obj.kind == "claim")
             and (sem := _cand_semantic(cand)) is not None
-            and sem >= 0.49
+            and sem >= min_sem
         ),
         reverse=True,
     )
-    return {key for _, _, key in hits[: max(0, 3 - direct_count)]}
+    if q_folded:
+        entity_hits = [h for h in hits if h[0]]
+        if entity_hits:
+            hits = entity_hits
+        else:
+            hits = [h for h in hits if h[2] >= 0.49]
+    return {key for _, _, _, _, key in hits[: max(0, target_count - direct_count)]}
 
 
 def _secondary_direct_rescues(
@@ -1493,6 +2076,77 @@ def _dated_window_empty_rescues(
     return {key for _, key in hits[:2]}
 
 
+_RECENCY_SUPERLATIVE = re.compile(
+    r"\b(?:most\s+recent(?:ly)?|newest|latest)\b|最近(?:一次|买|换|用|新)|最新的",
+    re.I,
+)
+
+
+def _history_and_recency_rescues(
+    review_pool: list[tuple[CandidateRef, RetrievedObject]],
+    scores: dict[str, float],
+    existing: set[tuple[str, str, int]],
+    qterms: set[str],
+    question: str,
+    eligible,
+    *,
+    history_intent: bool,
+) -> set[tuple[str, str, int]]:
+    """Rescue prior-state direct events for history queries and newer direct events for recency superlatives."""
+    rescued: set[tuple[str, str, int]] = set()
+    if history_intent:
+        hist_direct = sorted(
+            (
+                (score, _cand_semantic(cand) or 0.0, cand.key)
+                for cand, obj in review_pool
+                if cand.key not in existing
+                and eligible(cand, obj)
+                and obj.kind == "event"
+                and obj.origin in _DIRECT_EVENT_ORIGINS
+                and not _is_bare_prompt_event(obj)
+                and (score := scores.get(candidate_score_key(cand.key))) is not None
+                and score >= 0.08
+                and (
+                    ((sem := _cand_semantic(cand)) is not None and sem >= 0.44 and _content_term_hits(qterms, obj) >= 2)
+                    or (_content_term_hits(qterms, obj) >= 3)
+                )
+            ),
+            reverse=True,
+        )
+        rescued.update(key for _, _, key in hist_direct[:3])
+    if _RECENCY_SUPERLATIVE.search(question) is not None and (existing or rescued):
+        by_key_cur = {cand.key: obj for cand, obj in review_pool}
+        kept_epochs = [
+            ts
+            for k in existing | rescued
+            if k in by_key_cur and (ts := _event_occurred_epoch(by_key_cur[k])) is not None
+        ]
+        if kept_epochs:
+            max_kept_ts = max(kept_epochs)
+            newer_hits = sorted(
+                (
+                    (cand_ts, score, cand.key)
+                    for cand, obj in review_pool
+                    if cand.key not in existing | rescued
+                    and eligible(cand, obj)
+                    and obj.kind == "event"
+                    and obj.origin in _DIRECT_EVENT_ORIGINS
+                    and not _is_bare_prompt_event(obj)
+                    and (score := scores.get(candidate_score_key(cand.key))) is not None
+                    and score >= 0.08
+                    and (sem := _cand_semantic(cand)) is not None
+                    and sem >= 0.50
+                    and _content_term_hits(qterms, obj) >= 1
+                    and (cand_ts := _event_occurred_epoch(obj)) is not None
+                    and cand_ts > max_kept_ts
+                ),
+                reverse=True,
+            )
+            if newer_hits:
+                rescued.add(newer_hits[0][2])
+    return rescued
+
+
 def _calibrated_onnx_rescues(
     review_pool: list[tuple[CandidateRef, RetrievedObject]],
     scores: dict[str, float],
@@ -1509,30 +2163,26 @@ def _calibrated_onnx_rescues(
     allowed_origins = _DIRECT_EVENT_ORIGINS | {"assistant_visible"} if assistant_question else _DIRECT_EVENT_ORIGINS
 
     def eligible_candidate(cand: CandidateRef, obj: RetrievedObject) -> bool:
-        if cand.key in incompatible:
+        if cand.key in incompatible or (_assistant_reply(obj) and not assistant_question):
             return False
-        if _assistant_reply(obj) and not assistant_question:
+        if obj.kind != "event":
+            return True
+        if obj.origin not in allowed_origins:
             return False
-        if obj.kind == "event":
-            if obj.origin not in allowed_origins:
-                return False
-            # Long multi-clause user turns with strong semantic alignment may open with "I'm thinking of..."
-            # before stating a real fact; keep strict unasserted filtering on short or lower-similarity turns.
-            sem = _cand_semantic(cand)
-            strict_unasserted = not (len(obj.content) > 180 and sem is not None and sem >= 0.60)
-            if strict_unasserted and _is_unasserted_raw_event(obj):
-                return False
-            if (
-                _ranks_current_values(working)
-                and not _points_to(cand, working)
-                and CONDITIONAL.match(obj.content.lstrip())
-            ):
-                return False
-        return True
+        # Long multi-clause user turns with strong semantic alignment may open with "I'm thinking of..."
+        # before stating a real fact; keep strict unasserted filtering on short or lower-similarity turns.
+        sem = _cand_semantic(cand)
+        strict_unasserted = not (len(obj.content) > 180 and sem is not None and sem >= 0.60)
+        if strict_unasserted and _is_unasserted_raw_event(obj):
+            return False
+        return not (
+            _ranks_current_values(working) and not _points_to(cand, working) and CONDITIONAL.match(obj.content.lstrip())
+        )
 
     rescued: set[tuple[str, str, int]] = set()
     multi_intent = asks_for_multiple_items(question)
-    if multi_intent or asks_for_history_or_change(question):
+    history_intent = asks_for_history_or_change(question)
+    if multi_intent or history_intent:
         multi = sorted(
             (
                 (score, cand.key)
@@ -1545,9 +2195,17 @@ def _calibrated_onnx_rescues(
         )
         if multi and (kept or multi[0][0] >= 0.22):
             rescued.update(key for _, key in multi[:6])
+    rescued.update(
+        _history_and_recency_rescues(
+            review_pool, scores, kept | rescued, qterms, question, eligible_candidate, history_intent=history_intent
+        )
+    )
     by_key = {cand.key: obj for cand, obj in review_pool}
     has_direct_user = any(
-        (obj := by_key.get(key)) is not None and obj.origin in _DIRECT_EVENT_ORIGINS for key in kept | rescued
+        (obj := by_key.get(key)) is not None
+        and obj.origin in _DIRECT_EVENT_ORIGINS
+        and scores.get(candidate_score_key(key), 1.0) >= 0.35
+        for key in kept | rescued
     )
     if not has_direct_user:
         dual = sorted(
@@ -1583,8 +2241,12 @@ def _calibrated_onnx_rescues(
         rescued.update(
             _dual_channel_aggregation_keys(review_pool, scores, kept | rescued, question, eligible_candidate)
         )
-    if asks_for_recommendation_or_advice(question):
-        rescued.update(_recommendation_preference_rescues(review_pool, scores, kept | rescued, eligible_candidate))
+    if asks_for_recommendation_or_advice(question) or asks_for_inference_or_likelihood(question):
+        rescued.update(
+            _recommendation_preference_rescues(
+                review_pool, scores, kept | rescued, eligible_candidate, question=question
+            )
+        )
     if not kept and not rescued:
         rescued.update(_dated_window_empty_rescues(review_pool, scores, working, eligible_candidate))
     if not kept and not rescued:
@@ -1648,13 +2310,8 @@ def _rerank_pairs(
         if preserve_close and candidate.rerank_score is not None:
             # Saturated scores cannot reliably order two first-hand reports.
             score = round(score, 3)
-            if obj.kind == "event" and obj.origin == "human_direct" and not _is_bare_prompt(obj.content):
-                stamp = dict(obj.metadata).get("occurred_at")
-                if stamp:
-                    try:
-                        said = datetime.fromisoformat(utc_timestamp(stamp)).timestamp()
-                    except ContractError:
-                        pass
+            if obj.kind == "event" and obj.origin in _DIRECT_EVENT_ORIGINS and not _is_bare_prompt_event(obj):
+                said = _event_occurred_epoch(obj) or 0.0
         return (
             candidate.source != "exact_ref",
             assistant_question and not _assistant_reply(obj),
@@ -2417,13 +3074,100 @@ class RetrievalPipeline(RecallChannels):
             gaps.append(gap)
             return ()
 
+    def _collect_join_seeds(
+        self, hydrated, question: str, q_stems: set[str], *, compositional: bool, sparse: bool, sources, evidence
+    ) -> list[tuple[CandidateRef, RetrievedObject]]:
+        """Collect and prioritize Hop-1 anchor seeds for multi-hop join expansion."""
+        raw_seeds = [
+            (cand, obj)
+            for cand, _ in hydrated[: (len(hydrated) if sparse else 16)]
+            if (obj := evidence(cand)) and join_anchor(obj.content, question)
+        ]
+        if compositional:
+            seed_keys = {cand.key for cand, _ in raw_seeds}
+            for name in primary_question_names(question)[:3]:
+                name_terms = frozenset(lexical_terms(name))
+                if not name_terms:
+                    continue
+                for cand in sources(name, name_terms, per_hop_limit=8):
+                    if cand.key not in seed_keys and (obj := evidence(cand)) and join_anchor(obj.content, question):
+                        raw_seeds.append((cand, obj))
+                        seed_keys.add(cand.key)
+            raw_seeds = _dedup_latest_slot_events(raw_seeds)
+            raw_seeds.sort(
+                key=lambda pair: (
+                    len(q_stems.intersection(_text_semantic_stems(pair[1].content))),
+                    round(pair[0].fusion_score, 3),
+                    ts if (ts := _event_occurred_epoch(pair[1])) is not None else float("-inf"),
+                ),
+                reverse=True,
+            )
+        elif not raw_seeds:
+            raw_seeds = [
+                (cand, obj)
+                for cand in sources(question)
+                if (obj := evidence(cand)) and join_anchor(obj.content, question)
+            ]
+        return raw_seeds
+
+    def _expand_join_chain(
+        self,
+        working,
+        gaps,
+        seed_pair: tuple[CandidateRef, RetrievedObject],
+        env: _JoinEnv,
+    ) -> tuple[list[tuple[CandidateRef, RetrievedObject]], list[list[tuple[CandidateRef, RetrievedObject]]], bool]:
+        """Walk one seed up to ``env.max_hops`` via literal entity bridges, keeping alternate terminal slots."""
+        _seed, statement = seed_pair
+        uncovered = env.q_stems - env.q_stems.intersection(_text_semantic_stems(statement.content))
+        if env.compositional and not uncovered:
+            return [], [], False
+        chain = [seed_pair]
+        alt_chains: list[list[tuple[CandidateRef, RetrievedObject]]] = []
+        used_slots = {s for s in (statement_slot_key(statement.content),) if s is not None}
+        any_hop_covered = False
+        for _ in range(env.max_hops):
+            if self._hydration_expired(working, gaps, "deadline_exceeded_join"):
+                return (chain if len(chain) >= 2 else []), alt_chains, True
+            if env.compositional and not uncovered:
+                break
+            _, previous = chain[-1]
+            prior_text = " ".join((env.question, *(obj.content for _, obj in chain[:-1])))
+            bridges = bridge_entities(previous.content, prior_text)
+            terms = join_terms(previous.content, prior_text)
+            if not terms:
+                break
+            hop_cands = _fetch_join_hop_candidates(
+                env.known, previous.content, bridges, terms, uncovered, env.raw_asked, env.sources, sparse=env.sparse
+            )
+            matched_hops = _filter_join_hops(
+                hop_cands, previous.content, prior_text, used_slots, {cand.key for cand, _ in chain}, env.evidence
+            )
+            if not matched_hops:
+                break
+            if env.compositional:
+                matched_hops = _rank_compositional_hops(matched_hops, uncovered, bridges)
+                _collect_alt_terminal_chains(chain, matched_hops, uncovered, alt_chains)
+            bridge = matched_hops[0]
+            hop_hits = uncovered.intersection(_text_semantic_stems(bridge[1].content))
+            if env.compositional and len(chain) >= 3 and any_hop_covered and not hop_hits:
+                break
+            chain.append(bridge)
+            if (hop_slot := statement_slot_key(bridge[1].content)) is not None:
+                used_slots.add(hop_slot)
+            if hop_hits:
+                any_hop_covered = True
+                uncovered = uncovered - hop_hits
+        return chain, alt_chains, False
+
     def _join_sparse_evidence(self, tx, working, hydrated, gaps, *, remaining_objects):
-        """Find a bounded chain of original assertions for a sparse named lookup."""
+        """Find bounded multi-hop chains of original assertions across sparse or dense stores."""
         if (
             not working.automatic_injection
-            or not _ranks_current_values(working)
-            or not ends_asking(working.query)
-            or not 0 < len(hydrated) <= 6
+            or working.time is not None
+            or working.scope is not None
+            or not (ends_asking(working.query) or asks_without_answering(working.query))
+            or not hydrated
             or working.limits.max_items < 2
             or working.focus_refs
             or working.limits.relation_hops == 0
@@ -2432,15 +3176,25 @@ class RetrievalPipeline(RecallChannels):
         ):
             return ()
         question = self._admission_query(working)
+        compositional = asks_compositional_chain(question)
+        sparse = not compositional and len(hydrated) <= 6
+        if not _ranks_current_values(working) or (not compositional and not sparse):
+            return ()
+        q_stems = _question_semantic_stems(question)
         known = {cand.key: (cand, obj) for cand, obj in hydrated}
-        budget = min(8, remaining_objects)
+        budget = min(8, remaining_objects) if sparse else min(80, remaining_objects * 4)
 
-        def sources(query, terms=None):
+        def sources(query, terms=None, *, per_hop_limit: int = 4):
             nonlocal budget
             if budget <= 0 or self._remaining(working) <= _SPARSE_JOIN_FALLBACK_RESERVE_SECONDS:
                 return ()
             found = self._lexical_before_cutoff(
-                tx, replace(working, query=query), gaps, "deadline_exceeded_join", limit=min(budget, 4), among=terms
+                tx,
+                replace(working, query=query),
+                gaps,
+                "deadline_exceeded_join",
+                limit=min(budget, per_hop_limit),
+                among=terms,
             )
             budget -= len(found)
             return found
@@ -2452,50 +3206,43 @@ class RetrievalPipeline(RecallChannels):
             obj = pair[1] if pair is not None else self._hydrate_admit(tx, cand, working)
             return obj if _joinable_event(cand, obj, working) else None
 
-        seeds = [(cand, obj) for cand, _ in hydrated if (obj := evidence(cand)) and join_anchor(obj.content, question)]
-        if not seeds:
-            seeds = [
-                (cand, obj)
-                for cand in sources(question)
-                if (obj := evidence(cand)) and join_anchor(obj.content, question)
-            ]
-        chains = []
-        for seed, statement in seeds[:MAX_AUTO_NEIGHBORS_PER_SEED]:
-            chain = [(seed, statement)]
-            for _ in range(working.limits.relation_hops):
-                if self._hydration_expired(working, gaps, "deadline_exceeded_join"):
-                    return tuple(chains)
-                _, previous = chain[-1]
-                terms = join_terms(previous.content, question)
-                if not terms:
-                    break
-                candidates = [*known.values(), *((cand, None) for cand in sources(previous.content, terms))]
-                visited = {cand.key for cand, _ in chain}
-                bridge = next(
-                    (
-                        (cand, obj)
-                        for cand, _ in candidates
-                        if cand.key not in visited
-                        and (obj := evidence(cand))
-                        and joins_statement(previous.content, obj.content, question)
-                    ),
-                    None,
+        raw_seeds = self._collect_join_seeds(
+            hydrated, question, q_stems, compositional=compositional, sparse=sparse, sources=sources, evidence=evidence
+        )
+        if not raw_seeds:
+            return ()
+        max_hops = (
+            3
+            if (compositional and working.limits.max_items >= 4 and working.limits.relation_hops >= 2)
+            else working.limits.relation_hops
+        )
+        env = _JoinEnv(
+            question=question,
+            q_stems=q_stems,
+            raw_asked=tuple(asked_terms(question) or meaningful_query_terms(question)),
+            known=known,
+            sources=sources,
+            evidence=evidence,
+            compositional=compositional,
+            sparse=sparse,
+            max_hops=max_hops,
+        )
+        chains: list[tuple[tuple[str, str, int], ...]] = []
+        for seed, statement in raw_seeds[: (MAX_AUTO_NEIGHBORS_PER_SEED if sparse else 3)]:
+            chain, alt_chains, expired = self._expand_join_chain(working, gaps, (seed, statement), env)
+            if len(chain) >= 2:
+                _register_join_chains(
+                    chains,
+                    chain,
+                    alt_chains,
+                    seed=seed,
+                    known=known,
+                    hydrated=hydrated,
+                    rrf_k=self.policy.rrf_k,
+                    compositional=compositional,
                 )
-                if bridge is None:
-                    break
-                chain.append(bridge)
-            if len(chain) < 2:
-                continue
-            for index, (cand, obj) in enumerate(chain):
-                if cand.key not in known:
-                    ranked = replace(
-                        cand,
-                        source="relation" if index else cand.source,
-                        fusion_score=(seed.fusion_score or rrf_score((1,), k=self.policy.rrf_k)) / (index + 1),
-                    )
-                    known[cand.key] = (ranked, obj)
-                    hydrated.append((ranked, obj))
-            chains.append(tuple(cand.key for cand, _ in chain))
+            if expired:
+                return tuple(chains)
         return tuple(chains)
 
     @staticmethod
@@ -2797,9 +3544,103 @@ class RetrievalPipeline(RecallChannels):
             if _is_bare_prompt(prompt.content) and (
                 asks_without_answering(prompt.content) or (terms and set(terms).issubset(lexical_terms(answer.content)))
             ):
+                current_seed, current_prompt = hydrated[index]
                 hydrated[index] = (
-                    replace(seed, fusion_score=seed.fusion_score * 0.35),
-                    replace(prompt, metadata=(*prompt.metadata, ("turn_resolution_ref", reply_ref))),
+                    replace(current_seed, fusion_score=current_seed.fusion_score * 0.35),
+                    replace(current_prompt, metadata=(*current_prompt.metadata, ("turn_resolution_ref", reply_ref))),
+                )
+        self._resolve_dialogue_turn_pairs(tx, working, hydrated, positions, policy_now, gaps, until=until)
+
+    def _resolve_dialogue_turn_pairs(
+        self,
+        tx,
+        working: SearchContext,
+        hydrated: list[tuple[CandidateRef, RetrievedObject]],
+        positions: dict[tuple[str, str, int], int],
+        policy_now: str,
+        gaps: list[str],
+        *,
+        until: str | None = None,
+    ) -> None:
+        """Pair speaker-attributed dialogue questions with the other speaker's immediate reply."""
+        resolve_dialogue = getattr(self.storage_reader, "following_dialogue_reply", None)
+        if not callable(resolve_dialogue):
+            return
+        query_names = tuple(
+            unicodedata.normalize("NFKC", name).casefold() for name in primary_question_names(working.query)
+        )
+        query_stems = _stemmed_terms(meaningful_query_terms(working.query))
+        dialogue_seeds = sorted(
+            (
+                (index, candidate, obj)
+                for index, (candidate, obj) in enumerate(hydrated)
+                if candidate.kind == "event"
+                and candidate.source != "exact_ref"
+                and obj.origin == "external_document"
+                and bool(_dialogue_speaker_name(obj.content))
+                and ("?" in obj.content or "？" in obj.content)
+            ),
+            key=lambda seed: -seed[1].fusion_score,
+        )[:16]
+        for index, seed, prompt in dialogue_seeds:
+            if self._remaining(working) <= 0:
+                gaps.append("deadline_exceeded_relation")
+                break
+            prompt_speaker = _dialogue_speaker_name(prompt.content)
+            if len(query_names) == 1 and prompt_speaker == query_names[0]:
+                continue
+            snippet = _dialogue_question_snippet(prompt.content, query_stems)
+            prompt_ref = f"{seed.ref}@{seed.revision}"
+            if (
+                not snippet
+                or prompt_ref in working.current_source_refs
+                or not visible_evidence(tx, ((seed.ref, seed.revision),), now=policy_now)
+            ):
+                continue
+            try:
+                with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0):
+                    reply = resolve_dialogue(tx, seed, now=until)
+            except sqlite3.OperationalError as exc:
+                if not candidate_sql_interrupted(exc):
+                    raise
+                gaps.append("deadline_exceeded_relation")
+                break
+            if not isinstance(reply, CandidateRef):
+                continue
+            reply_ref = f"{reply.ref}@{reply.revision}"
+            if reply_ref in working.current_source_refs or not visible_evidence(
+                tx, ((reply.ref, reply.revision),), now=policy_now
+            ):
+                continue
+            reply_index = positions.get(reply.key)
+            existing, previous = hydrated[reply_index] if reply_index is not None else (reply, None)
+            admitted = self._hydrate_admit(tx, existing, working)
+            if admitted is None or _in_context(tx, admitted, working) or _is_bare_prompt_event(admitted):
+                continue
+            answer = previous if previous is not None else admitted
+            reply_speaker = _dialogue_speaker_name(answer.content)
+            if (
+                not reply_speaker
+                or (len(query_names) == 1 and reply_speaker != query_names[0])
+                or _is_ack_stub(_spoken_body(answer.content))
+            ):
+                continue
+            if "turn_prompt" not in dict(answer.metadata):
+                answer = replace(
+                    answer,
+                    metadata=(*answer.metadata, ("turn_prompt", snippet), ("turn_prompt_ref", prompt_ref)),
+                )
+            pair = (_inherit_turn_signals(existing, seed, in_pool=reply_index is not None), answer)
+            if reply_index is None:
+                positions[reply.key] = len(hydrated)
+                hydrated.append(pair)
+            else:
+                hydrated[reply_index] = pair
+            if _is_bare_prompt_event(prompt):
+                current_seed, current_prompt = hydrated[index]
+                hydrated[index] = (
+                    replace(current_seed, fusion_score=current_seed.fusion_score * 0.35),
+                    replace(current_prompt, metadata=(*current_prompt.metadata, ("turn_resolution_ref", reply_ref))),
                 )
 
     def _raise_echo_turn(
@@ -2931,20 +3772,25 @@ class RetrievalPipeline(RecallChannels):
                 and not asks_without_answering(obj.content)
             )
         if obj.kind in {"claim", "procedure"}:
-            if dict(obj.metadata).get("state") != "active" or obj.origin == "inductive_observation":
-                return False
-            if obj.origin != "human_direct" and obj.basis not in {"direct_report", "observed"}:
+            if (
+                dict(obj.metadata).get("state") != "active"
+                or obj.origin == "inductive_observation"
+                or (obj.origin != "human_direct" and obj.basis not in {"direct_report", "observed"})
+            ):
                 return False
             q_ids = hard_identifiers(question) | code_identifiers(question)
             matched = set(_matched_statement_terms(question, obj))
             if q_ids:
                 text = statement_text(obj)
-                if not identifiers_compatible(question, text, numbered_urls=not working.focus_refs):
-                    return False
-                return bool(q_ids.intersection(hard_identifiers(text) | code_identifiers(text)))
+                return identifiers_compatible(question, text, numbered_urls=not working.focus_refs) and bool(
+                    q_ids.intersection(hard_identifiers(text) | code_identifiers(text))
+                )
             q_terms = (
                 focus_terms if focus_terms else (set(asked_terms(question)) or set(meaningful_query_terms(question)))
             )
+            attr_terms = _entity_attribute_terms(question)
+            if attr_terms:
+                return _claim_matches_attribute(obj, matched, attr_terms)
             return bool(matched.intersection(q_terms)) if q_terms else False
         return (
             obj.kind == "episode"
@@ -3232,6 +4078,27 @@ class RetrievalPipeline(RecallChannels):
         kept.difference_update(prepared.incompatible)
         kept_order = dict.fromkeys((*approvals, *by_key))
         kept_list = [by_key[key] for key in kept_order if key in kept]
+        if (
+            working.automatic_injection
+            and not assistant_question
+            and not asks_what_was_said(question)
+            and first_person_reference(question)
+            and not asks_for_recommendation_or_advice(question)
+            and sum(1 for _, o in kept_list if o.kind == "event" and o.origin == "human_direct") >= 2
+        ):
+            # When direct user facts already answer a first-person factual question, drop unpaired assistant chatter
+            # that could introduce unasserted external details (e.g. generic advice or estimates).
+            kept_list = [
+                (c, o)
+                for c, o in kept_list
+                if not (
+                    _assistant_reply(o)
+                    and not _points_to(c, working)
+                    and c.key not in prepared.same_session
+                    and "turn_prompt" not in dict(o.metadata)
+                    and "echo_turn_reply" not in dict(o.metadata)
+                )
+            ]
         kept_list = _rerank_pairs(
             kept_list,
             verdict,
@@ -3249,7 +4116,14 @@ class RetrievalPipeline(RecallChannels):
             working,
         )
         if joined:
-            kept_list = _ordered_join_group(kept_list, {key: by_key[key] for key in joined}, working)
+            joined_map = {key: by_key[key] for key in joined}
+            kept_list = _filter_superseded_slot_peers(_ordered_join_group(kept_list, joined_map, working), joined_map)
+        if (
+            _ranks_current_values(working)
+            and not asks_for_history_or_change(question)
+            and not asks_for_multiple_items(question)
+        ):
+            kept_list = _dedup_current_slot_conflicts(kept_list)
         kept_list = self._order_gate_evidence(
             kept_list,
             prepared.pool,
@@ -3357,6 +4231,74 @@ class RetrievalPipeline(RecallChannels):
             verdict = GatekeeperVerdict("clue_fallback", (), fallback_reason=reason)
         return self._resolve_auto_verdict(prepared, working, gaps, verdict)
 
+    def _protect_two_sided_pool(
+        self,
+        tx,
+        working: SearchContext,
+        question: str,
+        pool: list[tuple[CandidateRef, RetrievedObject]],
+        distinct: DistinctContent,
+        gaps: list[str],
+        *,
+        review: bool,
+    ) -> set[tuple[str, str, int]]:
+        """Ensure each named side of a two-sided query has at least one review-pool candidate."""
+        sides = two_sided_query_terms(question)
+        if sides is None or not isinstance(self.storage_reader, RetrievalStorage):
+            return set()
+        protected: set[tuple[str, str, int]] = set()
+        pool_keys = {cand.key for cand, _ in pool}
+        for side_terms in sides:
+            side_stems = _stemmed_terms(side_terms)
+            side_hits = [
+                (
+                    len(side_stems.intersection(_stemmed_terms(lexical_terms(statement_text(obj))))),
+                    cand.fusion_score,
+                    cand.key,
+                )
+                for cand, obj in pool
+                if obj.kind == "event"
+                and obj.origin in _DIRECT_EVENT_ORIGINS
+                and side_stems.intersection(_stemmed_terms(lexical_terms(statement_text(obj))))
+            ]
+            if not side_hits and self._remaining(working) > _SPARSE_JOIN_FALLBACK_RESERVE_SECONDS:
+                extra = self._lexical_before_cutoff(
+                    tx,
+                    replace(working, query=" ".join(sorted(side_terms))),
+                    gaps,
+                    "deadline_exceeded_relation",
+                    limit=4,
+                    among=side_terms,
+                )
+                extra_pairs = [
+                    (replace(cand, fusion_score=rrf_score((cand.rank,), k=self.policy.rrf_k)), obj)
+                    for cand in extra
+                    if cand.key not in pool_keys
+                    and (obj := self._hydrate_admit(tx, cand, working)) is not None
+                    and obj.kind == "event"
+                    and obj.origin in _DIRECT_EVENT_ORIGINS
+                ]
+                if extra_pairs:
+                    extra_safe = withhold_secret_items(extra_pairs, gaps, content=lambda pair: pair[1])
+                    extra_vis = visible_query_pairs(
+                        tx, extra_safe, working, now=self._policy_now(), for_gatekeeper=review
+                    )
+                    extra_vis = distinct.filtered(_eligible_automatic_pairs(tx, extra_vis, working, question))
+                    for cand, obj in extra_vis:
+                        if not _is_bare_prompt_event(obj):
+                            pool.append((cand, obj))
+                            pool_keys.add(cand.key)
+                            side_hits.append(
+                                (
+                                    len(side_stems.intersection(_stemmed_terms(lexical_terms(statement_text(obj))))),
+                                    cand.fusion_score,
+                                    cand.key,
+                                )
+                            )
+            side_hits.sort(reverse=True)
+            protected.update(key for _, _, key in side_hits[:2])
+        return protected
+
     def _select(
         self,
         tx,
@@ -3457,9 +4399,9 @@ class RetrievalPipeline(RecallChannels):
                 if (
                     obj.kind == "event"
                     and cand.source != "exact_ref"
-                    and not _is_same_session_candidate(tx, obj, working)
+                    and not _is_recent_same_session_event(tx, obj, working)
                     and (
-                        (working.automatic_injection and obj.origin == "human_direct" and _is_bare_prompt(obj.content))
+                        (working.automatic_injection and _is_bare_prompt_event(obj))
                         or (
                             not _asks_for_assistant(working.query)
                             and obj.origin == "assistant_visible"
@@ -3472,7 +4414,18 @@ class RetrievalPipeline(RecallChannels):
                 non_bare.append((cand, obj))
             pool = non_bare
         if review:
-            pool = _select_review_pool(tx, pool, assistant_question=_asks_for_assistant(working.query))
+            pool = _fill_review_pool(
+                tx,
+                pool,
+                limits=(MAX_GATEKEEPER_CANDIDATES, 6, 12, 3, 8),
+                assistant_question=_asks_for_assistant(working.query),
+                protected_keys=frozenset(
+                    self._protect_two_sided_pool(tx, working, question, pool, distinct, gaps, review=True)
+                    if (working.mode == "auto" and working.scope is None)
+                    else ()
+                ),
+                protected_groups=joined,
+            )
         # Equal bodies occupy one full slot. Each visible session still owns
         # its original record in a current lookup's matching list.
         overflow = (
@@ -3541,13 +4494,15 @@ class RetrievalPipeline(RecallChannels):
             if working.time is not None
             else ()
         )
+        narrow_window = _is_narrow_time_window(windows)
         in_window = (
             frozenset(
                 cand.key
                 for cand, obj in pool
-                if cand.source == "scoped" or (_said_within(obj, windows) and _matched_statement_terms(question, obj))
+                if cand.source == "scoped"
+                or (narrow_window and _said_within(obj, windows) and _matched_statement_terms(question, obj))
             )
-            if working.scope is not None or windows
+            if working.scope is not None or narrow_window
             else frozenset()
         )
 
@@ -3569,6 +4524,7 @@ class RetrievalPipeline(RecallChannels):
                 if any(next(_mention_spans(folded, name), None) is not None for name in names)
             }
             explicit_target = bool(target_keys or _question_names(question))
+            attr_terms = _entity_attribute_terms(question)
             question_terms = set(asked_terms(question))
             matches = {cand.key: set(_matched_statement_terms(question, obj)) for cand, obj in pool}
             if not explicit_target:
@@ -3592,12 +4548,23 @@ class RetrievalPipeline(RecallChannels):
                 if _structured_evidence(obj, working):
                     if (
                         (is_personal and not explicit_target and _personal_slot_requested(payload, question_terms))
-                        or cand.key in target_keys
-                        and cand.key in anchored
+                        or (
+                            cand.key in target_keys
+                            and cand.key in anchored
+                            and (
+                                obj.kind == "episode"
+                                or not attr_terms
+                                or _claim_matches_attribute(obj, matches[cand.key], attr_terms)
+                            )
+                        )
                         or (obj.kind == "episode" and asks_to_resume(question))
                     ):
                         structured_anchors.add(cand.key)
-                    if matches[cand.key]:
+                    if matches[cand.key] and (
+                        obj.kind == "episode"
+                        or not attr_terms
+                        or _claim_matches_attribute(obj, matches[cand.key], attr_terms)
+                    ):
                         structured_matches.add(cand.key)
             incompatible.update(
                 _incompatible_wrong_entity_events(review_pool, question, same_session, joined, target_keys)
@@ -3719,7 +4686,13 @@ class RetrievalPipeline(RecallChannels):
             ranked = self._apply_budget(gated, working.limits, gaps, context=working, clues=clues)
         complete_join = bool(joined) and {cand.key for cand, _ in ranked}.issuperset(joined)
         if joined and not complete_join:
-            ranked = [pair for pair in ranked if pair[0].key not in joined or _points_to(pair[0], working)]
+            # Only drop relation-only join hops that could not complete; preserve solo-approved direct hits.
+            solo_approved = set(verdict.kept_keys) if verdict is not None else set()
+            ranked = [
+                pair
+                for pair in ranked
+                if pair[0].key not in joined or _points_to(pair[0], working) or pair[0].key in solo_approved
+            ]
         note_removed(gated, ranked, "budget")
         clue_keys = frozenset(cand.key for cand, _ in ranked if cand.key in clue_keys)
         query_items = tuple(obj for _candidate, obj in ranked)
@@ -3747,12 +4720,42 @@ class RetrievalPipeline(RecallChannels):
                     bg_budget = min(0.25, max(0.05, rem - 0.06))
                     bg_context = replace(working, deadline=min(working.deadline, self.clock.monotonic() + bg_budget))
             if bg_context is not None:
+                reviewed_keys = (
+                    {cand.key for cand, _ in prepared.pool[:MAX_GATEKEEPER_CANDIDATES]}
+                    if gatekeeper_backend not in {None, "off"}
+                    else set()
+                )
+                excluded_keys = frozenset(prepared.incompatible | (reviewed_keys - {cand.key for cand, _ in gated}))
                 if tx is None:
                     with self.storage.read(
                         bg_context.trusted_context, remaining_seconds=max(self._remaining(bg_context), 0.001)
                     ) as background_tx:
+                        if self._attach_preceding_context(
+                            background_tx,
+                            bg_context,
+                            ranked,
+                            clue_keys,
+                            prepared.distinct,
+                            gaps,
+                            release_limit,
+                            excluded_keys=excluded_keys,
+                        ):
+                            query_items = tuple(obj for _candidate, obj in ranked)
+                            query_keys = frozenset(cand.key for cand, _ in ranked)
                         self._add_background(background_tx, bg_context, ranked, prepared.distinct, gaps)
                 else:
+                    if self._attach_preceding_context(
+                        tx,
+                        bg_context,
+                        ranked,
+                        clue_keys,
+                        prepared.distinct,
+                        gaps,
+                        release_limit,
+                        excluded_keys=excluded_keys,
+                    ):
+                        query_items = tuple(obj for _candidate, obj in ranked)
+                        query_keys = frozenset(cand.key for cand, _ in ranked)
                     self._add_background(tx, bg_context, ranked, prepared.distinct, gaps)
                 note_truncation(gaps, "packet_slots", considered=working.limits.max_items, available=len(ranked))
                 ranked = ranked[:release_limit]
@@ -3767,6 +4770,123 @@ class RetrievalPipeline(RecallChannels):
             gatekeeper_backend=gatekeeper_backend,
             complete_join=complete_join,
         )
+
+    def _preceding_event_ref(self, tx, working, anchor: CandidateRef) -> CandidateRef | None:
+        """Read the immediately preceding same-session event reference within the remaining deadline."""
+        assert isinstance(self.storage_reader, RetrievalStorage)
+        try:
+            with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0):
+                return self.storage_reader.preceding_session_event(tx, anchor)
+        except sqlite3.OperationalError as exc:
+            if not candidate_sql_interrupted(exc):
+                raise
+            return None
+
+    def _admit_preceding_turn(
+        self,
+        tx,
+        working,
+        anchor: CandidateRef,
+        seen: tuple[set[tuple[str, str, int]], frozenset[tuple[str, str, int]]],
+        distinct: DistinctContent,
+        gaps: list[str],
+        *,
+        remaining_tokens: int,
+        direct_only: bool = False,
+    ) -> tuple[CandidateRef, RetrievedObject] | None:
+        """Fetch, policy-check, and admit the immediately preceding same-session event before ``anchor``."""
+        present, excluded_keys = seen
+        prev = self._preceding_event_ref(tx, working, anchor)
+        if prev is None or prev.key in present or f"{prev.ref}@{prev.revision}" in working.current_source_refs:
+            return None
+        prev_obj = self._hydrate_admit(tx, prev, working)
+        if prev_obj is None:
+            return None
+        if direct_only and prev_obj.origin == "assistant_visible":
+            # Step past an unreviewed assistant reply to inspect the preceding direct user turn.
+            prev = self._preceding_event_ref(tx, working, prev)
+            if prev is None or prev.key in present or f"{prev.ref}@{prev.revision}" in working.current_source_refs:
+                return None
+            prev_obj = self._hydrate_admit(tx, prev, working)
+        allowed_origins = _DIRECT_EVENT_ORIGINS if direct_only else _DIRECT_EVENT_ORIGINS | {"assistant_visible"}
+        if (
+            prev_obj is None
+            or prev.key in excluded_keys
+            or prev_obj.origin not in allowed_origins
+            or _is_ack_stub(prev_obj.content)
+            or (working.in_context_since is not None and _in_context(tx, prev_obj, working))
+            or estimate_tokens(prev_obj.content) > remaining_tokens
+        ):
+            return None
+        safe = withhold_secret_items([(prev, prev_obj)], gaps, content=lambda pair: pair[1])
+        vis = visible_query_pairs(tx, safe, working, now=self._policy_now())
+        vis = _eligible_automatic_pairs(tx, vis, working, self._admission_query(working))
+        for pair in vis:
+            if not conflicting_record(tx, working, pair[1]) and distinct.admits(pair[1]):
+                return pair
+        return None
+
+    def _attach_preceding_context(
+        self,
+        tx,
+        working,
+        ranked,
+        clue_keys,
+        distinct,
+        gaps,
+        release_limit: int,
+        *,
+        excluded_keys: frozenset[tuple[str, str, int]] = frozenset(),
+    ) -> bool:
+        """Append at most one immediately preceding same-session turn when a top kept reply opens anaphorically."""
+        if (
+            not ranked
+            or len(ranked) >= release_limit
+            or working.scope is not None
+            or working.time is not None
+            or not isinstance(self.storage_reader, RetrievalStorage)
+        ):
+            return False
+        used_tokens = sum(estimate_tokens(obj.content) for _, obj in ranked)
+        present = {cand.key for cand, _ in ranked}
+        assistant_question = _asks_for_assistant(working.query)
+        for cand, obj in ranked[:2]:
+            if cand.key in clue_keys or not _needs_preceding_context(obj):
+                continue
+            pair = self._admit_preceding_turn(
+                tx,
+                working,
+                cand,
+                (present, excluded_keys),
+                distinct,
+                gaps,
+                remaining_tokens=working.limits.budget_tokens - used_tokens,
+                direct_only=not assistant_question,
+            )
+            if pair is None:
+                continue
+            pair_tokens = estimate_tokens(pair[1].content)
+            preceding_user = (
+                self._admit_preceding_turn(
+                    tx,
+                    working,
+                    pair[0],
+                    (present | {pair[0].key}, excluded_keys),
+                    distinct,
+                    gaps,
+                    remaining_tokens=working.limits.budget_tokens - used_tokens - pair_tokens,
+                    direct_only=True,
+                )
+                if pair[1].origin == "assistant_visible" and len(ranked) + 1 < release_limit
+                else None
+            )
+            if preceding_user is not None:
+                ranked.append(preceding_user)
+                present.add(preceding_user[0].key)
+            ranked.append(pair)
+            present.add(pair[0].key)
+            return True
+        return False
 
     def _add_background(self, tx, working, ranked, distinct, gaps) -> None:
         """Append visible background that does not duplicate the selected evidence."""

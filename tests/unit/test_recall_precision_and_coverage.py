@@ -9,15 +9,40 @@ from types import SimpleNamespace
 from scope_recall.contracts import InstanceBinding, TrustedContext
 from scope_recall.core.recall import (
     _calibrated_onnx_rescues,
+    _claim_matches_attribute,
     _content_term_hits,
+    _dedup_current_slot_conflicts,
+    _dedup_latest_slot_events,
+    _dialogue_question_snippet,
     _english_stem,
+    _entity_attribute_terms,
+    _history_and_recency_rescues,
     _incompatible_wrong_entity_events,
+    _is_bare_prompt_event,
+    _is_narrow_time_window,
     _rerank_pairs,
     _select_review_pool,
+    _semantic_term_stem,
 )
-from scope_recall.core.recall_gatekeeper import GatekeeperVerdict, candidate_score_key, gatekeeper_text_view
+from scope_recall.core.recall_confirmation import (
+    asks_compositional_chain,
+    bridge_entities,
+    is_negated_statement,
+    joins_statement,
+    primary_question_names,
+    statement_slot_key,
+)
+from scope_recall.core.recall_gatekeeper import (
+    GatekeeperCandidate,
+    GatekeeperRequest,
+    GatekeeperVerdict,
+    candidate_score_key,
+    gatekeeper_text_view,
+)
 from scope_recall.core.recall_needs import (
+    asks_for_cumulative_aggregation,
     asks_for_history_or_change,
+    asks_for_inference_or_likelihood,
     asks_for_multiple_items,
     asks_for_recommendation_or_advice,
     two_sided_query_terms,
@@ -25,6 +50,8 @@ from scope_recall.core.recall_needs import (
 from scope_recall.core.recall_packet import prioritize_current_claims
 from scope_recall.core.retrieval import CandidateRef, RetrievedObject, SearchContext, SearchLimits
 from scope_recall.core.retrieval_hydration import _should_withhold_obsolete
+from scope_recall.core.retrieval_storage import RetrievalStorage, _english_inflection_expansions
+from scope_recall.runtime.rerank_models import CompositeGatekeeper
 
 
 def _obj(
@@ -402,3 +429,340 @@ def test_secondary_direct_and_dated_window_rescues():
         structured_anchors=frozenset(),
     )
     assert secondary.key in rescued
+
+
+def test_compositional_confirmation_and_slot_recency():
+    assert asks_compositional_chain("What is the capital of the country where Cobalt Lab was founded?") is True
+    assert asks_compositional_chain("Where did Nora live last year?") is False
+    assert primary_question_names("Who wrote 'Amber Horizon' last spring?") == ("Amber Horizon",)
+    assert "pesäpallo" in bridge_entities("12. goaltender is associated with the sport of pesäpallo.", "What country?")
+    slot_a = statement_slot_key("10. The capital of Nordia is Oldtown.")
+    slot_b = statement_slot_key("25. The capital of Nordia is Newhaven.")
+    assert slot_a is not None and slot_a == slot_b
+    assert joins_statement(
+        "10. The founder of Cobalt Lab is Dr. Lin.",
+        "20. The university where Dr. Lin studied is Crestview College.",
+        "Where did the founder of Cobalt Lab study?",
+    )
+    older = (
+        CandidateRef("event", "e-old", 1, "lexical", fusion_score=0.05),
+        _obj("e-old", "10. The capital of Nordia is Oldtown.", metadata=(("occurred_at", "2026-01-01T00:00:00Z"),)),
+    )
+    newer = (
+        CandidateRef("event", "e-new", 1, "lexical", fusion_score=0.04),
+        _obj("e-new", "25. The capital of Nordia is Newhaven.", metadata=(("occurred_at", "2026-02-01T00:00:00Z"),)),
+    )
+    denial = (
+        CandidateRef("event", "e-deny", 1, "lexical", fusion_score=0.04),
+        _obj(
+            "e-deny",
+            "30. The capital of Nordia is no longer Oldtown.",
+            metadata=(("occurred_at", "2026-03-01T00:00:00Z"),),
+        ),
+    )
+    deduped = _dedup_latest_slot_events([older, newer, denial])
+    assert [cand.ref for cand, _ in deduped] == ["e-new", "e-deny"]
+
+
+def test_dialogue_focusing_question_snippets_and_entity_attribute_guard():
+    turn = _obj(
+        "e-dlg",
+        "Nora: Good morning! Can you suggest a travel bag? By the way, my robotics project meets on Fridays.",
+        origin="external_document",
+    )
+    focused = gatekeeper_text_view(turn, query="What projects does Nora work on?")
+    assert focused.startswith("Nora: By the way, my robotics project")
+    assert _is_bare_prompt_event(_obj("e-q", "Sam: Hey Nora! What are your dogs' names?", origin="external_document"))
+    assert not _is_bare_prompt_event(turn)
+    snippet = _dialogue_question_snippet(
+        "Sam: Congrats on the promotion! Must have taken hard work. How did you feel?",
+        {"promotion", "recent"},
+    )
+    assert "Congrats on the promotion!" in snippet and "How did you feel?" in snippet
+    attrs = _entity_attribute_terms("What instruments does Nora play?")
+    claim_match = _obj(
+        "c-ok",
+        json.dumps({"kind": "fact", "subject": "Nora", "predicate": "plays instrument", "value_text": "violin"}),
+        kind="claim",
+    )
+    claim_other = _obj(
+        "c-no",
+        json.dumps({"kind": "fact", "subject": "Nora", "predicate": "hometown", "value_text": "Oslo"}),
+        kind="claim",
+    )
+    assert _claim_matches_attribute(claim_match, {"nora", "instrument"}, attrs) is True
+    assert _claim_matches_attribute(claim_other, {"nora"}, attrs) is False
+
+
+def test_plural_inference_window_and_inflection_helpers():
+    assert asks_for_multiple_items("What are Sam's dogs' names?") is True
+    assert asks_for_multiple_items("What areas of the region has Sam visited?") is True
+    assert asks_for_multiple_items("What is Sam's current status?") is False
+    assert asks_for_inference_or_likelihood("Would Nora likely enjoy chamber music?") is True
+    assert asks_for_inference_or_likelihood("What might Sam's career focus be?") is True
+    assert two_sided_query_terms("How long did it take to finish the Atlas series and the Orion trilogy?") is not None
+    assert (
+        _should_withhold_obsolete(
+            SimpleNamespace(),
+            (("c-1", 1),),
+            True,
+            _search_context("How many series did I finish?"),
+        )
+        is False
+    )
+    assert _is_narrow_time_window((("2026-05-01T00:00:00Z", "2026-05-08T00:00:00Z"),)) is True
+    assert _is_narrow_time_window((("1970-01-01T00:00:00Z", "2026-05-08T00:00:00Z"),)) is False
+    exp = _english_inflection_expansions(("projects", "parties", "v1.2.3"), ("v1.2.3",))
+    assert exp["project"] == "projects"
+    assert exp["party"] == "parties"
+    assert "v1.2.3s" not in exp
+
+
+def test_score_joins_approves_saturated_error_reduction_and_subthreshold_jump():
+    def fake_scorer(query: str, docs, remaining: float) -> list[float]:
+        if len(docs) == 2 and "\n" not in docs[0]:
+            return [0.985, 0.0005] if "saturated" in query else [0.02, 0.0004]
+        return [0.996] if "saturated" in query else [0.35]
+
+    gk = CompositeGatekeeper(
+        mode="reranker",
+        local_scorer=fake_scorer,
+        local_min_score=0.75,
+        local_empty_threshold=0.75,
+    )
+    cands = (
+        GatekeeperCandidate(0, ("event", "e-1", 1), "event", "human_direct", "current", "", "A links to B.", False),
+        GatekeeperCandidate(1, ("event", "e-2", 1), "event", "human_direct", "current", "", "B yields C.", False),
+    )
+    sat_req = GatekeeperRequest("saturated multi-hop?", (), cands, joined_evidence=((0, 1),))
+    sat_verdict = gk.evaluate(sat_req, remaining_seconds=5.0)
+    assert sat_verdict.approved_joins == ((("event", "e-1", 1), ("event", "e-2", 1)),)
+    jump_req = GatekeeperRequest("paraphrased multi-hop?", (), cands, joined_evidence=((0, 1),))
+    jump_verdict = gk.evaluate(jump_req, remaining_seconds=5.0)
+    assert jump_verdict.approved_joins == ((("event", "e-1", 1), ("event", "e-2", 1)),)
+    assert jump_verdict.decided_empty is False
+
+
+def test_obsolete_guard_never_resurrects_owner_retracted_or_current_plural_claims():
+    superseded_versions = [
+        SimpleNamespace(
+            revision=1,
+            state="superseded",
+            reason="replaced",
+            payload={"subject": "owner", "predicate": "projects", "value_text": "Atlas"},
+        ),
+        SimpleNamespace(
+            revision=2,
+            state="active",
+            reason="replaced",
+            payload={"subject": "owner", "predicate": "projects", "value_text": "Orion"},
+        ),
+    ]
+    retracted_versions = [
+        SimpleNamespace(
+            revision=1,
+            state="retracted",
+            reason="local_user_management",
+            payload={"subject": "owner", "predicate": "series address", "value_text": "Old"},
+        ),
+    ]
+    superseded_tx = SimpleNamespace(claims=SimpleNamespace(versions=lambda _ref: superseded_versions))
+    retracted_tx = SimpleNamespace(claims=SimpleNamespace(versions=lambda _ref: retracted_versions))
+    assert (
+        _should_withhold_obsolete(superseded_tx, (("c-1", 1),), True, _search_context("What are my current projects?"))
+        is True
+    )
+    assert (
+        _should_withhold_obsolete(superseded_tx, (("c-1", 1),), True, _search_context("How many series did I finish?"))
+        is False
+    )
+    assert (
+        _should_withhold_obsolete(retracted_tx, (("c-1", 1),), True, _search_context("How many series did I finish?"))
+        is True
+    )
+    assert (
+        _should_withhold_obsolete(retracted_tx, (("c-1", 1),), True, _search_context("What was my previous address?"))
+        is True
+    )
+    assert asks_for_cumulative_aggregation("How many series did I finish?") is True
+    assert asks_for_cumulative_aggregation("What are my current projects?") is False
+
+
+def test_audit_regression_guards_for_negation_slots_intent_names_windows_and_stems():
+    assert asks_for_multiple_items("What happens in the next release?") is False
+    assert asks_for_inference_or_likelihood("Could you read config.yaml?") is False
+    assert two_sided_query_terms("I met Alice and Bob yesterday.") is None
+
+    assert is_negated_statement("The capital of Nordia is not Oldtown.") is True
+    assert is_negated_statement("星尘科技的总部不在北京。") is True
+    assert statement_slot_key("The capital of Nordia is not Oldtown.") is None
+    assert primary_question_names("Is the Eiffel Tower in Paris?") == ("Eiffel Tower", "Paris")
+    assert primary_question_names("请问星尘科技的创始人的母校是哪里？") == ("星尘科技",)
+
+    assert RetrievalStorage.parse_dialogue_speaker("https://example.com/a: b") == ("", "https://example.com/a: b")
+    assert RetrievalStorage.parse_dialogue_speaker("Note: check this?") == ("", "Note: check this?")
+    assert RetrievalStorage.parse_dialogue_speaker("Caroline: Hey!") == ("caroline", "Hey!")
+
+    # Equal and undated same-slot assertions must not drop each other.
+    eq1 = (
+        CandidateRef("event", "e-1", 1, "lexical", fusion_score=0.05),
+        _obj("e-1", "10. The capital of Nordia is Oldtown.", metadata=(("occurred_at", "2026-01-01T00:00:00Z"),)),
+    )
+    eq2 = (
+        CandidateRef("event", "e-2", 1, "lexical", fusion_score=0.04),
+        _obj("e-2", "11. The capital of Nordia is Newhaven.", metadata=(("occurred_at", "2026-01-01T00:00:00Z"),)),
+    )
+    undated = (
+        CandidateRef("event", "e-3", 1, "lexical", fusion_score=0.03),
+        _obj("e-3", "12. The capital of Nordia is Sunport."),
+    )
+    assert [c.ref for c, _ in _dedup_latest_slot_events([eq1, eq2, undated])] == ["e-1", "e-2", "e-3"]
+
+    # Word-bounded subject and stopword-free predicate matching in _dedup_current_slot_conflicts.
+    ev_ca = (
+        CandidateRef("event", "e-ca", 1, "lexical", fusion_score=0.05),
+        _obj("e-ca", "The capital of California is Sacramento.", metadata=(("occurred_at", "2026-02-01T00:00:00Z"),)),
+    )
+    claim_al = (
+        CandidateRef("claim", "c-al", 1, "lexical", fusion_score=0.04),
+        _obj(
+            "c-al",
+            json.dumps({"kind": "fact", "subject": "Al", "predicate": "capital", "value_text": "Austin"}),
+            kind="claim",
+            metadata=(("occurred_at", "2026-01-01T00:00:00Z"),),
+        ),
+    )
+    claim_lang = (
+        CandidateRef("claim", "c-lang", 1, "lexical", fusion_score=0.04),
+        _obj(
+            "c-lang",
+            json.dumps({"kind": "fact", "subject": "California", "predicate": "language of", "value_text": "English"}),
+            kind="claim",
+            metadata=(("occurred_at", "2026-01-01T00:00:00Z"),),
+        ),
+    )
+    claim_stale_cap = (
+        CandidateRef("claim", "c-oldcap", 1, "lexical", fusion_score=0.04),
+        _obj(
+            "c-oldcap",
+            json.dumps({"kind": "fact", "subject": "California", "predicate": "capital", "value_text": "Monterey"}),
+            kind="claim",
+            metadata=(("occurred_at", "2026-01-01T00:00:00Z"),),
+        ),
+    )
+    kept_refs = [c.ref for c, _ in _dedup_current_slot_conflicts([ev_ca, claim_al, claim_lang, claim_stale_cap])]
+    assert kept_refs == ["e-ca", "c-al", "c-lang"]
+
+    # Narrow time window safely rejects naive or malformed bounds; empty recency never rescues 0.08 noise.
+    assert _is_narrow_time_window((("2026-05-01T00:00:00", "2026-05-02T00:00:00Z"),)) is False
+    assert _is_narrow_time_window(((None, "2026-05-02T00:00:00Z"),)) is False  # type: ignore[arg-type]
+    low_cand = CandidateRef("event", "e-low", 1, "vector", fusion_score=0.02, vector_score=0.55)
+    low_obj = _obj("e-low", "My hobby is chess.", metadata=(("occurred_at", "2026-05-01T00:00:00Z"),))
+    assert not _history_and_recency_rescues(
+        [(low_cand, low_obj)],
+        {candidate_score_key(low_cand.key): 0.09},
+        set(),
+        {"hobby"},
+        "What is my latest hobby?",
+        lambda _c, _o: True,
+        history_intent=False,
+    )
+
+    assert _semantic_term_stem("educated") == _semantic_term_stem("university") == "university"
+    assert _semantic_term_stem("partner") == _semantic_term_stem("spouse")
+    assert _semantic_term_stem("death") == _semantic_term_stem("died")
+    assert _semantic_term_stem("spoken") == _semantic_term_stem("language")
+    exp = _english_inflection_expansions(("address", "class", "city", "this"), ())
+    assert "addres" not in exp
+    assert exp.get("classes") == "class"
+    assert exp.get("cities") == "city"
+    assert "thi" not in exp
+
+
+def test_attach_preceding_context_respects_excluded_keys_time_filter_and_assistant_boundary():
+    from scope_recall.core.duplicate_collapse import DistinctContent
+    from scope_recall.core.recall import RetrievalPipeline
+    from scope_recall.core.recall_scope import QueryTime
+
+    anchor = CandidateRef("event", "e-2", 1, "lexical", fusion_score=0.05)
+    anchor_obj = _obj("e-2", "Yeah, that worked great!", origin="human_direct")
+    prev_asst = CandidateRef("event", "e-asst", 1, "lexical", fusion_score=0.02)
+    prev_user = CandidateRef("event", "e-1", 1, "lexical", fusion_score=0.02)
+    prev_map = {anchor.key: prev_asst, prev_asst.key: prev_user}
+    obj_map = {
+        prev_asst.key: _obj("e-asst", "Try setting timeout to 30 seconds.", origin="assistant_visible"),
+        prev_user.key: _obj("e-1", "How should I configure the retry timeout?", origin="human_direct"),
+    }
+
+    class _FakeStorage(RetrievalStorage):
+        def __init__(self) -> None:
+            pass
+
+        def preceding_session_event(self, _tx, cand: CandidateRef) -> CandidateRef | None:
+            return prev_map.get(cand.key)
+
+    pipe = object.__new__(RetrievalPipeline)
+    pipe.storage_reader = _FakeStorage()
+    pipe._remaining = lambda _w: 5.0  # type: ignore[method-assign]
+    pipe._policy_now = lambda: "2026-06-01T00:00:00Z"  # type: ignore[method-assign]
+    pipe._hydrate_admit = lambda _tx, cand, _w, **_kw: obj_map.get(cand.key)  # type: ignore[method-assign]
+    pipe._admission_query = lambda w: w.query  # type: ignore[method-assign]
+
+    ctx = _search_context("What retry timeout worked?")
+    # Rejected preceding turn must never be resurrected.
+    ranked_rejected = [(anchor, anchor_obj)]
+    assert (
+        pipe._attach_preceding_context(
+            SimpleNamespace(),
+            ctx,
+            ranked_rejected,
+            frozenset(),
+            DistinctContent(),
+            [],
+            6,
+            excluded_keys=frozenset({prev_user.key}),
+        )
+        is False
+    )
+    assert [c.ref for c, _ in ranked_rejected] == ["e-2"]
+
+    # Bounded time filter disables preceding context attachment.
+    timed_ctx = SearchContext(
+        query=ctx.query,
+        mode=ctx.mode,
+        as_of=ctx.as_of,
+        focus_refs=ctx.focus_refs,
+        limits=ctx.limits,
+        deadline=ctx.deadline,
+        now=ctx.now,
+        trusted_context=ctx.trusted_context,
+        time=QueryTime((("2026-05-01T00:00:00Z", "2026-05-02T00:00:00Z"),), "timeout"),
+    )
+    ranked_timed = [(anchor, anchor_obj)]
+    assert (
+        pipe._attach_preceding_context(
+            SimpleNamespace(), timed_ctx, ranked_timed, frozenset(), DistinctContent(), [], 6
+        )
+        is False
+    )
+
+    # Non-assistant question skips unreviewed assistant_visible turn and checks direct user turn instead.
+    fake_tx = SimpleNamespace(
+        source=lambda _r, _v: SimpleNamespace(event={"source_principal": None}),
+        remembered=lambda _k, fn: fn(),
+        _check=lambda: None,
+        claims=SimpleNamespace(version=lambda _r, _v: None),
+        blocks=SimpleNamespace(is_blocked=lambda *_a: False),
+        object_visible=lambda *_a, **_kw: True,
+    )
+    ranked_direct = [(anchor, anchor_obj)]
+    pipe._attach_preceding_context(
+        fake_tx,
+        ctx,
+        ranked_direct,
+        frozenset(),
+        DistinctContent(),
+        [],
+        6,
+    )
+    assert all(obj.origin != "assistant_visible" for _, obj in ranked_direct)

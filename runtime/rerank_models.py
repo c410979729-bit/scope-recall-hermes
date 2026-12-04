@@ -444,20 +444,55 @@ class CompositeGatekeeper(GatekeeperPort):
             scores = self._local_scores(query, documents, deadline)
         except Exception:  # noqa: BLE001 - Optional scorer failures can only withhold joint approvals.
             return verdict
-        floor = max(threshold, self._local_empty_threshold or 0.0, 0.88)
+        base_floor = max(threshold, self._local_empty_threshold or 0.0)
+        dense_floor = max(base_floor, 0.88)
+        max_solo = max(solo_scores, default=0.0)
 
         def contributes(chain: tuple[int, ...], joint: float) -> bool:
-            if joint < floor:
-                return False
             first, last = solo_scores[chain[0]], solo_scores[chain[-1]]
-            if joint >= first + 0.10:
-                return last >= 0.0005
-            return joint >= first - 0.01 and last >= 0.005
+            if joint >= base_floor:
+                if joint >= first + 0.05:
+                    return True
+                if 0.90 <= first < 1.0 and joint > first and (1.0 - joint) <= (1.0 - first) * 0.65:
+                    return True
+                return joint >= dense_floor and joint >= first - 0.01 and last >= 0.005
+            # When paraphrased predicates keep all solo hops below threshold, approve a clear synthesis jump.
+            return max_solo < base_floor and joint >= 0.22 and joint >= first + 0.20 and joint >= first * 2.0
 
+        approved_by_seed: dict[int, tuple[float, tuple[int, ...]]] = {}
+        deferred_checks: list[tuple[tuple[int, ...], float, str, str]] = []
+        for chain, score in zip(request.joined_evidence, scores, strict=True):
+            if contributes(chain, score):
+                prev = approved_by_seed.get(chain[0])
+                if prev is None or (score, -len(chain)) > (prev[0], -len(prev[1])):
+                    approved_by_seed[chain[0]] = (score, chain)
+            elif (
+                score >= max(base_floor, 0.92)
+                and score >= solo_scores[chain[0]] - 0.015
+                and seconds_left(deadline) > 0.08
+            ):
+                # When Hop 1 already saturates the cross-encoder (>0.92), verify the terminal hop conditioned on the
+                # preceding hops so true multi-hop answers pass while unrelated bridge noise stays rejected.
+                prior_ctx = " ".join(request.candidates[idx].text_view for idx in chain[:-1])
+                cond_query = f"Context: {prior_ctx}\nQuestion: {query}"
+                deferred_checks.append((chain, score, cond_query, request.candidates[chain[-1]].text_view))
+        pending_deferred = sorted(
+            (item for item in deferred_checks if item[0][0] not in approved_by_seed),
+            key=lambda item: (-item[1], len(item[0])),
+        )
+        for chain, score, cond_query, last_doc in pending_deferred[:6]:
+            if chain[0] in approved_by_seed or seconds_left(deadline) <= 0.05:
+                continue
+            try:
+                cond_score = self._local_scores(cond_query, [last_doc], deadline)[0]
+            except Exception:  # noqa: BLE001
+                break
+            # Cross-encoders score context-prefixed multi-hop terminal hops around 0.04–0.99, while unrelated
+            # noise hops score <0.005; combined with joint >= 0.92 this cleanly separates true multi-hop links.
+            if cond_score >= 0.025:
+                approved_by_seed[chain[0]] = (score, chain)
         approved = tuple(
-            tuple(request.candidates[index].key for index in chain)
-            for chain, score in zip(request.joined_evidence, scores, strict=True)
-            if contributes(chain, score)
+            tuple(request.candidates[index].key for index in chain) for _, chain in approved_by_seed.values()
         )
         return replace(verdict, decided_empty=False, approved_joins=approved) if approved else verdict
 

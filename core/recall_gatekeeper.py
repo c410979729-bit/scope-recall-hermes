@@ -293,32 +293,58 @@ def query_focused_snippet(text: str, query: str, *, max_chars: int = 380, matche
     return text[:head].rstrip() + separator + text[start : start + width].strip()
 
 
+_SPEAKER_ATTR = re.compile(r"^([A-Z][\w'-]{1,24}:\s+)")
+
+
+def _focus_stem(word: str) -> str:
+    """Fold basic English plural and verb inflections so sentence focusing matches root words."""
+    if not (word.isascii() and word.isalpha() and len(word) >= 4):
+        return word
+    if len(word) >= 5 and word.endswith("ies"):
+        return f"{word[:-3]}y"
+    for suffix in ("ing", "ed", "es", "er", "s"):
+        if len(word) - len(suffix) >= 4 and word.endswith(suffix):
+            base = word[: -len(suffix)]
+            return base[:-1] if len(base) >= 5 and base.endswith("e") else base
+    return word[:-1] if len(word) >= 5 and word.endswith("e") else word
+
+
 def _focus_event_sentences(text: str, query: str, matched_terms: tuple[str, ...]) -> str:
     """Lead a multi-sentence conversational turn with its strongest query-matching declarative sentence."""
     cleaned = _plain(text)
-    if not query or len(cleaned) < 140:
+    if not query or len(cleaned) < 80:
         return cleaned
-    sentences = [part.strip() for part in SENTENCE_BREAK.split(cleaned) if part.strip()]
+    prefix_match = _SPEAKER_ATTR.match(cleaned)
+    prefix = prefix_match.group(1) if prefix_match else ""
+    body = cleaned[len(prefix) :].strip() if prefix else cleaned
+    sentences = [part.strip() for part in SENTENCE_BREAK.split(body) if part.strip()]
     if len(sentences) < 2:
         return cleaned
-    qterms = set(asked_terms(bounded_recall_query(query))) | {
-        t.lower() for t in matched_terms if isinstance(t, str) and len(t) >= 2
+    qterms = {
+        _focus_stem(term)
+        for term in (
+            *asked_terms(bounded_recall_query(query)),
+            *(t.lower() for t in matched_terms if isinstance(t, str) and len(t) >= 2),
+        )
     }
     if not qterms:
         return cleaned
     scored = []
     for index, sentence in enumerate(sentences):
-        hits = len(qterms.intersection(lexical_terms(sentence)))
+        hits = len(qterms.intersection(_focus_stem(term) for term in lexical_terms(sentence)))
         declarative = not asks_without_answering(sentence)
         scored.append((hits, declarative, -index, sentence))
     best_hits, best_decl, _neg_idx, best_sent = max(scored)
     first_hits, first_decl = scored[0][0], scored[0][1]
     if best_hits == 0 or (best_hits <= first_hits and (first_decl or not best_decl)):
         return cleaned
-    # Keep the best-matching sentence first so an unrelated opening request cannot dilute cross-encoder scoring.
+    # For turns under 140 chars, only reorder when the opener has zero query hits (e.g. a greeting or pleasantry).
+    if len(cleaned) < 140 and first_hits > 0 and first_decl:
+        return cleaned
+    # Keep the best-matching sentence first so an unrelated opener or greeting cannot dilute cross-encoder scoring.
     if best_hits >= 2 or first_hits == 0 or not first_decl:
         rest = [sentence for sentence in sentences if sentence != best_sent]
-        return " ".join((best_sent, *rest))
+        return f"{prefix}{' '.join((best_sent, *rest))}"
     return cleaned
 
 
@@ -344,7 +370,7 @@ def gatekeeper_text_view(
     prefix = " ".join(part for part in (label, question) if part)
     answer_chars = max(0, max_chars - len(prefix) - bool(prefix))
     body = _candidate_text(obj)
-    if obj.kind == "event" and obj.origin == "human_direct":
+    if obj.kind == "event" and obj.origin in {"human_direct", "external_document"}:
         body = _focus_event_sentences(body, query, matched_terms)
     snippet = query_focused_snippet(body, query, max_chars=answer_chars, matched_terms=matched_terms)
     return " ".join(part for part in (prefix, snippet) if part)

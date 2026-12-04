@@ -25,10 +25,18 @@ from ..contracts import (
 from . import lineage, private
 from .candidate_tables import awaits_first_judgement
 from .claim_storage import parse_source_ref
-from .claims import canonical_time, dated_after, holds_instead, select_effective, select_proposal, states_a_value
+from .claims import (
+    DENIED_REASON,
+    canonical_time,
+    dated_after,
+    holds_instead,
+    select_effective,
+    select_proposal,
+    states_a_value,
+)
 from .episodes import source_origin
 from .events import lexical_terms, withheld_tool_output
-from .recall_needs import asks_for_history_or_change
+from .recall_needs import asks_for_cumulative_aggregation, asks_for_history_or_change
 from .recall_policy import (
     applicability,
     in_time_window,
@@ -145,11 +153,41 @@ def _obsolete_matches_query(tx, obsolete: tuple, query: str) -> bool:
     return False
 
 
+_OWNER_WITHDRAWAL_REASONS = frozenset({"local_user_management", "explicit_retraction", DENIED_REASON})
+
+
+def _obsolete_has_owner_withdrawal(tx, obsolete: tuple, instant: str) -> bool:
+    """Whether any obsolete supported claim was explicitly retracted or denied by its owner."""
+    claims = getattr(tx, "claims", None)
+    if claims is None or not callable(getattr(claims, "versions", None)):
+        return False
+    for claim_ref, _ in obsolete:
+        versions = claims.versions(claim_ref)
+        if not versions:
+            continue
+        head = max(versions, key=lambda item: item.revision)
+        if getattr(head, "state", None) == "retracted" and getattr(head, "reason", None) in _OWNER_WITHDRAWAL_REASONS:
+            return True
+        if hasattr(head, "valid_from"):
+            effective = select_effective(versions, instant)
+            if (
+                effective is not None
+                and getattr(effective, "state", None) == "retracted"
+                and getattr(effective, "reason", None) in _OWNER_WITHDRAWAL_REASONS
+            ):
+                return True
+    return False
+
+
 def _should_withhold_obsolete(tx, obsolete: tuple, only_obsolete: bool, context: SearchContext) -> bool:
-    """Withhold obsolete-only events unless auto mode asks for history or obsolete claims are unrelated."""
+    """Withhold obsolete-only events unless auto mode asks for history/cumulative rollup of non-withdrawn values."""
     if not only_obsolete or context.mode not in {"auto", "current"}:
         return False
-    if context.mode == "auto" and asks_for_history_or_change(context.query):
+    if (
+        context.mode == "auto"
+        and (asks_for_history_or_change(context.query) or asks_for_cumulative_aggregation(context.query))
+        and not _obsolete_has_owner_withdrawal(tx, obsolete, context.now)
+    ):
         return False
     return _obsolete_matches_query(tx, obsolete, context.query)
 

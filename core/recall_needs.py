@@ -440,6 +440,13 @@ _TWO_SIDED_PATTERNS = (
         r"\btotal\s+.{1,40}?\b(?:on|for|from|of)\s+(?:the\s+)?(.{3,60}?)\s+and\s+(?:the\s+)?(.{3,60}?)(?:[?.!,]|$)",
         re.I,
     ),
+    re.compile(
+        r"(?:\b(?:how\s+(?:long|many|much)|total)\b.{0,48}?\b(?:watch|read|finish|complete|visit|attend|buy|spend\s+on)\s+"
+        r"(?:all\s+(?:the\s+)?)?(.{3,64}?)\s+and\s+(?:the\s+)?(.{3,64}?)(?:\s+(?:combined|altogether|in\s+total))?"
+        r"|\b(?:watch|read|finish|complete|visit|attend|buy|spend\s+on)\s+(?:all\s+(?:the\s+)?)?(.{3,64}?)"
+        r"\s+and\s+(?:the\s+)?(.{3,64}?)\s+(?:combined|altogether|in\s+total))(?:[?.!,]|$)",
+        re.I,
+    ),
     re.compile(r"先(.{2,40}?)还是(?:先)?(.{2,40}?)(?:先)?(?:[？?。!！]|$)"),
 )
 
@@ -451,8 +458,11 @@ def two_sided_query_terms(query: str) -> tuple[frozenset[str], frozenset[str]] |
         match = pattern.search(normalized)
         if match is None:
             continue
-        left = frozenset(meaningful_query_terms(match.group(1)))
-        right = frozenset(meaningful_query_terms(match.group(2)))
+        groups = [g for g in match.groups() if g is not None]
+        if len(groups) < 2:
+            continue
+        left = frozenset(meaningful_query_terms(groups[0]))
+        right = frozenset(meaningful_query_terms(groups[1]))
         distinct_left = left - right
         distinct_right = right - left
         if distinct_left and distinct_right:
@@ -460,18 +470,142 @@ def two_sided_query_terms(query: str) -> tuple[frozenset[str], frozenset[str]] |
     return None
 
 
+_SINGULAR_S_NOUNS = frozenset(
+    {
+        "access",
+        "address",
+        "analysis",
+        "apparatus",
+        "basis",
+        "bonus",
+        "boss",
+        "business",
+        "campus",
+        "census",
+        "class",
+        "consensus",
+        "crisis",
+        "cross",
+        "diagnosis",
+        "dress",
+        "emphasis",
+        "focus",
+        "genus",
+        "glass",
+        "grass",
+        "hypothesis",
+        "loss",
+        "mess",
+        "news",
+        "nexus",
+        "physics",
+        "politics",
+        "press",
+        "process",
+        "progress",
+        "radius",
+        "series",
+        "species",
+        "status",
+        "stress",
+        "success",
+        "synthesis",
+        "thesis",
+        "virus",
+    }
+)
+_NON_PLURAL_S_WORDS = frozenset(
+    {
+        "afterwards",
+        "always",
+        "belongs",
+        "besides",
+        "comes",
+        "contains",
+        "depends",
+        "exists",
+        "feels",
+        "gives",
+        "goes",
+        "happens",
+        "helps",
+        "holds",
+        "includes",
+        "keeps",
+        "likes",
+        "lives",
+        "looks",
+        "makes",
+        "matters",
+        "means",
+        "needs",
+        "nowadays",
+        "perhaps",
+        "requires",
+        "runs",
+        "seems",
+        "shows",
+        "sometimes",
+        "stands",
+        "stays",
+        "takes",
+        "tells",
+        "towards",
+        "uses",
+        "wants",
+        "works",
+    }
+)
+_PLURAL_WH_QUESTION = re.compile(
+    r"\b(?:what|which)\s+(?:"
+    r"(?:are|were)\s+(?:some\s+)?(?:[\w'-]+\s+){0,4}(?P<after_be>(?-i:[a-z]{3,}s))\b"
+    r"|(?P<head>(?-i:[a-z]{3,}s))\b(?:\s+(?:of|for|in)\b|\s+(?:has|have|did|does|do|are|were|is)\b)"
+    r"|(?:does|do)\s+(?:(?-i:[A-Z])[\w'-]*(?:['’]s)?\s+){1,2}(?P<subj>(?-i:[a-z]{3,}s))\s+(?:like|love|enjoy|do|want|play|eat|read|watch|use)\b)",
+    re.I,
+)
+_CUMULATIVE_AGGREGATION = re.compile(
+    r"(?:\b(?:how\s+many|in\s+total|altogether|combined"
+    r"|total\s+(?:amount|number|cost|weight|time|hours|days|weeks|months|years|distance|price|spent|money|count|sum)\b"
+    r"|how\s+much\s+.{1,40}?\s+(?:in\s+total|altogether|combined|did\s+i\s+spend|have\s+i\s+spent)"
+    r"|(?:what|which)\s+[\w\s-]{1,40}?\s+(?:have\s+(?:we|i)|did\s+(?:we|i))\s+"
+    r"(?:tried|try|tested|test|used|use|visited|visit|bought|buy|evaluated|evaluate|worked\s+on|watched|watch|read)"
+    r"|all\s+(?:the\s+)?\w+\s+(?:ever|finished|completed|visited|read|watched|bought|tried|attended|learned)"
+    r"|order\s+of\s+the\s+(?:\w+\s+){1,4}(?:from\s+earliest|chronological))\b"
+    r"|多少(?:个|次|天|年|款|种)|一共|总共|合计|总计|累计|(?:测试|试|用|去|做|画|读|看|买|参加)过哪些)",
+    re.I,
+)
 _MULTIPLE_ITEMS = re.compile(
     r"(?:\b(?:how\s+many|all\s+(?:the\s+)?\w+|list\s+(?:all|the|every)\b"
-    r"|total\s+(?:amount|number|cost|weight|time|hours|days|weeks|months|distance|price|spent|money|count|sum)\b"
+    r"|total\s+(?:amount|number|cost|weight|time|hours|days|weeks|months|years|distance|price|spent|money|count|sum)\b"
     r"|in\s+total|altogether|combined"
     r"|how\s+much\s+.{1,40}?\s+(?:in\s+total|altogether|combined|did\s+i\s+spend|have\s+i\s+spent)"
     r"|(?:what|which)\s+[\w\s-]{1,40}?\s+(?:have\s+(?:we|i)|did\s+(?:we|i))\s+"
     r"(?:tried|try|tested|test|used|use|visited|visit|bought|buy|evaluated|evaluate|worked\s+on|watched|watch|read)"
+    r"|(?:what|which)\s+(?:books|activities|hobbies|places|cities|countries|sports|movies|shows|songs|games|foods|"
+    r"dishes|drinks|pets|animals|things|items|events|classes|courses|projects|tools|paintings|crafts|instruments|"
+    r"destinations|trips|parks|museums|restaurants|genres|subjects|topics|skills|awards|gifts|plants|flowers|goals|plans|"
+    r"shelters|exercises|areas|people|symbols|damages|artists|bands|changes)\b"
+    r"|(?:what|which)\s+(?:kinds?|types?|sorts?)\s+of\s+\w+\s+(?:does|do|did|has|have)\b"
+    r"|where\s+(?:has|have)\s+(?-i:[A-Z])[\w'-]*\s+(?:been|gone|traveled|travelled|visited|camped|hiked|lived|worked|studied|made\s+friends)\b"
+    r"|what\s+(?:has|have)\s+(?-i:[A-Z])[\w'-]*\s+(?:painted|made|built|written|read|watched|cooked|baked|learned|tried|visited|bought|collected|played|done)\b"
     r"|order\s+of\s+the\s+(?:\w+\s+){1,4}(?:from\s+earliest|chronological))\b"
     r"|哪些|几种|多少(?:个|次|天|年|款|种)|一共|总共|合计|总计|累计"
-    r"|所有.{1,20}(?:都|有哪些|列表)|测试过哪些|试过哪些|用过哪些|去过哪些)",
+    r"|所有.{1,20}(?:都|有哪些|列表)|(?:测试|试|用|去|做|画|读|看|买|参加)过哪些)",
     re.I,
 )
+
+
+def _asks_plural_enumeration(normalized: str) -> bool:
+    for match in _PLURAL_WH_QUESTION.finditer(normalized):
+        word = (match.group("after_be") or match.group("head") or match.group("subj") or "").casefold()
+        if (
+            word
+            and word not in _SINGULAR_S_NOUNS
+            and word not in _NON_PLURAL_S_WORDS
+            and not word.endswith(("ss", "us", "is"))
+        ):
+            return True
+    return False
 
 
 def asks_for_history_or_change(query: str) -> bool:
@@ -479,11 +613,17 @@ def asks_for_history_or_change(query: str) -> bool:
     return _HISTORY_OR_CHANGE.search(unicodedata.normalize("NFKC", query)) is not None
 
 
+def asks_for_cumulative_aggregation(query: str) -> bool:
+    """Whether ``query`` asks for cumulative counts, totals, or past-experience rollups (not current state)."""
+    return _CUMULATIVE_AGGREGATION.search(unicodedata.normalize("NFKC", query)) is not None
+
+
 def asks_for_multiple_items(query: str) -> bool:
     """Whether ``query`` asks to enumerate, count, compare, or aggregate multiple separate records."""
     normalized = unicodedata.normalize("NFKC", query)
     return (
         _MULTIPLE_ITEMS.search(normalized) is not None
+        or _asks_plural_enumeration(normalized)
         or _HISTORY_OR_CHANGE.search(normalized) is not None
         or mentions(normalized, COMPARE_MARKERS)
     )
@@ -498,11 +638,28 @@ _RECOMMENDATION_OR_ADVICE = re.compile(
     r"|推荐一下|有什么推荐|给点建议|有什么建议|帮我推荐|建议我)",
     re.I,
 )
+_INFERENCE_OR_LIKELIHOOD = re.compile(
+    r"(?:\b(?:would|might|could)\s+(?:(?-i:[A-Z])[\w'-]*|they|he|she|i|we)\s+"
+    r"(?:likely\s+|probably\s+|be\s+(?:likely|inclined|interested|more\s+interested|able|considered|described|open)\b"
+    r"|enjoy|like|prefer|love|hate|dislike|have|read|watch|listen|recommend|support|vote|agree|disagree|choose|pick|want|go|attend|try|buy|own|wear|eat|drink|pursue|say)\b"
+    r"|\bwhat\s+(?:kind|type|sort)\s+of\s+.{1,40}?\s+would\s+(?:(?-i:[A-Z])[\w'-]*|they|he|she|i|we)\b"
+    r"|\bwhat\s+(?:would|might|could)\s+(?-i:[A-Z])[\w'-]*(?:['’]s)?\s+.{1,48}?\s+(?:likely\s+)?be\b"
+    r"|\bwhat\s+(?:job|career|degree|field|personality|attributes|traits)\s+(?:might|would|could|describe)\b"
+    r"|\b(?:is|are)\s+(?-i:[A-Z])[\w'-]*\s+(?:likely|more\s+likely|probably|considered|a\s+fan\s+of)\b"
+    r"|\bbased\s+on\s+(?:their|his|her|(?-i:[A-Z])[\w'-]*['’]s)\b"
+    r"|大概率会|可能会喜欢|会不会喜欢|可能是什么立场|更可能选择|更倾向于)",
+    re.I,
+)
 
 
 def asks_for_recommendation_or_advice(query: str) -> bool:
     """Whether ``query`` asks for personalized recommendations, tips, or advice where user context guides the reply."""
     return _RECOMMENDATION_OR_ADVICE.search(unicodedata.normalize("NFKC", query)) is not None
+
+
+def asks_for_inference_or_likelihood(query: str) -> bool:
+    """Whether ``query`` asks to infer preferences, personality, or likelihood from indirect background context."""
+    return _INFERENCE_OR_LIKELIHOOD.search(unicodedata.normalize("NFKC", query)) is not None
 
 
 def directed_followup_query(context: SearchContext, needs: tuple[str, ...], items: tuple[object, ...]) -> str | None:

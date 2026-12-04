@@ -267,6 +267,86 @@ def _common_term_ceiling(tx) -> int:
     return max(_LEXICAL_DF_FLOOR, int(corpus * _LEXICAL_DF_FRACTION))
 
 
+_SINGULAR_S_TOKENS = frozenset(
+    {
+        "always",
+        "does",
+        "goes",
+        "news",
+        "physics",
+        "plus",
+        "politics",
+        "progress",
+        "series",
+        "species",
+        "this",
+        "thus",
+    }
+)
+_NON_VERB_SUFFIX_TOKENS = frozenset(
+    {
+        "anything",
+        "building",
+        "evening",
+        "everything",
+        "feeling",
+        "meaning",
+        "meeting",
+        "morning",
+        "naked",
+        "nothing",
+        "sacred",
+        "something",
+        "united",
+        "wedding",
+        "wicked",
+    }
+)
+
+
+def _english_term_inflections(term: str) -> tuple[str, ...]:
+    """Generate conservative singular/plural or verb-stem variants for one ASCII query token."""
+    if len(term) >= 5 and term.endswith("ies"):
+        return (f"{term[:-3]}y", term[:-1])
+    if len(term) >= 5 and term.endswith("es"):
+        variants = [term[:-1]] if len(term[:-1]) >= 4 else []
+        stem2 = term[:-2]
+        if len(stem2) >= 4 and stem2.endswith(("s", "x", "z", "ch", "sh", "o")):
+            variants.insert(0, stem2)
+        return tuple(variants)
+    if term.endswith("s") and not term.endswith(("ss", "us", "is")) and term not in _SINGULAR_S_TOKENS:
+        return (term[:-1],)
+    if len(term) >= 6 and term.endswith("ed") and term not in _NON_VERB_SUFFIX_TOKENS:
+        root = term[:-2]
+        return (root, f"{root}ing", term[:-1]) if len(root) >= 4 else ()
+    if len(term) >= 7 and term.endswith("ing") and term not in _NON_VERB_SUFFIX_TOKENS:
+        root = term[:-3]
+        return (root, f"{root}ed", f"{root}e") if len(root) >= 4 else ()
+    if term in _SINGULAR_S_TOKENS:
+        return ()
+    if term.endswith(("s", "x", "z", "ch", "sh")):
+        return (f"{term}es",)
+    return (f"{term[:-1]}ies",) if (term.endswith("y") and term[-2] not in "aeiou") else (f"{term}s",)
+
+
+def _english_inflection_expansions(terms: tuple[str, ...], identifiers: tuple[str, ...]) -> dict[str, str]:
+    """Generate candidate English plural/singular and verb-form variants credited to their query term.
+
+    Every variant is subsequently filtered by ``_discriminating_synonyms`` so non-words (df == 0)
+    and overly frequent words (df >= ceiling) incur zero posting scans.
+    """
+    existing = set(terms)
+    blocked = set(identifiers)
+    expansions: dict[str, str] = {}
+    for term in terms:
+        if term in blocked or not (term.isascii() and term.isalpha() and len(term) >= 4):
+            continue
+        for variant in _english_term_inflections(term):
+            if len(variant) >= 3 and variant not in existing and variant not in blocked:
+                expansions.setdefault(variant, term)
+    return expansions
+
+
 def _discriminating_synonyms(tx, synonyms: dict[str, str], terms: tuple[str, ...]) -> dict[str, str]:
     """The synonym terms worth searching, each still mapped to the query term it stands in for.
 
@@ -767,9 +847,10 @@ class RetrievalStorage(RetrievalHydration):
         # sharing more generic terms fill the pool and the admissible source is
         # never hydrated.
         requested = hard_identifiers(context.query) | compound_code_identifiers(context.query)
-        identifiers = tuple(
+        hard_id_terms = tuple(
             term for term in terms if requested.intersection(hard_identifiers(term)) or term in requested
         )
+        identifiers = hard_id_terms
         mature_anchors = _mature_primary_anchors(tx, context.query, terms)
         if mature_anchors:
             identifiers = tuple(dict.fromkeys((*identifiers, *mature_anchors)))
@@ -777,14 +858,17 @@ class RetrievalStorage(RetrievalHydration):
         windowed = not within and context.mode not in {"history", "as_of"}
         terms, cut = _searched_terms(tx, terms, keep=identifiers, query=context.query, exact_common_counts=not windowed)
         if among is not None:
-            terms, cut, identifiers = (
-                tuple(term for term in group if term in among) for group in (terms, cut, identifiers)
+            terms, cut, identifiers, hard_id_terms = (
+                tuple(term for term in group if term in among) for group in (terms, cut, identifiers, hard_id_terms)
             )
             if not terms:
                 return ()
-        # A synonym term matches as the query term it stands in for, so hits
-        # and matched terms still count the query's own terms, once each.
-        synonyms = _discriminating_synonyms(tx, synonym_expansions(context.query), terms)
+        # A synonym or English morphological variant matches as the query term it stands in for,
+        # so hits and matched terms still count the query's own terms, once each.
+        raw_synonyms = synonym_expansions(context.query)
+        for variant, original in _english_inflection_expansions(terms, hard_id_terms).items():
+            raw_synonyms.setdefault(variant, original)
+        synonyms = _discriminating_synonyms(tx, raw_synonyms, terms)
         searched = (*terms, *synonyms)
         conn = tx._check()
         windows = _posting_windows(conn, searched) if windowed else {}
@@ -1382,6 +1466,168 @@ class RetrievalStorage(RetrievalHydration):
                     )
                 )
         return tuple(replies), window_closed and bool(replies) and not saturated
+
+    @staticmethod
+    def _safe_utc_datetime(raw: str | None) -> datetime | None:
+        if not raw:
+            return None
+        try:
+            canon = canonical_time(raw)
+        except ContractError:
+            return None
+        return datetime.fromisoformat(canon) if canon is not None else None
+
+    @staticmethod
+    def parse_dialogue_speaker(content: str) -> tuple[str, str]:
+        """Parse a valid ``Speaker: body`` dialogue turn, rejecting URL schemes and malformed prefixes."""
+        stripped = (content or "").strip()
+        head, sep, body = stripped.partition(":")
+        if not sep or body.startswith("//") or not body[:1].isspace():
+            return "", stripped
+        name = head.strip()
+        if (
+            not name
+            or len(name) > 24
+            or len(name.split()) > 2
+            or (name[0].isascii() and not name[0].isupper())
+            or not all(ch.isalpha() or ch in " '-_" for ch in name)
+            or not body.strip()
+        ):
+            return "", stripped
+        folded = name.casefold()
+        if folded in {"http", "https", "ftp", "mailto", "file", "note", "warning", "error"}:
+            return "", stripped
+        return folded, body.strip()
+
+    def preceding_session_event(
+        self, tx, candidate: CandidateRef, *, max_gap_seconds: int = 1800
+    ) -> CandidateRef | None:
+        """Return the immediately preceding visible dialog event in the same session within ``max_gap_seconds``."""
+        if candidate.kind != "event":
+            return None
+        conn = tx._check()
+        row = conn.execute(
+            """SELECT rowid,scope_id,session_id,entry_id,project_id,branch_id,occurred_at
+               FROM source_events WHERE event_id=? AND source_revision=?""",
+            (candidate.ref, candidate.revision),
+        ).fetchone()
+        if row is None or not row["session_id"]:
+            return None
+        current_at = self._safe_utc_datetime(row["occurred_at"])
+        if current_at is None:
+            return None
+        floor_stamp = (current_at - timedelta(seconds=max_gap_seconds)).strftime("%Y-%m-%dT%H:%M:%S")
+        ceil_stamp = (current_at + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        candidates = conn.execute(
+            """SELECT rowid,event_id,source_revision,occurred_at
+               FROM source_events
+               WHERE scope_id=? AND session_id=? AND entry_id=? AND role!='tool'
+                 AND origin IN ('human_direct','assistant_visible','external_document')
+                 AND project_id IS ? AND branch_id IS ?
+                 AND read_blocked=0 AND suppressed=0
+                 AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
+                     AND b.object_ref=source_events.event_id AND (b.read_blocked=1 OR b.suppressed=1))
+                 AND occurred_at>=? AND occurred_at<=?
+                 AND rowid!=?
+               ORDER BY occurred_at DESC, rowid DESC LIMIT 12""",
+            (
+                row["scope_id"],
+                row["session_id"],
+                row["entry_id"],
+                row["project_id"],
+                row["branch_id"],
+                floor_stamp,
+                ceil_stamp,
+                row["rowid"],
+            ),
+        ).fetchall()
+        best: tuple[datetime, int, sqlite3.Row] | None = None
+        for prev in candidates:
+            prev_at = self._safe_utc_datetime(prev["occurred_at"])
+            if prev_at is None:
+                continue
+            if prev_at > current_at or (prev_at == current_at and prev["rowid"] >= row["rowid"]):
+                continue
+            if (current_at - prev_at).total_seconds() > max_gap_seconds:
+                continue
+            key = (prev_at, int(prev["rowid"]))
+            if best is None or key > (best[0], best[1]):
+                best = (prev_at, int(prev["rowid"]), prev)
+        if best is None:
+            return None
+        chosen = best[2]
+        return CandidateRef(
+            "event", chosen["event_id"], int(chosen["source_revision"]), "relation", rank=1, lexical_score=1.0
+        )
+
+    def following_dialogue_reply(
+        self, tx, candidate: CandidateRef, *, max_gap_seconds: int = 600, now: str | None = None
+    ) -> CandidateRef | None:
+        """Return the immediately following visible dialogue reply by another speaker in the same session."""
+        if candidate.kind != "event":
+            return None
+        conn = tx._check()
+        row = conn.execute(
+            """SELECT rowid,scope_id,session_id,entry_id,project_id,branch_id,origin,occurred_at,content
+               FROM source_events WHERE event_id=? AND source_revision=?""",
+            (candidate.ref, candidate.revision),
+        ).fetchone()
+        if row is None or row["origin"] != "external_document" or not row["session_id"]:
+            return None
+        speaker, _ = self.parse_dialogue_speaker(row["content"] or "")
+        if not speaker:
+            return None
+        current_at = self._safe_utc_datetime(row["occurred_at"])
+        if current_at is None:
+            return None
+        visible_until = self._safe_utc_datetime(now) if now is not None else None
+        floor_stamp = current_at.strftime("%Y-%m-%dT%H:%M:%S")
+        cutoff = current_at + timedelta(seconds=max_gap_seconds)
+        if visible_until is not None and visible_until < cutoff:
+            cutoff = visible_until
+        ceil_stamp = (cutoff + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = conn.execute(
+            """SELECT rowid,event_id,source_revision,occurred_at,content
+               FROM source_events
+               WHERE scope_id=? AND session_id=? AND entry_id=? AND origin='external_document'
+                 AND project_id IS ? AND branch_id IS ?
+                 AND read_blocked=0 AND suppressed=0
+                 AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
+                     AND b.object_ref=source_events.event_id AND (b.read_blocked=1 OR b.suppressed=1))
+                 AND occurred_at>=? AND occurred_at<=?
+                 AND rowid!=?
+               ORDER BY occurred_at ASC, rowid ASC LIMIT 12""",
+            (
+                row["scope_id"],
+                row["session_id"],
+                row["entry_id"],
+                row["project_id"],
+                row["branch_id"],
+                floor_stamp,
+                ceil_stamp,
+                row["rowid"],
+            ),
+        ).fetchall()
+        ordered: list[tuple[datetime, int, sqlite3.Row]] = []
+        for nxt in rows:
+            nxt_at = self._safe_utc_datetime(nxt["occurred_at"])
+            if nxt_at is None:
+                continue
+            if nxt_at < current_at or (nxt_at == current_at and nxt["rowid"] <= row["rowid"]):
+                continue
+            if visible_until is not None and nxt_at > visible_until:
+                continue
+            if (nxt_at - current_at).total_seconds() > max_gap_seconds:
+                continue
+            ordered.append((nxt_at, int(nxt["rowid"]), nxt))
+        ordered.sort(key=lambda item: (item[0], item[1]))
+        for _, _, nxt in ordered[:3]:
+            nxt_speaker, nxt_body = self.parse_dialogue_speaker(nxt["content"] or "")
+            if nxt_speaker and nxt_speaker != speaker and nxt_body:
+                return CandidateRef(
+                    "event", nxt["event_id"], int(nxt["source_revision"]), "relation", rank=1, lexical_score=1.0
+                )
+        return None
 
     def related(self, tx, candidate: CandidateRef, *, limit: int) -> tuple[CandidateRef, ...]:
         rows = lineage.related(tx._check(), candidate.kind, candidate.ref, limit=limit)

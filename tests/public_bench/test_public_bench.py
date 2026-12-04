@@ -2217,14 +2217,23 @@ def test_share_history_stores_settles_identical_history_once(tmp_path):
     assert r1["status"] == "complete" and r2["status"] == "complete"
 
 
-def test_select_cases_filters_by_category(tmp_path):
+def test_select_cases_filters_by_category_and_id_prefix(tmp_path):
     import run
     from cases import Case, Turn
 
     turn = Turn("f:0", "row:0", "document", "1. Cobalt runs in Berlin.", "2020-01-01T00:00:00+00:00")
     cases = [
-        Case("mh-1", "multi-hop", "Q1", "2020-01-02T00:00:00+00:00", '["A"]', (), (turn,)),
-        Case("sh-1", "single-hop", "Q2", "2020-01-02T00:00:00+00:00", '["B"]', (), (turn,)),
+        Case("factconsolidation_mh_6k_no0", "multi-hop", "Q1", "2020-01-02T00:00:00+00:00", '["A"]', (), (turn,)),
+        Case("factconsolidation_sh_6k_no0", "single-hop", "Q2", "2020-01-02T00:00:00+00:00", '["B"]', (), (turn,)),
+        Case("factconsolidation_sh_32k_no0", "single-hop", "Q3", "2020-01-02T00:00:00+00:00", '["C"]', (), (turn,)),
     ]
     selected, _ = run._select_cases("factconsolidation", "all", cases, tmp_path, categories=["single-hop"])
-    assert [case.id for case in selected] == ["sh-1"]
+    assert [case.id for case in selected] == ["factconsolidation_sh_6k_no0", "factconsolidation_sh_32k_no0"]
+    by_prefix, _ = run._select_cases(
+        "factconsolidation",
+        "all",
+        cases,
+        tmp_path,
+        id_prefixes=["factconsolidation_mh_6k_", "factconsolidation_sh_6k_"],
+    )
+    assert [case.id for case in by_prefix] == ["factconsolidation_mh_6k_no0", "factconsolidation_sh_6k_no0"]

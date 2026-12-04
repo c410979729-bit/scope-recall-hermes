@@ -366,3 +366,29 @@ def test_the_prompt_fence_keeps_an_earlier_message_that_shares_only_its_first_se
         assert current_prompt_refs(Snapshot(capture_content_digests(prompt)), refs) == refs
         assert current_prompt_refs(Snapshot(()), refs) == refs
         assert current_prompt_refs(Snapshot(capture_content_digests(earlier)), refs) == ()
+
+
+def test_auto_recall_filters_same_session_bare_questions_after_compaction_or_aging(app):
+    """Old bare questions from the same session must not leak once compacted or aged past the active turn window."""
+    core, ctx = app
+    bare = "目前还有发现什么问题没？"
+    fact = "昨天线上排查发现后台进程重启后 env_file 被清空的问题。"
+    capture(core, ctx, bare, key="TEST-bare/old-question", when="2026-09-01T08:00:00Z")
+    capture(core, ctx, fact, key="TEST-bare/old-fact", when="2026-09-01T08:05:00Z")
+
+    compacted = core.recall_packet(
+        ctx,
+        recall_request(query="现在实际使用中还有发现什么问题没？", request_id="TEST-bare-compacted"),
+        deadline_seconds=5,
+        in_context_since="2026-09-01T11:00:00Z",
+    )
+    assert bare not in _contents(compacted), compacted
+    assert fact in _contents(compacted), compacted
+
+    aged = core.recall_packet(
+        ctx,
+        recall_request(query="现在实际使用中还有发现什么问题没？", request_id="TEST-bare-aged"),
+        deadline_seconds=5,
+    )
+    assert bare not in _contents(aged), aged
+    assert fact in _contents(aged), aged
