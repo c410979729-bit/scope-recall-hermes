@@ -27,7 +27,14 @@ def test_host_capture_reports_busy_before_it_has_durable_ingress(tmp_path):
     with closing(sqlite3.connect(core.storage.path)) as holder:
         holder.execute("BEGIN IMMEDIATE")
         with pytest.raises(ContractError) as refused:
-            core.record_host_event(ctx, source_event(), scope_id="TEST-scope", host_scope=None, remaining_seconds=0.01)
+            core.record_host_event(
+                ctx,
+                source_event(),
+                scope_id="TEST-scope",
+                host_scope=None,
+                remaining_seconds=0.01,
+                stage_on_busy=False,
+            )
         assert refused.value.code == "STORAGE_UNAVAILABLE"
         assert holder.execute("SELECT count(*) FROM capture_inbox").fetchone()[0] == 0
         holder.rollback()

@@ -746,13 +746,15 @@ def test_inverse_lookup_uses_effective_not_head_revision(app):
     owner, _ = _accept(
         core,
         ctx,
-        "TEST-owner 拥有 TEST-project。",
+        "TEST-owner 所在机房是 TEST-project。",
         value="TEST-project",
         kind="fact",
-        predicate="拥有",
+        predicate="所在机房",
         subject="TEST-owner",
     )
-    future_source = capture(core, ctx, "从2026年9月10日起，TEST-owner 拥有 TEST-other。", when="2026-09-06T12:00:00Z")
+    future_source = capture(
+        core, ctx, "从2026年9月10日起，TEST-owner 所在机房改为 TEST-other。", when="2026-09-06T12:00:00Z"
+    )
     future = accept(
         core,
         ctx,
@@ -760,7 +762,7 @@ def test_inverse_lookup_uses_effective_not_head_revision(app):
             future_source,
             "TEST-other",
             kind="fact",
-            predicate="拥有",
+            predicate="所在机房",
             subject="TEST-owner",
             valid_from="2026-09-10T00:00:00Z",
         ),
@@ -796,7 +798,7 @@ def test_inverse_lookup_uses_effective_not_head_revision(app):
     assert future_in["status"] == "no_match"
     assert future.ref not in {item["ref"] for item in future_in["statements"]}
 
-    proposed_source = capture(core, ctx, "假设TEST-owner 拥有 TEST-ghost。")
+    proposed_source = capture(core, ctx, "假设TEST-owner 所在机房是 TEST-ghost。")
     proposed = accept(
         core,
         ctx,
@@ -804,7 +806,7 @@ def test_inverse_lookup_uses_effective_not_head_revision(app):
             proposed_source,
             "TEST-ghost",
             kind="fact",
-            predicate="拥有",
+            predicate="所在机房",
             subject="TEST-owner",
         ),
     ).items[0]
