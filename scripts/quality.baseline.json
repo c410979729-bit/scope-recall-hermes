@@ -19,8 +19,7 @@
    "reportOptionalCall": 1
   },
   "adapters/clients/record_reader.py": {
-   "reportArgumentType": 1,
-   "reportOptionalMemberAccess": 1
+   "reportArgumentType": 1
   },
   "adapters/clients/remote_client.py": {
    "reportArgumentType": 1

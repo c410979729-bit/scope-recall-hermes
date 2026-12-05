@@ -664,6 +664,18 @@ class CodexHookHandler:
             return None
         return audience
 
+    def _event_budget(self, event: object) -> float:
+        budget = (
+            self._hook_budget() if event == "UserPromptSubmit" or self.record_reader.reads(event) else _TOTAL_BUDGET_S
+        )
+        if event == "SessionEnd":
+            # Respect short host SessionEnd ceilings (e.g. 3 s on MiniMax Code / Codex) so record reads finish and
+            # save cursors before the host kills the hook process.
+            host_timeout = dict(HOSTS[self.host].remote_hook_timeouts).get("SessionEnd")
+            if host_timeout is not None and host_timeout <= 5:
+                budget = min(budget, max(0.5, host_timeout - 1.0))
+        return budget
+
     def _load_compaction(self, event, session_id, payload, compacted_at, compaction_seq, compaction_epoch):
         """Bind the pending host compaction without consuming it on owner commands."""
         if self.remote_paths:
@@ -681,7 +693,7 @@ class CodexHookHandler:
                 and 1 <= len(compaction_epoch) <= 64
             ):
                 self._compaction_seq, self._compaction_epoch = compaction_seq, compaction_epoch
-        elif self.host in {"claude-code", "codex"}:
+        elif self.host in {"claude-code", "codex", "minimax-code"}:
             if event == "SessionStart" and payload.get("source") == "compact":
                 mark_compaction(self.config, session_id, self.clock.utc_now())
             marker = compaction_marker(self.config, session_id)
@@ -822,10 +834,7 @@ class CodexHookHandler:
         self._load_compaction(event, session_id, payload, compacted_at, compaction_seq, compaction_epoch)
         # The extended trusted budget is for the auto recall path and for a client's
         # read of its session record.  The other hooks keep their short processing cap.
-        budget = (
-            self._hook_budget() if event == "UserPromptSubmit" or self.record_reader.reads(event) else _TOTAL_BUDGET_S
-        )
-        deadline = self._hook_deadline(budget)
+        deadline = self._hook_deadline(self._event_budget(event))
         self._injection_started = self.clock.monotonic()
         self._upgrade_wake_context = audience, deadline
         if event in {"SessionStart", "UserPromptSubmit"}:

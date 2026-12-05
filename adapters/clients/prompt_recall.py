@@ -39,14 +39,14 @@ from . import transcript
 from .boundary import (
     CURRENT_OCCURRED_AT_FIELD,
     TURN_FIELD,
-    claude_code_person_text,
+    host_prompt,
     in_context_since,
     is_codex_question_reply,
     is_codex_suggestions_prompt,
-    is_task_notification,
     is_workbuddy_agent_run,
     is_workbuddy_notice,
     normalized_turn_time,
+    person_text,
     turn_id_from_payload,
     visible_recall_payload,
     workbuddy_person_text,
@@ -684,8 +684,8 @@ class PromptRecall:
             turn_id = kept_turn(self._hook.config, session_id, prompt) or derived_turn(
                 session_id, prompt, self._hook.clock.utc_now()
             )
-        elif self._hook.host == "claude-code" and type(prompt) is str:
-            prompt = claude_code_person_text(prompt)
+        elif self._hook.host in {"claude-code", "minimax-code"} and type(prompt) is str:
+            prompt = person_text(self._hook.host, prompt)
         # Since when the asking model holds this session's turns, as the hook that asked read it from the record.
         since = (
             in_context_since(payload)
@@ -702,7 +702,7 @@ class PromptRecall:
             or type(prompt) is not str
             or not prompt.strip()
             or contains_secret_like_text(prompt)
-            or (self._hook.host == "claude-code" and is_task_notification(prompt))
+            or (self._hook.host in {"claude-code", "minimax-code"} and host_prompt(self._hook.host, prompt))
             or (self._hook.host == "workbuddy" and is_workbuddy_notice(prompt))
             or (self._hook.host == "codex" and is_codex_suggestions_prompt(prompt))
         ):

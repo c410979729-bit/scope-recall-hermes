@@ -14,23 +14,49 @@ from ..host_registry import HOSTS as HOSTS
 from ..host_registry import HostProfile as HostProfile
 
 
+def _strip_envelope(text: str, open_pattern: str, close_tag: str, trailing: str) -> str:
+    kept = []
+    position = 0
+    pattern = re.compile(open_pattern, re.MULTILINE)
+    while (opening := pattern.search(text, position)) is not None:
+        closing = text.find(close_tag, opening.end())
+        if closing < 0:
+            break
+        kept.append(text[position : opening.start()])
+        position = closing + len(close_tag)
+        blank = re.match(trailing, text[position:])
+        position += blank.end() if blank else 0
+    return "".join([*kept, text[position:]]).strip() if kept else text
+
+
+def _strip_leading_blocks(text: str, blocks: tuple[str, ...], trailing: str) -> str:
+    """Remove host-authored unwrapped blocks anchored at the start of a message."""
+    if not blocks:
+        return text
+    stripped = False
+    while True:
+        for block in blocks:
+            match = re.match(rf"\s*(?:{block})(?:{trailing})", text)
+            if match is not None and match.end() > 0:
+                text = text[match.end() :]
+                stripped = True
+                break
+        else:
+            break
+    return text.strip() if stripped else text
+
+
 def person_text(host: str, text: str, *, record: bool = False) -> str:
     """Remove complete host envelopes; a record may require an explicit user block."""
     profile = HOSTS[host]
+    if profile.leading_blocks:
+        text = _strip_leading_blocks(text, profile.leading_blocks, profile.reminder_trailing)
     if profile.reminder_open is not None:
-        kept = []
-        position = 0
-        pattern = re.compile(profile.reminder_open, re.MULTILINE)
-        while (opening := pattern.search(text, position)) is not None:
-            closing = text.find(profile.reminder_close, opening.end())
-            if closing < 0:
-                break
-            kept.append(text[position : opening.start()])
-            position = closing + len(profile.reminder_close)
-            blank = re.match(profile.reminder_trailing, text[position:])
-            position += blank.end() if blank else 0
-        if kept:
-            text = "".join([*kept, text[position:]]).strip()
+        text = _strip_envelope(text, profile.reminder_open, profile.reminder_close, profile.reminder_trailing)
+    for open_pattern, close_tag in profile.extra_envelopes:
+        text = _strip_envelope(text, open_pattern, close_tag, profile.reminder_trailing)
+    if profile.leading_blocks:
+        text = _strip_leading_blocks(text, profile.leading_blocks, profile.reminder_trailing)
     if profile.query_block is not None:
         queries = re.findall(profile.query_block, text, re.DOTALL)
         if record:

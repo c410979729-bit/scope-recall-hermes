@@ -1,11 +1,11 @@
 """Types and primitives shared by the install module family.
 
 ``install.py`` is the plan/apply entry.  ``install_codex.py``,
-``install_claude_code.py``, ``install_hermes.py``, ``install_workbuddy.py`` and ``install_dsh.py``
-each render one host's wrapper files (WorkBuddy's and dsh's: entries merged into their own
-settings) and bind its instance behind the same function names, so the
+``install_claude_code.py``, ``install_minimax_code.py``, ``install_hermes.py``, ``install_workbuddy.py``,
+``install_dsh.py`` and ``install_antigravity.py`` each render one host's wrapper files (WorkBuddy's, dsh's and
+Antigravity's: entries merged into their own settings) and bind its instance behind the same function names, so the
 entry picks a host module instead of branching on the host; ``install_client.py`` holds the functions
-the four clients share.  ``install_receipt.py`` signs and verifies
+the clients share.  ``install_receipt.py`` signs and verifies
 the receipt; ``install_purge.py`` inventories what an explicit purge may
 delete.
 """
@@ -49,6 +49,10 @@ CODEX_LONG_DESCRIPTION = (
 # Claude Code cannot tie a tool call to its conversation, so its MCP server offers no tool that changes the store.
 CLAUDE_CODE_DESCRIPTION = (
     "In Claude Code, recall runs before a turn and prompts and replies are captured through "
+    "turn and session hooks. MCP tools search memories and inspect their sources and history."
+)
+MINIMAX_CODE_DESCRIPTION = (
+    "In MiniMax Code, recall runs before a turn and prompts and replies are captured through "
     "turn and session hooks. MCP tools search memories and inspect their sources and history."
 )
 #: Appended by the plugins that reach a store on another machine.

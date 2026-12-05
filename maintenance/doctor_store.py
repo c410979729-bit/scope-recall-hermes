@@ -18,7 +18,9 @@ from scope_recall.adapters.clients.boundary import (
     claude_code_person_text,
     is_codex_suggestions_prompt,
     is_codex_suggestions_reply,
+    person_text,
 )
+from scope_recall.adapters.clients.transcript import is_minimax_serialized_non_text_part
 from scope_recall.adapters.runtime_wiring import bindings_match
 from scope_recall.contracts import InstanceBinding, TrustedContext
 from scope_recall.core import CoreConfig, MemoryCore, private
@@ -1009,6 +1011,13 @@ def _claude_code_reminder(origin: str, content: str) -> bool:
     return claude_code_person_text(content) != content
 
 
+def _minimax_code_reminder(origin: str, content: str) -> bool:
+    """A stored MiniMax Code message holding a host reminder, PTC preamble, or serialized non-text part."""
+    if origin == "assistant_visible":
+        return any(is_minimax_serialized_non_text_part(line) for line in content.splitlines())
+    return person_text("minimax-code", content) != content
+
+
 def _codex_host_request(origin: str, content: str) -> bool:
     """Codex's request for suggestions of what to do next, stored as the owner's message, or its answer as a reply."""
     return is_codex_suggestions_prompt(content) if origin == "human_direct" else is_codex_suggestions_reply(content)
@@ -1021,6 +1030,15 @@ _HOST_WORDS = {
     "claude-code": (
         "origin='human_direct' AND instr(content,'<system-reminder')>0",
         _claude_code_reminder,
+        "owner_words_with_client_reminder",
+        "client_reminders",
+    ),
+    "minimax-code": (
+        "(origin='human_direct' AND (instr(content,'<system-reminder')>0"
+        " OR instr(content,'<plugin-hook-context')>0 OR instr(content,'<plugin-hook-rejection')>0"
+        " OR instr(content,'PTC is enabled for this turn.')>0))"
+        " OR (origin='assistant_visible' AND instr(content,'{')>0)",
+        _minimax_code_reminder,
         "owner_words_with_client_reminder",
         "client_reminders",
     ),

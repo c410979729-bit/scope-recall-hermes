@@ -25,6 +25,7 @@ def fake_user(tmp_path, monkeypatch):
         ("CLAUDE_CONFIG_DIR", ".claude"),
         ("CODEBUDDY_CONFIG_DIR", ".workbuddy"),
         ("DSH_HOME", ".dsh"),
+        ("MINIMAX_DATA_DIR", ".minimax"),
     ):
         monkeypatch.setenv(name, str(user / directory))
     yield user
@@ -38,6 +39,7 @@ def fake_user(tmp_path, monkeypatch):
             ("claude-code", ".claude"),
             ("workbuddy", ".workbuddy"),
             ("dsh", ".dsh"),
+            ("minimax-code", ".minimax"),
         )
         for pid in stop_residents(user / folder, host)
     ]

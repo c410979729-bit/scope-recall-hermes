@@ -436,6 +436,7 @@ SUITES = {
         "tests/host/codex/test_local_reranker_transport.py",
         "tests/host/codex/test_dsh_remote.py",
         "tests/host/codex/test_antigravity.py",
+        "tests/host/codex/test_minimax_code.py",
         "tests/host/codex/test_resident_recall.py",
         "tests/host/codex/test_resident_fallback.py",
         "tests/host/codex/test_capture_ledger.py",

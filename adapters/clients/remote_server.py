@@ -49,7 +49,7 @@ from ..._version import __version__
 from ...contracts import ContractError, utc_timestamp
 from ...core.private import calibrated_event_time, parse_recording_command
 from ...core.retrieval import NativeContextBoundary
-from ...host_registry import HOSTS, REMOTE_HOSTS
+from ...host_registry import HOSTS, REMOTE_HOSTS, REMOTE_SPOOL_HOSTS
 from ...runtime.remote_clock import private_metadata
 from ...runtime.worker_entry import host_process_credential_environment
 from ...runtime.worker_launch import RUNTIME_CONFIG_FILENAME
@@ -876,7 +876,7 @@ def build_app(
             f" ({answer['error']})" if answer.get("error") else "",
             f" ({answer['recall_error']})" if answer.get("recall_error") else "",
             f" (recall without vectors: {answer['recall_vector']})" if answer.get("recall_vector") else "",
-            (", not stored, to be sent again" if config.host == "codex" else ", not stored")
+            (", not stored, to be sent again" if config.host in REMOTE_SPOOL_HOSTS else ", not stored")
             if answer.get("retry")
             else "",
             answer["through"],

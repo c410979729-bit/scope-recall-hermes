@@ -14,7 +14,7 @@ the new statement in your reply. Explicit `revise` and `forget` require a
 host-verified binding to the exact latest complete user message in this model
 request (`request_message_binding`, supported on Hermes and local Codex shared
 entries). On MCP hosts without conversation-message attestation (such as Claude
-Code, WorkBuddy, dsh, Antigravity, or Cherry Studio), or whenever
+Code, MiniMax Code, WorkBuddy, dsh, Antigravity, or Cherry Studio), or whenever
 `request_message_binding` is returned, use the local memory management page or
 `scope-recall memory` commands for explicit corrections, withdrawal, suppression
 and deletion.

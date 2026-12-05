@@ -15,7 +15,7 @@ from scope_recall.core.private import parse_recording_command
 
 from ..host_profiles import HOSTS
 from . import transcript
-from .boundary import claude_code_person_text, host_source_key, recorded_source_event
+from .boundary import host_prompt, host_source_key, person_text, recorded_source_event
 from .config import SharedClientConfig
 from .session_marks import record_turns, replied_entry
 
@@ -138,8 +138,9 @@ class RecordReader:
                     start,
                     rows=transcript.PARSERS[self._hook.host],
                     directory=cursor.directory(),
+                    session_id=session_id if self._hook.host == "minimax-code" else None,
                 )
-            except OSError:
+            except (OSError, ValueError):
                 self._hook.note(
                     self._hook.diagnostics.last_reason or "session_record_unavailable",
                     gaps=("capture_gap:session_record_unavailable",),
@@ -147,10 +148,10 @@ class RecordReader:
                 return
         page = lines if isinstance(lines, transcript.RecordPage) else None
         lines = _codex_named_lines(record if self._hook.host == "codex" and remote is None else None, lines)
-        if self._hook.host == "claude-code":
-            # Read here or sent by a client on another machine, of any version: the record keeps the reminders
-            # Claude's desktop app puts in a person's message, and they are not the person's.
-            lines = [(end, _person_words(entry)) for end, entry in lines]
+        if self._hook.host in {"claude-code", "minimax-code"}:
+            # Read here or sent by a client on another machine, of any version: the record keeps host-injected
+            # reminders and notices in a person's message, and they are not the person's.
+            lines = [(end, _person_words(entry, self._hook.host)) for end, entry in lines]
         lines = _without_command_records(lines)
         said = [entry for _end, entry in lines if entry is not None]
         # WorkBuddy's record names no turn: a person's message there is the turn its prompt hook kept for the same words,
@@ -159,9 +160,14 @@ class RecordReader:
         turns = record_turns(self._hook.config, session_id, said) if workbuddy else {}
         replied = replied_entry(said, closed_reply) if workbuddy else reply_line
         held: tuple[bool, ...] = ()
+        hook_project = (
+            self._hook._project_root,
+            self._hook._host_working_dir,
+            getattr(self._hook, "_project_identity", "local"),
+        )
         if said:
             try:
-                held = self._already_held(session_id, audience, said, turns, replied, deadline)
+                held = self._already_held(session_id, audience, said, turns, replied, deadline, hook_project)
             except (ContractError, OSError, RuntimeError, sqlite3.Error) as exc:
                 # Named, so that a store that fails otherwise than busy says what failed.
                 self._hook.diagnostics.capture_error_type = type(exc).__name__
@@ -171,30 +177,53 @@ class RecordReader:
                 return
         known = {entry.entry_id for entry, stored in zip(said, held) if stored}
         until = min(deadline, self._hook.clock.monotonic() + _RECORD_READ_S)
-        position = start
-        for end, entry in lines:
-            if entry is not None and entry.entry_id not in known:
-                if self._hook.remaining(until) < _RECORD_CAPTURE_MIN_S:
-                    break
-                bound = self._bind_entry(entry, audience)
-                if bound is None:
-                    break
-                event = self._recorded_event(session_id, entry, turns, replied)
-                origin = "human_direct" if entry.role == "user" else "assistant_visible"
-                if not self._captured_for_good(
-                    self._hook.context(bound, session_id, origin),
-                    bound,
-                    event,
-                    until,
-                    entry.private_spans_removed,
-                    remote=remote,
-                ):
-                    break
-            position = end
+        position = self._capture_lines(
+            session_id,
+            audience,
+            lines,
+            known,
+            (turns, replied),
+            until,
+            remote,
+        )
+        position = start if position is None else position
         if remote is not None:
             remote.through = position
-        elif position != start:
+        elif position != start and cursor is not None:
             cursor.save(position, directory=page.directory_at(position) if page is not None else None)
+
+    def _capture_lines(self, session_id, audience, lines, known, keys, until, remote=None) -> int | None:
+        """Capture unheld record entries within ``until`` and restore the hook's project context afterward."""
+        turns, replied = keys
+        hook_project = (
+            self._hook._project_root,
+            self._hook._host_working_dir,
+            getattr(self._hook, "_project_identity", "local"),
+        )
+        position: int | None = None
+        try:
+            for end, entry in lines:
+                if entry is not None and entry.entry_id not in known:
+                    if self._hook.remaining(until) < _RECORD_CAPTURE_MIN_S:
+                        break
+                    bound = self._bind_entry(entry, audience, hook_project)
+                    if bound is None:
+                        break
+                    event = self._recorded_event(session_id, entry, turns, replied)
+                    origin = "human_direct" if entry.role == "user" else "assistant_visible"
+                    if not self._captured_for_good(
+                        self._hook.context(bound, session_id, origin),
+                        bound,
+                        event,
+                        until,
+                        entry.private_spans_removed,
+                        remote=remote,
+                    ):
+                        break
+                position = end
+        finally:
+            self._restore_project(hook_project)
+        return position
 
     def _recorded_event(self, session, entry, turns, replied):
         """Use the ordinary record envelope with an exact native key when available."""
@@ -217,14 +246,25 @@ class RecordReader:
             event["native_occurred_at"] = entry.native_occurred_at
         return event
 
-    def _bind_entry(self, entry: transcript.Said, fallback):
+    def _restore_project(self, hook_project: tuple[str | None, str | None, str]) -> None:
+        self._hook._project_root, self._hook._host_working_dir, self._hook._project_identity = hook_project
+
+    def _bind_entry(
+        self,
+        entry: transcript.Said,
+        fallback,
+        hook_project: tuple[str | None, str | None, str] | None = None,
+    ):
         """Rebind provenance through the same audience authority used by hooks; missing provenance narrows privacy."""
         audience = self._hook.audience_of({"cwd": entry.cwd}) if entry.cwd is not None else fallback
         if audience is None or audience.capture_scope_id is None:
             self._hook.diagnostics.note_capture_error("ACCESS_DENIED")
             return None
         if entry.cwd is None and HOSTS[self._hook.host].record_uses_hook_directory:
-            return audience
+            if hook_project is not None:
+                self._restore_project(hook_project)
+            if self._hook._project_root is not None:
+                return audience
         home = getattr(self._hook.config, "home", self._hook.config.data_directory)
         bound = self._hook.bind_project_root(
             {"cwd": entry.cwd or str(home), "project_unverified": entry.cwd is None}, audience
@@ -233,28 +273,41 @@ class RecordReader:
             self._hook.bind_project_root({"cwd": str(home), "project_unverified": True}, audience)
         return audience
 
-    def _already_held(self, session, audience, said, turns, replied, deadline) -> tuple[bool, ...]:
+    def _already_held(
+        self,
+        session,
+        audience,
+        said,
+        turns,
+        replied,
+        deadline,
+        hook_project: tuple[str | None, str | None, str] | None = None,
+    ) -> tuple[bool, ...]:
         """Check duplicate witnesses in batches sharing the original directory and authorization context."""
         groups: dict[str | None, list[tuple[int, transcript.Said]]] = {}
         for index, entry in enumerate(said):
             groups.setdefault(entry.cwd, []).append((index, entry))
         held = [False] * len(said)
-        for group in groups.values():
-            bound = self._bind_entry(group[0][1], audience)
-            if bound is None:
-                continue
-            stored = self._hook.core.said_in_session(
-                self._hook.context(bound, session, "host_generated"),
-                cast(str, bound.capture_scope_id),
-                [
-                    (entry.role, entry.text, entry.occurred_at, self._key(session, entry, turns, replied))
-                    for _i, entry in group
-                ],
-                window_seconds=_RECORD_SAME_MESSAGE_S,
-                remaining_seconds=max(0.0, self._hook.remaining(deadline)),
-            )
-            for (index, _entry), known in zip(group, stored, strict=True):
-                held[index] = known
+        try:
+            for group in groups.values():
+                bound = self._bind_entry(group[0][1], audience, hook_project)
+                if bound is None:
+                    continue
+                stored = self._hook.core.said_in_session(
+                    self._hook.context(bound, session, "host_generated"),
+                    cast(str, bound.capture_scope_id),
+                    [
+                        (entry.role, entry.text, entry.occurred_at, self._key(session, entry, turns, replied))
+                        for _i, entry in group
+                    ],
+                    window_seconds=_RECORD_SAME_MESSAGE_S,
+                    remaining_seconds=max(0.0, self._hook.remaining(deadline)),
+                )
+                for (index, _entry), known in zip(group, stored, strict=True):
+                    held[index] = known
+        finally:
+            if hook_project is not None:
+                self._restore_project(hook_project)
         return tuple(held)
 
     def _key(
@@ -294,7 +347,7 @@ class RecordReader:
             deadline=deadline,
             via_inbox=False,
             gaps=gaps,
-            wait=max(1.0, self._hook.remaining(deadline)),
+            wait=max(_RECORD_CAPTURE_MIN_S, self._hook.remaining(deadline)),
         )
         if remote is not None:
             outcome = diagnostics.capture_disposition or diagnostics.capture_error_detail or "unavailable"
@@ -302,12 +355,14 @@ class RecordReader:
         return diagnostics.capture_settled
 
 
-def _person_words(entry: transcript.Said | None) -> transcript.Said | None:
-    """A Claude Code record message with only the person's words in it (``claude_code_person_text``); None for one that
-    holds nothing else.  The model's messages are as they were."""
+def _person_words(entry: transcript.Said | None, host: str = "claude-code") -> transcript.Said | None:
+    """A host record message with only the person's words in it; None for one that holds nothing else or a notice.
+    The model's messages are as they were."""
     if entry is None or entry.role != "user":
         return entry
-    text = claude_code_person_text(entry.text)
+    text = person_text(host, entry.text)
+    if host_prompt(host, text):
+        return None
     if text == entry.text:
         return entry
     return replace(entry, text=text) if text.strip() else None

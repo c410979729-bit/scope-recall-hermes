@@ -314,6 +314,7 @@
     "maintenance/install_common.py",
     "maintenance/install_dsh.py",
     "maintenance/install_hermes.py",
+    "maintenance/install_minimax_code.py",
     "maintenance/install_purge.py",
     "maintenance/install_receipt.py",
     "maintenance/install_remote.py",

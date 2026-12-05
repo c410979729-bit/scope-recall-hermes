@@ -19,7 +19,7 @@ Keep memory on one machine or share one SQLite truth store across your own agent
 - **SQLite truth with source evidence.** Captured turns live in a local SQLite database. Structured claims cite exact source revisions and text spans so an assistant can show where an answer came from, and unverified assistant restatements do not silently overwrite owner decisions.
 - **High-precision, small-model-friendly recall.** Instead of flooding prompts with noisy chunks, Scope Recall combines lexical, structured-claim, dated, and vector channels with an optional local ONNX cross-encoder (`hs-rerank-1`). Across 2,094 strictly sealed blind questions on three public benchmarks, single-pass automatic recall beats Naive RAG Top-6 by **+23.5pp** on MemoryAgentBench `Conflict_Resolution` 32k (`80.5%` vs `57.0%`, `2.27` vs `6.00` items/turn), **+6.0pp** on LoCoMo (`68.4%` vs `62.4%`, `2.17×` Top-6 precision), and **+0.7pp** on causally valid LongMemEval-S (`69.5%` vs `68.7%`) with **-30.1pp fewer noise tokens** (`46.1%` vs `76.2%`) and **44% fewer injected items** (`3.34` vs `6.00`).
 - **Current facts beat outdated ones — with strict causal boundaries.** Knowledge updates supersede stale claims (**`91.8%`** on LongMemEval-S sealed `knowledge-update`, beating Naive RAG by `+14.3pp`; **`80.5%`** on MemoryAgentBench `Conflict_Resolution` 32k with multi-hop at **`63.0%`** vs Naive RAG's `14.0%`), `outdated_above_current` drops to `0.0%` on the synthetic `dev` gate, negated distractors stay at `0.0%`, and strict causal timestamps (`occurred_at <= now`) prevent leaking future conversations.
-- **One store across seven hosts, strict isolation.** Connect Hermes, Codex, Claude Code, Antigravity, WorkBuddy, DeepSeek Harness, and Cherry Studio to one local or shared store. Each entry keeps its own approved audience scopes and project/worktree boundaries.
+- **One store across eight hosts, strict isolation.** Connect Hermes, Codex, Claude Code, MiniMax Code, Antigravity, WorkBuddy, DeepSeek Harness, and Cherry Studio to one local or shared store. Each entry keeps its own approved audience scopes and project/worktree boundaries.
 - **Zero API cost to start, local-first privacy.** Capture and lexical search work without any model key or token budget; add a vector route and/or local ONNX reranking (~90 ms median on the synthetic benchmark) when you want semantic ranking. Includes inline `<private>...</private>` redaction, timed private mode, secret scrubbing before storage, a local web UI (`scope-recall ui`), plus import, export, and verified backup/restore.
 
 ## Verified Benchmarks
@@ -55,7 +55,7 @@ Measured under identical local model routes (`DeepSeek-V4.1-Flash` + `Qwen3-Embe
 
 ```mermaid
 flowchart LR
-    H["AI Hosts (Hermes, Codex, Claude Code, Antigravity, WorkBuddy, dsh, Cherry Studio)"]
+    H["AI Hosts (Hermes, Codex, Claude Code, MiniMax Code, Antigravity, WorkBuddy, dsh, Cherry Studio)"]
     I["Native Provider / Hooks / MCP"]
     R["Resident Recall Service (optional)"]
     DB[("SQLite Truth Store (sources, lexical index, claims, episodes)")]
@@ -115,6 +115,7 @@ Requires Python 3.11–3.14.
 | **Hermes** | Native memory provider + hooks | Full capture, automatic recall, tools, remote client | [Setup and local identity](docs/install/hermes.md) |
 | **Codex** | Hooks + MCP server | Full capture, automatic recall, MCP tools | [Setup and hook review](docs/install/codex.md) |
 | **Claude Code** | Hooks + MCP server | Full capture, automatic recall, MCP tools | [Setup](docs/install/claude-code.md) |
+| **MiniMax Code** | Hooks + MCP server | Full capture, automatic recall, MCP tools | [Setup](docs/install/minimax-code.md) |
 | **Antigravity** | Hooks + MCP server | Full capture, automatic recall, MCP tools | [Set up capture and recall](docs/install/antigravity.md) |
 | **WorkBuddy** | Hooks + MCP server | Full capture, automatic recall, MCP tools | [Setup and MCP approval](docs/install/workbuddy.md) |
 | **DeepSeek Harness (`dsh`)** | Native plugin + MCP server | Full capture, automatic recall, MCP tools | [Setup and plugin check](docs/install/dsh.md) |

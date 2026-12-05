@@ -40,6 +40,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -50,7 +51,7 @@ from ...contracts import ContractError
 from ...core.capture_filters import without_private
 from ...core.private import normalize_project_path
 from ..host_profiles import HOSTS, HostProfile
-from .boundary import is_task_notification, without_lone_surrogates, workbuddy_record_words
+from .boundary import host_prompt, is_task_notification, person_text, without_lone_surrogates, workbuddy_record_words
 
 #: How much of the record one read goes through.  A long session's first read spans several turns.
 READ_BYTES = 16 * 1024 * 1024
@@ -699,11 +700,44 @@ def _antigravity_opening(row: object) -> str | None:
     return None
 
 
+_MINIMAX_COMPACTION_MARKS = (*_COMPACTION_MARKS, b'"compactionSummary"')
+
+
+def _minimax_compaction(row: object) -> str | None:
+    moment = _compaction(row)
+    if moment is not None:
+        return moment
+    if (
+        isinstance(row, dict)
+        and not row.get("isSidechain")
+        and row.get("type") == "system"
+        and row.get("subtype") == "compactionSummary"
+    ):
+        return _stamp(row.get("timestamp"))
+    return None
+
+
+def _minimax_opening(row: object) -> str | None:
+    if not isinstance(row, dict) or row.get("isSidechain"):
+        return None
+    kind = row.get("type")
+    if kind in {"user", "assistant"}:
+        return _stamp(row.get("timestamp"))
+    # System rows such as plugin_hook_context may omit sessionId; only use system rows that carry
+    # an explicit sessionId or mark a compactionSummary checkpoint so sessionless rows cannot abort scans.
+    if kind == "system" and (row.get("subtype") == "compactionSummary" or type(row.get("sessionId")) is str):
+        return _stamp(row.get("timestamp"))
+    return None
+
+
 _COMPACTION_SPECS: dict[
     str, tuple[tuple[bytes, ...], Callable[[object], str | None], Callable[[object], str | None]]
 ] = {
     "claude-code": (_COMPACTION_MARKS, _compaction, _claude_opening),
     "antigravity": ((b'"CHECKPOINT"',), _antigravity_compaction, _antigravity_opening),
+    # MiniMax Code rewrites .compatible.jsonl in place on compaction (often starting with a
+    # system compactionSummary checkpoint row), so both explicit markers and opening rows work.
+    "minimax-code": (_MINIMAX_COMPACTION_MARKS, _minimax_compaction, _minimax_opening),
 }
 CONTEXT_SINCE_FORMATS = frozenset(_COMPACTION_SPECS)
 
@@ -715,7 +749,13 @@ def _line(raw: bytes) -> object:
         return None
 
 
-def context_since(path: Path, *, record_format: str = "claude-code") -> str | None:
+def _minimax_session_matches(row: object, session_id: str | None) -> bool:
+    if session_id is None:
+        return True
+    return isinstance(row, dict) and row.get("sessionId") == session_id
+
+
+def context_since(path: Path, *, record_format: str = "claude-code", session_id: str | None = None) -> str | None:
     """Since when the asking host's model still holds the session's own turns word for word: the session record's last
     compaction, or its first line when it has had none.  None when that cannot be told: an unsupported format, a record
     that cannot be read, or one longer than the bounded tail window with no compaction in that much of its end.
@@ -737,14 +777,18 @@ def context_since(path: Path, *, record_format: str = "claude-code") -> str | No
         return None
     if start > 0:
         lines = lines[1:]  # cut by where the read began
+    verify_session = session_id if record_format == "minimax-code" else None
     for raw in reversed(lines):
-        if any(mark in raw for mark in marks) and (moment := compaction_of(_line(raw))) is not None:
-            return moment
+        if any(mark in raw for mark in marks):
+            parsed = _line(raw)
+            if (moment := compaction_of(parsed)) is not None:
+                return moment if _minimax_session_matches(parsed, verify_session) else None
     if start > 0:
         return None
     for raw in lines:
-        if (moment := opening_of(_line(raw))) is not None:
-            return moment
+        parsed = _line(raw)
+        if (moment := opening_of(parsed)) is not None:
+            return moment if _minimax_session_matches(parsed, verify_session) else None
     return None
 
 
@@ -829,6 +873,111 @@ def antigravity_record_path(value: object, session_id: str) -> Path | None:
     return path if path.resolve().parts[-4:] == suffix else None
 
 
+#: Non-text content parts that MiniMax Code's transcript serializer flattens into ``type: "text"`` via JSON.stringify.
+_MINIMAX_SERIALIZED_PART_TYPES = frozenset(
+    {"thinking", "redacted_thinking", "reasoning", "toolCall", "tool_use", "tool_result"}
+)
+#: Placeholder MiniMax Code's transcript serializer emits in place of image parts (``[image omitted: <mime>]``).
+_MINIMAX_IMAGE_OMITTED = re.compile(r"\[image omitted: [A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+\]")
+
+
+def is_minimax_serialized_non_text_part(text: str) -> bool:
+    """Return True when ``text`` is a JSON-serialized non-text content part emitted by MiniMax Code."""
+    stripped = text.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return False
+    try:
+        parsed = json.loads(stripped)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("type") in _MINIMAX_SERIALIZED_PART_TYPES
+
+
+def _is_minimax_synthetic_text_block(text: str) -> bool:
+    return is_minimax_serialized_non_text_part(text) or bool(_MINIMAX_IMAGE_OMITTED.fullmatch(text.strip()))
+
+
+def _minimax_visible_text(value: object) -> str:
+    """Extract visible text from MiniMax Code blocks, dropping empty, serialized non-text and image placeholders."""
+    if isinstance(value, str):
+        return "" if _is_minimax_synthetic_text_block(value) else value
+    if not isinstance(value, list):
+        return ""
+    return "\n".join(
+        block["text"]
+        for block in value
+        if isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+        and block["text"].strip()
+        and not _is_minimax_synthetic_text_block(block["text"])
+    )
+
+
+def _minimax_spoken(row: dict, message: dict) -> tuple[str, str] | None:
+    """Extract visible speaker and text from a MiniMax Code ``.compatible.jsonl`` row."""
+    kind = row.get("type")
+    if kind == "user" and message.get("role") == "user":
+        if row.get("toolUseResult") is not None:
+            return None
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+        ):
+            return None
+        # Strip host-injected reminders, PTC preambles and <plugin-hook-context> before notice checks or remote upload.
+        text = person_text("minimax-code", _minimax_visible_text(content))
+        return None if host_prompt("minimax-code", text) else ("user", text)
+    if kind == "assistant" and message.get("role") == "assistant":
+        if row.get("isApiErrorMessage") or message.get("model") == "<synthetic>":
+            return None
+        return "assistant", _minimax_visible_text(message.get("content"))
+    return None
+
+
+def minimax_code_said(row: object) -> Said | None:
+    """What one MiniMax Code ``.compatible.jsonl`` row shows being said, or None for tool/system rows.
+
+    MiniMax Code's compatible projection omits ``origin`` on user messages and encodes tool outputs as
+    ``type == "user"`` rows carrying ``toolUseResult`` and ``tool_result`` blocks.
+    """
+    if not isinstance(row, dict) or row.get("isSidechain") or row.get("isMeta") or row.get("isCompactSummary"):
+        return None
+    entry_id, occurred_at = row.get("uuid"), _stamp(row.get("timestamp"))
+    if type(entry_id) is not str or not entry_id.strip() or len(entry_id) > 100 or occurred_at is None:
+        return None
+    raw_message = row.get("message")
+    spoken = _minimax_spoken(row, raw_message if isinstance(raw_message, dict) else {})
+    if spoken is None:
+        return None
+    role, text = spoken
+    if not text.strip():
+        return None
+    text = without_lone_surrogates(text)
+    try:
+        entry_id.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return Said(entry_id.strip(), role, text, occurred_at, _prompt_id(row) if role == "user" else None)
+
+
+def minimax_code_record_path(value: object, session_id: str) -> Path | None:
+    """Validate MiniMax Code's hashed ``<sha256(session_id)[:32]>.compatible.jsonl`` transcript path."""
+    if type(value) is not str or not value.strip() or type(session_id) is not str or not session_id.strip():
+        return None
+    clean_session = session_id.strip()
+    try:
+        expected = f"{hashlib.sha256(clean_session.encode('utf-8')).hexdigest()[:32]}.compatible.jsonl"
+        path = Path(value)
+        if not path.is_absolute() or path.name != expected or not path.is_file():
+            return None
+        resolved = path.resolve()
+    except (OSError, UnicodeEncodeError, ValueError):
+        return None
+    # A link to another session's transcript must not inherit this session's hashed filename.
+    return resolved if resolved.name == expected else None
+
+
 def _workbuddy_file(payload: dict, session_id: str) -> Path | None:
     return workbuddy_record_path(payload.get("transcript_path"), session_id, record_id=payload.get("agent_id"))
 
@@ -841,6 +990,10 @@ _FILE_FORMATS = {
     "antigravity": (
         antigravity_said,
         lambda payload, session: antigravity_record_path(payload.get("transcript_path"), session),
+    ),
+    "minimax-code": (
+        minimax_code_said,
+        lambda payload, session: minimax_code_record_path(payload.get("transcript_path"), session),
     ),
 }
 PARSERS = {
@@ -929,6 +1082,17 @@ def read(
                 and session_id is not None
                 and isinstance(row, dict)
                 and row.get("type") == "message"
+                and row.get("sessionId") != session_id
+            ):
+                raise ValueError("record_session_mismatch")
+            if (
+                rows is minimax_code_said
+                and session_id is not None
+                and isinstance(row, dict)
+                and not row.get("isSidechain")
+                and not row.get("isMeta")
+                and not row.get("isCompactSummary")
+                and row.get("type") in {"user", "assistant"}
                 and row.get("sessionId") != session_id
             ):
                 raise ValueError("record_session_mismatch")

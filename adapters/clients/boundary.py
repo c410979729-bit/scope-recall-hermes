@@ -19,6 +19,9 @@ from ..host_profiles import (
     claude_code_person_text as claude_code_person_text,
 )
 from ..host_profiles import (
+    host_prompt as host_prompt,
+)
+from ..host_profiles import (
     is_codex_suggestions_prompt as is_codex_suggestions_prompt,
 )
 from ..host_profiles import (
@@ -32,6 +35,9 @@ from ..host_profiles import (
 )
 from ..host_profiles import (
     is_workbuddy_notice as is_workbuddy_notice,
+)
+from ..host_profiles import (
+    person_text as person_text,
 )
 from ..host_profiles import (
     workbuddy_person_text as workbuddy_person_text,

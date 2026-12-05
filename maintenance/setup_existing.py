@@ -98,7 +98,10 @@ def existing_entry_home(host: str, home: Path, target: Path, *, user_root: Path)
         value = _read(target / profile.existing_mcp_file) or {}
         if not isinstance(value, dict) or not isinstance(value.get("mcpServers", {}), dict):
             raise InstallError("existing host MCP configuration is not a server mapping")
-        server = (value.get("mcpServers") or {}).get("scope-recall")
+        servers = value.get("mcpServers") or {}
+        server = servers.get(profile.mcp_server_name)
+        if server is None and profile.mcp_server_name != "scope-recall":
+            server = servers.get("scope-recall")
         if server is not None and not isinstance(server, dict):
             raise InstallError("existing Scope Recall server is not an object")
         if server is None:

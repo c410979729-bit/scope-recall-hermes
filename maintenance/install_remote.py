@@ -30,6 +30,7 @@ from .install_common import (
     CLAUDE_CODE_DESCRIPTION,
     CODEX_LONG_DESCRIPTION,
     CODEX_SHORT_DESCRIPTION,
+    MINIMAX_CODE_DESCRIPTION,
     REMOTE_STORE_NOTE,
     SKILLS,
     InstallError,
@@ -94,6 +95,28 @@ def plugin_files(config: dict[str, Any], plugin_dir: Path) -> dict[Path, str]:
     mcp = _remote_mcp(config)
     skill = SKILLS["scope-recall-memory"].read_text(encoding="utf-8")
     dump = lambda value: json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"  # noqa: E731
+    if host == "minimax-code":
+        hooks = {
+            "hooks": {
+                event: [{"hooks": [{"type": "command", "command": argv[0], "args": argv[1:], "timeout": timeout}]}]
+                for event, timeout in sorted(HOOK_TIMEOUTS[host].items())
+            }
+        }
+        return {
+            plugin_dir / ".claude-plugin" / "plugin.json": dump(
+                {
+                    "name": plugin_dir.name,
+                    "displayName": "Scope Recall",
+                    "version": manifest_version(),
+                    "author": {"name": author},
+                    "description": f"{description}. {MINIMAX_CODE_DESCRIPTION}" + REMOTE_STORE_NOTE,
+                    "hooks": "./hooks/hooks.json",
+                }
+            ),
+            plugin_dir / "hooks" / "hooks.json": dump(hooks),
+            plugin_dir / ".mcp.json": dump({"mcpServers": {profile.mcp_server_name: {"type": "stdio", **mcp}}}),
+            plugin_dir / "skills" / "scope-recall-memory" / "SKILL.md": skill,
+        }
     if host == "claude-code":
         unsafe = [part for part in argv if not SHELL_WORD.fullmatch(part)]
         if unsafe:
@@ -120,7 +143,7 @@ def plugin_files(config: dict[str, Any], plugin_dir: Path) -> dict[Path, str]:
                 }
             ),
             plugin_dir / "hooks" / "hooks.json": dump(hooks),
-            plugin_dir / ".mcp.json": dump({"mcpServers": {"scope-recall": {"type": "stdio", **mcp}}}),
+            plugin_dir / ".mcp.json": dump({"mcpServers": {profile.mcp_server_name: {"type": "stdio", **mcp}}}),
             plugin_dir / "skills" / "scope-recall-memory" / "SKILL.md": skill,
         }
     cmd = plugin_dir / "hooks" / "scope-recall-hook.cmd"

@@ -213,7 +213,7 @@ version stays the same. Use the name in the local marketplace catalog and review
 The interactive setup also refreshes an enabled local plugin whose cached launchers have changed.
 The moved store's memories are not imported.
 
-`doctor --host codex|claude-code|workbuddy|dsh|antigravity|cherry-studio --instance-root "<home>"` and `detach` work for these
+`doctor --host codex|claude-code|workbuddy|dsh|antigravity|minimax-code|cherry-studio --instance-root "<home>"` and `detach` work for these
 entries as for a Hermes home.
 
 ## Attach WorkBuddy

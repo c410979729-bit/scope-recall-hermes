@@ -9,7 +9,7 @@ from scope_recall.core.capture_filters import without_private
 from scope_recall.core.private import normalize_project_path
 
 from ...contracts import ContractError
-from ...host_registry import remote_hook_wire
+from ...host_registry import HOSTS, remote_hook_wire
 from . import transcript
 from .boundary import IN_CONTEXT_FIELD, filter_capture_reply, without_lone_surrogates
 from .session_marks import clear_compaction, compaction_marker, mark_compaction, rebase_compaction
@@ -37,8 +37,9 @@ def _record_part(
             limit=RECORD_READ_BYTES,
             rows=transcript.PARSERS[config["host"]],
             directory=cursor.directory(),
+            session_id=session_id.strip() if config["host"] == "minimax-code" else None,
         )
-    except OSError:
+    except (OSError, ValueError):
         return None
     if not lines:
         return None
@@ -62,16 +63,21 @@ def _error_reply(payload: dict[str, Any]) -> bool:
     return record is not None and transcript.workbuddy_error_reply(record, reply)
 
 
-def _with_context_since(payload: dict[str, Any]) -> dict[str, Any]:
-    """A Claude Code prompt's payload with since when the model here still holds the session's own turns, read from
+def _with_context_since(payload: dict[str, Any], *, host: str = "claude-code") -> dict[str, Any]:
+    """A prompt's payload with since when the host's model here still holds the session's own turns, read from
     the session record on this machine (``transcript.context_since``): the server opens no path a request names, and
     without it recalls them again."""
     kept = {key: value for key, value in payload.items() if key != IN_CONTEXT_FIELD}
     session_id = payload.get("session_id")
     if type(session_id) is not str or not session_id.strip():
         return kept
-    record = transcript.record_path(payload.get("transcript_path"), session_id.strip())
-    since = transcript.context_since(record) if record is not None else None
+    record = transcript.host_record_path(host, payload, session_id.strip())
+    record_format = HOSTS[host].record_format or "claude-code"
+    since = (
+        transcript.context_since(record, record_format=record_format, session_id=session_id.strip())
+        if record is not None
+        else None
+    )
     return kept if since is None else {**kept, IN_CONTEXT_FIELD: since}
 
 
@@ -157,7 +163,11 @@ def _pending_compaction(
 ) -> tuple[str | None, dict | None]:
     """Record this client's compaction before transport and return its pending watermark."""
     session = payload.get("session_id")
-    if config["host"] not in {"claude-code", "codex"} or type(session) is not str or not session.strip():
+    if (
+        config["host"] not in {"claude-code", "codex", "minimax-code"}
+        or type(session) is not str
+        or not session.strip()
+    ):
         return None, None
     if payload.get("hook_event_name") == "SessionStart" and payload.get("source") == "compact":
         mark_compaction(config, session, observed_at)

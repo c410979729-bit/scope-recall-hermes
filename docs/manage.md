@@ -8,7 +8,7 @@ installation can use it. It does not call a model or a network service. Agent to
 conversation-authorization checks; they do not expose this installation capability.
 
 Select a shared store with `--root /path/to/store`. For an installation with its own store, use
-`--host hermes|codex|claude-code|workbuddy|dsh|antigravity --instance-root /path/to/home`. An attached entry directs you to the shared
+`--host hermes|codex|claude-code|workbuddy|dsh|antigravity|minimax-code --instance-root /path/to/home`. An attached entry directs you to the shared
 store root so management sees the whole installation. Examples below use a shared root.
 
 ## Local account approval

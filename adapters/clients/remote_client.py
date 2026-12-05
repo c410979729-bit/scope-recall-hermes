@@ -32,6 +32,8 @@ from scope_recall.core.private import notice_for_mode, parse_recording_command
 from ...host_registry import HOOK_TIMEOUTS as HOOK_TIMEOUTS
 from ...host_registry import REMOTE_HOSTS as HOSTS
 from ...host_registry import REMOTE_RECORD_HOSTS as _RECORD_HOSTS
+from ...host_registry import REMOTE_SPOOL_HOSTS as _SPOOL_HOSTS
+from ...host_registry import REMOTE_SPOOL_RECORD_HOSTS as _SPOOL_RECORD_HOSTS
 from ...host_registry import remote_hook_wire
 from ...runtime.remote_clock import event_times as _private_times
 from ...runtime.remote_clock import private_metadata, prompt_times
@@ -59,8 +61,9 @@ from .session_marks import compaction_marker
 #: The part of each wait the request may use; the interpreter's start and the answer take the rest.
 _REQUEST_SHARE = 0.8
 
-#: Codex hooks kept for later, oldest first; past this many the oldest is dropped.
+#: Hooks kept for later, oldest first; past this count or total byte ceiling the oldest is dropped.
 SPOOL_LIMIT = 256
+SPOOL_MAX_BYTES = 32 * 1024 * 1024
 #: How long a flush of the spool may run, in its own process after a hook that got through.
 FLUSH_SECONDS = 60.0
 #: A connection to the server not open after this long is given up (over a tailnet relay one opens in about
@@ -800,7 +803,7 @@ def _private_batch(
     return answer
 
 
-# -- the spool (Codex) -------------------------------------------------------
+# -- the spool (offline hook queue) ------------------------------------------
 
 
 def _spool_dir(config: dict[str, Any]) -> Path:
@@ -811,13 +814,40 @@ _SPOOL_SEQUENCE = itertools.count()
 
 
 def _spool(
-    config: dict[str, Any], payload: dict[str, Any], observed_at: str, *, clock=None, claims=None
+    config: dict[str, Any],
+    payload: dict[str, Any],
+    observed_at: str,
+    *,
+    clock=None,
+    claims=None,
+    record: dict[str, Any] | None = None,
 ) -> Path | None:
     folder = _spool_dir(config)
+    entry: dict[str, Any] = {"payload": payload, "observed_at": observed_at, "clock": clock}
+    if record is not None:
+        entry["record"] = record
+    encoded = json.dumps(entry, ensure_ascii=False).encode("utf-8")
+    if len(encoded) > SPOOL_MAX_BYTES:
+        _log(config, f"spool skipped: entry exceeds {SPOOL_MAX_BYTES} bytes")
+        return None
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        kept = sorted(folder.glob("*.json"))
-        dropped = kept[: max(0, len(kept) - SPOOL_LIMIT + 1)]
+        sizes: list[tuple[Path, int]] = []
+        remaining_bytes = 0
+        for existing in sorted(folder.glob("*.json")):
+            try:
+                size = existing.stat().st_size
+            except OSError:
+                size = 0
+            sizes.append((existing, size))
+            remaining_bytes += size
+        drop_count = 0
+        while drop_count < len(sizes) and (
+            len(sizes) - drop_count >= SPOOL_LIMIT or remaining_bytes + len(encoded) > SPOOL_MAX_BYTES
+        ):
+            remaining_bytes -= sizes[drop_count][1]
+            drop_count += 1
+        dropped = [stale for stale, _size in sizes[:drop_count]]
         for stale in dropped:
             stale.unlink(missing_ok=True)
             _remove_settled_claim(stale)
@@ -826,10 +856,7 @@ def _spool(
         # The clock can read the same twice in a row, and a name taken twice would replace the hook kept under it.
         name = f"{time.time_ns():020d}-{os.getpid()}-{next(_SPOOL_SEQUENCE):06d}.json"
         pending = folder / f"{name}.tmp"
-        pending.write_text(
-            json.dumps({"payload": payload, "observed_at": observed_at, "clock": clock}, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        pending.write_bytes(encoded)
         if claims is not None:
             claims.callback(_remove_settled_claim, folder / name)
             claims.enter_context(advisory_file_lock((folder / name).with_suffix(".claim"), timeout_seconds=0))
@@ -837,6 +864,77 @@ def _spool(
         return folder / name
     except OSError:
         return None
+
+
+def _rewrite_spool(item: Path, entry: dict[str, Any]) -> bool:
+    """Atomically replace a claimed spool file with an updated entry (e.g. trimmed unacknowledged tail)."""
+    pending = item.with_name(f"{item.name}.tmp")
+    try:
+        pending.write_bytes(json.dumps(entry, ensure_ascii=False).encode("utf-8"))
+        os.replace(pending, item)
+        return True
+    except OSError:
+        pending.unlink(missing_ok=True)
+        return False
+
+
+def _unacknowledged_record(record: dict[str, Any] | None, answer: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the unacknowledged tail of a spooled record, or None when every line is settled."""
+    if not isinstance(record, dict) or answer.get("refused") or "through" not in answer:
+        return None
+    if answer.get("error") == "ACCESS_DENIED" or answer.get("reason") == "no_audience":
+        return None
+    gaps = answer.get("capture_gaps")
+    if isinstance(gaps, list) and any(gap in {"entry_state:paused", "entry_state:read-only"} for gap in gaps):
+        return None
+    lines = record.get("lines")
+    if not isinstance(lines, list) or not lines:
+        return None
+    through = answer.get("through")
+    if type(through) is int:
+        remaining = [
+            pair
+            for pair in lines
+            if isinstance(pair, list) and len(pair) == 2 and type(pair[0]) is int and pair[0] > through
+        ]
+        if not any(said is not None for _end, said in remaining):
+            return None
+        return {"start": through, "lines": remaining}
+    if through is None and any(isinstance(pair, list) and len(pair) == 2 and pair[1] is not None for pair in lines):
+        return record
+    return None
+
+
+def _settle_spool(
+    config: dict[str, Any],
+    spooled: Path | None,
+    body: dict[str, Any],
+    answer: dict[str, Any] | None,
+    spool_state: dict[str, Any] | None,
+) -> None:
+    """Drop fully acknowledged spool files, trim partial record tails, and report durable staging."""
+    if spooled is None:
+        return
+    include_record = config["host"] in _SPOOL_RECORD_HOSTS and body.get("record") is not None
+    if answer is not None:
+        if answer.get("refused"):
+            spooled.unlink(missing_ok=True)
+        else:
+            remaining = _unacknowledged_record(body.get("record"), answer) if include_record else None
+            if remaining is not None:
+                _rewrite_spool(
+                    spooled,
+                    {
+                        "payload": body["payload"],
+                        "observed_at": body["observed_at"],
+                        "clock": body.get("clock"),
+                        "record": remaining,
+                    },
+                )
+            elif not answer.get("retry"):
+                spooled.unlink(missing_ok=True)
+    if spool_state is not None and include_record and spooled.exists():
+        spool_state["record_kept"] = True
 
 
 def flush_spool(config: dict[str, Any], seconds: float = FLUSH_SECONDS) -> int:
@@ -890,6 +988,38 @@ def _remove_settled_claim(item: Path) -> None:
         pass
 
 
+def _flush_record_pending(config: dict[str, Any], item: Path, kept: dict[str, Any], answer: dict[str, Any]) -> bool:
+    """Trim confirmed prefix of a spooled record; return True when unacknowledged lines still remain."""
+    if config["host"] not in _SPOOL_RECORD_HOSTS or answer.get("refused"):
+        return False
+    remaining = _unacknowledged_record(kept.get("record"), answer)
+    if remaining is None:
+        return False
+    if remaining != kept.get("record"):
+        _rewrite_spool(item, {**kept, "record": remaining})
+    return True
+
+
+def _save_record_cursor(
+    cursor: transcript.Cursor | None,
+    record_page: transcript.RecordPage | None,
+    body: dict[str, Any],
+    answer: dict[str, Any] | None,
+    spool_state: dict[str, Any],
+) -> None:
+    """Advance the local transcript cursor to the durably staged or server-confirmed byte offset."""
+    record = body.get("record")
+    if cursor is None or not isinstance(record, dict):
+        return
+    target = (
+        record["lines"][-1][0]
+        if spool_state.get("record_kept")
+        else (answer.get("through") if isinstance(answer, dict) and not answer.get("refused") else None)
+    )
+    if type(target) is int and target > record["start"]:
+        cursor.save(target, directory=record_page.directory_at(target) if record_page is not None else None)
+
+
 def _flush_item(config, item: Path, left: float) -> int | None:
     """Send one claimed item; None stops this pass, zero skips it, one counts delivery."""
     if not item.exists():
@@ -908,9 +1038,10 @@ def _flush_item(config, item: Path, left: float) -> int | None:
         kept.update(compacted_at=compact["at"], compaction_seq=compact["ordinal"], compaction_epoch=compact["epoch"])
     require_private_check = config["host"] != "hermes" and _private_rules(config)
     if require_private_check:
-        state = _private_check(config, kept, min(left, 1.0))
+        state = _private_check(config, kept, min(left, 10.0))
         if state is None:
             return None
+        kept, state = eligible_body(kept, state, config["host"])
         if state["capture_blocked"] or state["recall_blocked"]:
             item.unlink(missing_ok=True)
             _log(config, f"flush: dropped one kept hook under private mode {state.get('mode')}")
@@ -919,7 +1050,7 @@ def _flush_item(config, item: Path, left: float) -> int | None:
         answer = _post(config, kept, min(left, 30.0))
     if not item.exists():
         return 0
-    if answer is None or answer.get("retry"):
+    if answer is None or _flush_record_pending(config, item, kept, answer) or answer.get("retry"):
         return None
     _ack_compaction(config, session, compact, answer)
     item.unlink(missing_ok=True)
@@ -981,8 +1112,8 @@ def run_hook(
     observed_at = _now()
     direct_command = bool(original and owner_prompt(host, original) and parse_recording_command(original.get("prompt")))
     session, compact = (None, None) if direct_command else _pending_compaction(config, payload, observed_at)
-    if host == "claude-code" and event == "UserPromptSubmit":
-        payload = _with_context_since(payload)
+    if host in {"claude-code", "minimax-code"} and event == "UserPromptSubmit":
+        payload = _with_context_since(payload, host=host)
     body: dict[str, Any] = {"payload": payload, "observed_at": observed_at, "fresh_observation": True}
     if direct_command:
         body = {
@@ -1012,46 +1143,68 @@ def run_hook(
         from .antigravity import scrub_remote
 
         scrub_remote(body)
-    answer = _post(config, body, until - time.monotonic()) if direct_command else _send_checked(config, body, until)
-    if answer is None:
-        return command_block(host, "Scope Recall could not change recording mode.") if direct_command else {}
-    if answer.get("refused"):
+    spool_state: dict[str, Any] = {}
+    answer = (
+        _post(config, body, until - time.monotonic())
+        if direct_command
+        else _send_checked(config, body, until, spool_state=spool_state)
+    )
+    _save_record_cursor(cursor, record_page, body, answer, spool_state)
+    if answer is None or answer.get("refused"):
         return command_block(host, "Scope Recall could not change recording mode.") if direct_command else {}
     _ack_compaction(config, session, compact, answer)
-    through = answer.get("through")
-    if cursor is not None and type(through) is int and through > body["record"]["start"]:
-        cursor.save(through, directory=record_page.directory_at(through) if record_page is not None else None)
-    if host == "codex" and any(_spool_dir(config).glob("*.json")):
+    if host in _SPOOL_HOSTS and any(_spool_dir(config).glob("*.json")):
         _start_flush(config)
     result = answer.get("result")
     return result if isinstance(result, dict) else {}
 
 
-def _send_ordinary(config: dict[str, Any], body: dict[str, Any], until: float, claims) -> dict[str, Any] | None:
+def _send_ordinary(
+    config: dict[str, Any],
+    body: dict[str, Any],
+    until: float,
+    claims,
+    *,
+    spool_state: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Keep ordinary offline hooks before connecting, including during the server cooldown."""
     payload = body["payload"]
     event = payload.get("hook_event_name")
+    spool_record = body.get("record") if config["host"] in _SPOOL_RECORD_HOSTS else None
     spooled = (
-        _spool(config, payload, body["observed_at"], clock=body.get("clock"), claims=claims)
-        if config["host"] == "codex" and event in _SPOOLED
+        _spool(
+            config,
+            payload,
+            body["observed_at"],
+            clock=body.get("clock"),
+            claims=claims,
+            record=spool_record,
+        )
+        if config["host"] in _SPOOL_HOSTS and event in _SPOOLED
         else None
     )
     if _server_away(config):
         _log(config, f"{event}: not sent, the server was away less than {AWAY_SECONDS:.0f} s ago")
+        _settle_spool(config, spooled, body, None, spool_state)
         return None
     with _bound_spool(spooled):
         answer = _post(config, body, until - time.monotonic())
-    if spooled is not None and answer is not None and not answer.get("retry"):
-        spooled.unlink(missing_ok=True)
+    _settle_spool(config, spooled, body, answer, spool_state)
     return answer
 
 
-def _send_checked(config: dict[str, Any], body: dict[str, Any], until: float) -> dict[str, Any] | None:
+def _send_checked(
+    config: dict[str, Any],
+    body: dict[str, Any],
+    until: float,
+    *,
+    spool_state: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Select the local spool policy; the transport always verifies before sending."""
     with ExitStack() as claims:
         if config["host"] != "antigravity" and not _private_rules(config):
-            return _send_ordinary(config, body, until, claims)
-        return _send_private(config, body, until, claims)
+            return _send_ordinary(config, body, until, claims, spool_state=spool_state)
+        return _send_private(config, body, until, claims, spool_state=spool_state)
 
 
 def _full_private_notice(state: dict[str, Any], event: object) -> dict[str, Any] | None:
@@ -1068,14 +1221,14 @@ def _full_private_notice(state: dict[str, Any], event: object) -> dict[str, Any]
     return None
 
 
-def _send_private(config, body, until, claims):
+def _send_private(config, body, until, claims, *, spool_state: dict[str, Any] | None = None):
     """Check before keeping a foreground spool copy; the transport checks again before sending."""
     payload = body["payload"]
     event = payload.get("hook_event_name")
     if _server_away(config):
         _log(config, f"{event}: not sent, the server was away less than {AWAY_SECONDS:.0f} s ago")
         return None
-    if config["host"] != "codex" or event not in _SPOOLED:
+    if config["host"] not in _SPOOL_HOSTS or event not in _SPOOLED:
         return _post(config, body, until - time.monotonic())
     state = _private_check(config, body, until - time.monotonic())
     if state is None:
@@ -1088,11 +1241,18 @@ def _send_private(config, body, until, claims):
     if state["capture_blocked"]:
         body = _recall_only(body, config["host"])
         return _post(config, body, until - time.monotonic())
-    spooled = _spool(config, body["payload"], body["observed_at"], clock=body.get("clock"), claims=claims)
+    spool_record = body.get("record") if config["host"] in _SPOOL_RECORD_HOSTS else None
+    spooled = _spool(
+        config,
+        body["payload"],
+        body["observed_at"],
+        clock=body.get("clock"),
+        claims=claims,
+        record=spool_record,
+    )
     with _bound_spool(spooled):
         answer = _post(config, body, until - time.monotonic())
-    if spooled is not None and answer is not None and not answer.get("retry"):
-        spooled.unlink(missing_ok=True)
+    _settle_spool(config, spooled, body, answer, spool_state)
     return answer
 
 

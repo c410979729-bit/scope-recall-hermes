@@ -339,6 +339,7 @@ CLIENT_NAMES = {
     "workbuddy": "WorkBuddy",
     "dsh": "DeepSeek Harness",
     "antigravity": "Antigravity",
+    "minimax-code": "MiniMax Code",
     "cherry-studio": "Cherry Studio",
 }
 

@@ -12,7 +12,15 @@ from types import ModuleType
 
 from scope_recall.host_registry import HOSTS, RESIDENT_HOSTS
 
-from . import install_antigravity, install_claude_code, install_codex, install_dsh, install_hermes, install_workbuddy
+from . import (
+    install_antigravity,
+    install_claude_code,
+    install_codex,
+    install_dsh,
+    install_hermes,
+    install_minimax_code,
+    install_workbuddy,
+)
 from .backup import adjacent_backup, atomic_write, sha256, write_private_configuration
 from .install_common import (
     BACKUP_DIRNAME,
@@ -59,6 +67,7 @@ _INSTALLERS = {
         install_workbuddy,
         install_dsh,
         install_antigravity,
+        install_minimax_code,
     )
 }
 

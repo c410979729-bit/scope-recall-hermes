@@ -13,6 +13,7 @@ recursive-include prompts *.txt *.json
 include docs/install.md
 include docs/install/antigravity.md
 include docs/install/cherry-studio.md
+include docs/install/minimax-code.md
 include docs/configuration.md
 include docs/capture-contract.md
 include docs/claim-mutation-contract.md

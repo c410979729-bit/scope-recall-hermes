@@ -685,7 +685,9 @@ def test_the_plugin_sends_hooks_and_tools_to_the_server(tmp_path, host):
     by_name = {
         path.relative_to(tmp_path / "TEST-plugin" / "scope-recall").as_posix(): text for path, text in files.items()
     }
-    mcp = json.loads(by_name[".mcp.json"])["mcpServers"]["scope-recall"]
+    from scope_recall.host_registry import HOSTS as HOST_PROFILES
+
+    mcp = json.loads(by_name[".mcp.json"])["mcpServers"][HOST_PROFILES[host].mcp_server_name]
     assert Path(mcp["command"]).resolve() == Path(sys.executable).resolve()
     assert mcp["args"] == [
         "-I",
@@ -696,12 +698,16 @@ def test_the_plugin_sends_hooks_and_tools_to_the_server(tmp_path, host):
         "--config",
         config["config"].as_posix(),
     ]
-    expected = {"type": "stdio"} if host == "claude-code" else {}
+    expected = {"type": "stdio"} if host in {"claude-code", "minimax-code"} else {}
     assert mcp == {**expected, "command": mcp["command"], "args": mcp["args"]}
     hooks = json.loads(by_name["hooks/hooks.json"])["hooks"]
     assert set(hooks) == set(remote_client.HOOK_TIMEOUTS[host])
-    command = hooks["Stop"][0]["hooks"][0]["command"]
-    assert "scope_recall.adapters.codex.remote_client" in command and "--config" in command
+    handler = hooks["Stop"][0]["hooks"][0]
+    if host == "minimax-code":
+        assert "scope_recall.adapters.codex.remote_client" in handler["args"] and "--config" in handler["args"]
+    else:
+        command = handler["command"]
+        assert "scope_recall.adapters.codex.remote_client" in command and "--config" in command
     assert "skills/scope-recall-memory/SKILL.md" in by_name
 
 

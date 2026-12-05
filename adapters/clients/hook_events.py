@@ -24,15 +24,15 @@ from .boundary import (
     TURN_FIELD,
     assistant_stop_source_event,
     authorized_attachment_refs,
-    claude_code_person_text,
+    host_prompt,
     in_context_since,
     is_codex_question_reply,
     is_codex_suggestions_prompt,
     is_codex_suggestions_reply,
-    is_task_notification,
     is_workbuddy_notice,
     lifecycle_source_event,
     normalized_turn_time,
+    person_text,
     tool_use_source_event,
     turn_id_from_payload,
     user_prompt_source_event,
@@ -91,7 +91,7 @@ class HookEvents:
 
     def _end_capture_wait(self, deadline: float) -> float:
         """Non-recall hooks have no retrieval phase after capture, so let them wait past a transient worker commit."""
-        return min(3.5, max(CAPTURE_TIMEOUT_S, self._hook.remaining(deadline) - 0.25))
+        return min(3.5, max(0.25, self._hook.remaining(deadline) - 0.25))
 
     def session_end(self, session_id: str, audience, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
         reason = payload.get("reason")
@@ -325,7 +325,7 @@ class HookEvents:
         # nothing of it goes to an embedding provider.
         request_id = f"{self._hook.host}-auto:{session_id}:{turn_id}"
         self._hook._injection_request_id = request_id[:100]
-        if self._hook.host == "claude-code":
+        if self._hook.host in {"claude-code", "minimax-code"}:
             payload = self._with_context_since(session_id, payload)
         since = (
             in_context_since(payload)
@@ -369,13 +369,18 @@ class HookEvents:
         return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}
 
     def _with_context_since(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """The payload with since when Claude Code's model still holds this session's own turns
+        """The payload with since when the host's model still holds this session's own turns
         (``transcript.context_since``), read from the session record here, for this recall and the entry's server's.
         A client on another machine read its own record and sent it (the server opens no path a request names)."""
         if not self._hook.call.local_record:
             return payload
-        record = transcript.record_path(payload.get("transcript_path"), session_id)
-        since = transcript.context_since(record) if record is not None else None
+        record = transcript.host_record_path(self._hook.host, payload, session_id)
+        record_format = HOSTS[self._hook.host].record_format or "claude-code"
+        since = (
+            transcript.context_since(record, record_format=record_format, session_id=session_id)
+            if record is not None
+            else None
+        )
         kept = {key: value for key, value in payload.items() if key != IN_CONTEXT_FIELD}
         return kept if since is None else {**kept, IN_CONTEXT_FIELD: since}
 
@@ -417,11 +422,11 @@ class HookEvents:
             if type(prompt) is not str:
                 self._hook.note("missing_prompt", gaps=(*gaps, "capability_gap:missing_prompt"))
                 return None
-            if self._hook.host == "claude-code":
-                # The reminders Claude's desktop app puts in a message are not the person's; one that holds nothing
-                # else stores nothing and is recalled for nothing, as an empty prompt.
-                prompt = claude_code_person_text(prompt)
-            notice = self._hook.host == "claude-code" and is_task_notification(prompt)
+            if self._hook.host in {"claude-code", "minimax-code"}:
+                # Host-injected system reminders are not the person's words; one that holds nothing else stores
+                # nothing and is recalled for nothing, as an empty prompt.
+                prompt = person_text(self._hook.host, prompt)
+            notice = self._hook.host in {"claude-code", "minimax-code"} and host_prompt(self._hook.host, prompt)
         if notice:
             # Claude Code's own notice that a background task finished: recorded as the owner's words it
             # would become a message they never wrote, and a recall on it answers nothing they asked.  WorkBuddy

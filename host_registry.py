@@ -30,6 +30,7 @@ class HostProfile:
     setup_memory_skill: bool = True
     existing_registration: Literal["catalog", "mcp", "patch"] | None = None
     existing_mcp_file: str = ".mcp.json"
+    mcp_server_name: str = "scope-recall"
     local_manifest: str | None = None
     local_data: str | None = None
     doctor_registration: Literal["provider", "receipt"] | None = None
@@ -37,6 +38,8 @@ class HostProfile:
     workspace_mapping: bool = False
     native_write_witness: bool = False
     remote_hook_wire: Literal["antigravity"] | None = None
+    remote_spool: bool = False
+    remote_spool_record: bool = False
     remote_hook_timeouts: tuple[tuple[str, int], ...] = ()
     local_hook_timeouts: tuple[tuple[str, int], ...] = ()
 
@@ -53,9 +56,11 @@ class HostProfile:
     local_surfaces: frozenset[str] = frozenset()
     hook_observers: tuple[tuple[str, str], ...] = ()
     prompt_prefixes: tuple[str, ...] = ()
+    leading_blocks: tuple[str, ...] = ()
     reminder_open: str | None = None
     reminder_close: str = "</system-reminder>"
     reminder_trailing: str = r"(?:[ \t]*\r?\n)*"
+    extra_envelopes: tuple[tuple[str, str], ...] = ()
     query_block: str | None = None
     suggestion_frame: str | None = None
     suggestion_topic: str | None = None
@@ -116,6 +121,7 @@ HOSTS: Mapping[str, HostProfile] = MappingProxyType(
             hook_trust=True,
             workspace_mapping=True,
             native_write_witness=True,
+            remote_spool=True,
             local_hook_timeouts=(("PostToolUse", 2), ("PreModelRequest", 5), ("PreToolUse", 2)),
             remote_hook_timeouts=(
                 ("SessionStart", 5),
@@ -222,6 +228,46 @@ HOSTS: Mapping[str, HostProfile] = MappingProxyType(
             record_format="antigravity",
             record_uses_hook_directory=True,
         ),
+        "minimax-code": HostProfile(
+            integration="hook",
+            installer="install_minimax_code",
+            remote_install="plugin",
+            container_remote=True,
+            home=("MINIMAX_DATA_DIR", ".minimax"),
+            discovery_priority=6,
+            setup_target=("plugins", "scope-recall"),
+            existing_registration="mcp",
+            # MiniMax Code exposes MCP tools inside PTC (run_code) as tools.mcp__<server>__<tool>.
+            # Using an underscore avoids a hyphen that QuickJS parses as subtraction on dot access.
+            mcp_server_name="scope_recall",
+            # MiniMax Code cleans up %TEMP% .compatible.jsonl projections after SessionEnd, so remote entries
+            # spool offline hooks locally (including parsed record lines) and flush them once the server returns.
+            remote_spool=True,
+            remote_spool_record=True,
+            # MiniMax Code's hook parser strictly requires integer timeouts in 1..10 s and caps SessionEnd at 3 s.
+            remote_hook_timeouts=(("SessionStart", 5), ("UserPromptSubmit", 10), ("Stop", 10), ("SessionEnd", 3)),
+            turn_field="prompt_id",
+            events=frozenset({"SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"}),
+            record_format="minimax-code",
+            record_uses_hook_directory=True,
+            prompt_prefixes=("<task-notification>",),
+            # MiniMax Code prepends an unwrapped PTC runtime notice before <system-reminder> on user messages
+            # in .compatible.jsonl; strip it only when anchored at start.
+            leading_blocks=(
+                r"[ \t]*PTC is enabled for this turn\. Use run_code with await tools\.<name>\(args\)"
+                r" for eligible ordinary tools and explicitly return a JSON result\."
+                r" Keep the visible control tools as direct calls\. Do not call run_code from inside run_code\."
+                r"(?: These tools are only callable inside run_code in this turn:[^\r\n]*)?",
+            ),
+            reminder_open=r"^[ \t]*<system-reminder\b[^>\n]*>",
+            # MiniMax Code prepends <plugin-hook-context> (including our own recalled memories) and
+            # <plugin-hook-rejection> blocks onto user messages in .compatible.jsonl; strip them so
+            # Stop transcript reconciliation never re-captures injected hook output as owner words.
+            extra_envelopes=(
+                (r"^[ \t]*<plugin-hook-context\b[^>\n]*>", "</plugin-hook-context>"),
+                (r"^[ \t]*<plugin-hook-rejection\b[^>\n]*>", "</plugin-hook-rejection>"),
+            ),
+        ),
         "cherry-studio": HostProfile(integration="mcp"),
     }
 )
@@ -239,6 +285,8 @@ CONTAINER_REMOTE_HOSTS = tuple(host for host, profile in HOSTS.items() if profil
 REMOTE_RECORD_HOSTS = frozenset(
     host for host in REMOTE_HOSTS if HOSTS[host].record_format is not None and not HOSTS[host].record_inline
 )
+REMOTE_SPOOL_HOSTS = frozenset(host for host in REMOTE_HOSTS if HOSTS[host].remote_spool)
+REMOTE_SPOOL_RECORD_HOSTS = frozenset(host for host in REMOTE_HOSTS if HOSTS[host].remote_spool_record)
 HOOK_TIMEOUTS = {
     host: dict(profile.remote_hook_timeouts) for host, profile in HOSTS.items() if profile.remote_hook_timeouts
 }

@@ -4,7 +4,7 @@
 2. Run `scope-recall setup`. Review the detected hosts and the store location, then confirm. The default configuration captures conversations and searches their original text with a zero model budget.
 3. Open a new host session and approve the hooks or MCP connection. In a capture-capable host, save a distinctive test phrase, finish the turn, and ask for it in a second session. Cherry Studio can perform the lookup.
 
-For host-specific steps, see [Antigravity](install/antigravity.md), [Cherry Studio](install/cherry-studio.md), [Claude Code](install/claude-code.md), [Codex](install/codex.md), [DeepSeek Harness](install/dsh.md), [Hermes](install/hermes.md) or [WorkBuddy](install/workbuddy.md). For multiple agents, see [shared stores](shared-store.md) or [Docker](docker.md).
+For host-specific steps, see [Antigravity](install/antigravity.md), [Cherry Studio](install/cherry-studio.md), [Claude Code](install/claude-code.md), [Codex](install/codex.md), [DeepSeek Harness](install/dsh.md), [Hermes](install/hermes.md), [MiniMax Code](install/minimax-code.md) or [WorkBuddy](install/workbuddy.md). For multiple agents, see [shared stores](shared-store.md) or [Docker](docker.md).
 
 When upgrading, stop the processes using the package and follow the backup and restart steps below. For a local wheel, install that wheel with its `codex` extra.
 

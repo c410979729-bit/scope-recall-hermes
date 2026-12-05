@@ -19,7 +19,7 @@
 - **SQLite 真值源 + 证据链溯源**：所有捕获对话持久化在本地 SQLite 数据库中，结构化记忆必须精确引用原始记录版本与字符区间，助手能说清结论出处，未经确认的助手复述也不会静默覆盖主人的决定。
 - **高精度、不乱召回、对小模型友好**：摒弃“把大量噪音塞满上下文”的粗暴做法，融合词法、结构化主张、时间窗口与向量多路通道，并支持本地 ONNX 交叉编码重排（`hs-rerank-1`）。在三大公开基准共 **2,094 道严格封存盲测题**的单次自动召回中，全面超越 Naive RAG Top-6：MemoryAgentBench `Conflict_Resolution` 32k 领先 **`+23.5pp`**（`80.5%` vs `57.0%`，每轮仅注入 `2.27` 条 vs `6.00` 条），LoCoMo 领先 **`+6.0pp`**（`68.4%` vs `62.4%`，Top-6 精准度达 **`2.17 倍`**），LongMemEval-S 因果有效子集反超 **`+0.7pp`**（`69.5%` vs `68.7%`）同时噪音 Token 占比直降 **`30.1pp`**（`46.1%` vs `76.2%`）、注入条数少 **44%**（`3.34` vs `6.00`）。
 - **记得准、新事实压旧事实、严守因果时钟**：新决定自动覆盖过期事实（LongMemEval-S 盲测知识更新题 **`91.8%`**，领先 Naive RAG **`+14.3pp`**；MemoryAgentBench `Conflict_Resolution` 32k 达 **`80.5%`**，其中多跳冲突推理 **`63.0%`** 达到 Naive RAG `14.0%` 的 **4.5 倍**）；合成基准 `dev` 门禁下旧值倒挂率压至 **`0.0%`**、否定句干扰保持 **`0.0%`**；严格按 `occurred_at <= now` 执行因果时间边界，绝不穿越泄露“未来”对话。
-- **7 款宿主共享一份记忆，边界互不串权**：支持 Hermes、Codex、Claude Code、Antigravity、WorkBuddy、DeepSeek Harness（`dsh`）与 Cherry Studio 接入同一个本地或共享库，每个入口独立持有授权范围（scope）与项目/worktree 边界。
+- **8 款宿主共享一份记忆，边界互不串权**：支持 Hermes、Codex、Claude Code、MiniMax Code、Antigravity、WorkBuddy、DeepSeek Harness（`dsh`）与 Cherry Studio 接入同一个本地或共享库，每个入口独立持有授权范围（scope）与项目/worktree 边界。
 - **零模型成本开箱即用，本地可控隐私**：原文采集和词法检索不依赖任何 API 密钥或 token 预算；按需接入向量路由与后台常驻本地 ONNX 重排（合成基准中位耗时约 ~90 ms）。内置 `<private>...</private>` 行内过滤、按时段暂停记录、入库前敏感凭据脱敏、本地 Web 管理面板（`scope-recall ui`），以及完整的导入、导出和校验备份恢复。
 
 ## 实测基准对比
@@ -55,7 +55,7 @@
 
 ```mermaid
 flowchart LR
-    H["AI 宿主 (Hermes, Codex, Claude Code, Antigravity, WorkBuddy, dsh, Cherry Studio)"]
+    H["AI 宿主 (Hermes, Codex, Claude Code, MiniMax Code, Antigravity, WorkBuddy, dsh, Cherry Studio)"]
     I["原生插件 / Hooks / MCP 服务"]
     R["本地常驻召回服务 (可选)"]
     DB[("SQLite 真值库 (原文、词法索引、结构化记忆、任务片段)")]
@@ -115,6 +115,7 @@ flowchart LR
 | **Hermes** | 原生记忆提供方 + 钩子 | 采集、自动召回、工具调用、远程客户端 | [安装与本地身份配置](docs/install/hermes.md) |
 | **Codex** | 钩子 + MCP 服务 | 采集、自动召回、MCP 工具 | [安装与钩子检查](docs/install/codex.md) |
 | **Claude Code** | 钩子 + MCP 服务 | 采集、自动召回、MCP 工具 | [安装指南](docs/install/claude-code.md) |
+| **MiniMax Code** | 钩子 + MCP 服务 | 采集、自动召回、MCP 工具 | [安装指南](docs/install/minimax-code.md) |
 | **Antigravity** | 钩子 + MCP 服务 | 采集、自动召回、MCP 工具 | [采集与召回配置](docs/install/antigravity.md) |
 | **WorkBuddy** | 钩子 + MCP 服务 | 采集、自动召回、MCP 工具 | [安装与 MCP 批准](docs/install/workbuddy.md) |
 | **DeepSeek Harness (`dsh`)** | 原生插件 + MCP 服务 | 采集、自动召回、MCP 工具 | [安装与插件校验](docs/install/dsh.md) |

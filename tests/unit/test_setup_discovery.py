@@ -37,10 +37,15 @@ def test_posix_discovery_uses_home_and_host_overrides(tmp_path):
     from scope_recall.maintenance.setup_discovery import host_locations
 
     home = tmp_path / "TEST-user"
-    locations = host_locations({"HOME": str(home), "CODEX_HOME": str(home / "custom")}, platform="linux")
+    locations = host_locations(
+        {"HOME": str(home), "CODEX_HOME": str(home / "custom"), "MINIMAX_DATA_DIR": str(home / "mm")},
+        platform="linux",
+    )
     assert locations["codex"] == home / "custom"
     assert locations["hermes"] == home / ".hermes"
     assert locations["dsh"] == home / ".dsh"
+    assert locations["minimax-code"] == home / "mm"
+    assert host_locations({"HOME": str(home)}, platform="linux")["minimax-code"] == home / ".minimax"
 
 
 def test_repository_origin_normalization_never_exposes_url_credentials(tmp_path):
@@ -89,13 +94,16 @@ def test_host_registry_matches_protocol_and_setup_choices():
     assert contracts.HOOK_CLIENT_HOSTS is host_registry.HOOK_CLIENT_HOSTS
     assert contracts.READ_ONLY_CLIENT_HOSTS == ("cherry-studio",)
     assert set(host_registry.HOOK_TIMEOUTS) == set(contracts.HOOK_CLIENT_HOSTS)
-    assert host_registry.REMOTE_RECORD_HOSTS == {"codex", "claude-code", "workbuddy", "antigravity"}
+    assert host_registry.REMOTE_RECORD_HOSTS == {"codex", "claude-code", "workbuddy", "antigravity", "minimax-code"}
     for host, profile in host_registry.HOSTS.items():
         assert set(host_registry.HOOK_TIMEOUTS.get(host, ())) <= profile.events
         assert bool(profile.native_write_witness) == bool(profile.thread_meta)
         assert (profile.local_manifest is None) == (profile.local_data is None)
         assert (host in setup.HOST_DIRECTORIES) == (host in host_registry.INSTALL_HOSTS)
     assert setup.parser().parse_args(["--host", "antigravity"]).host == ["antigravity"]
+    assert setup.parser().parse_args(["--host", "minimax-code"]).host == ["minimax-code"]
+    assert all(1 <= timeout <= 10 for timeout in host_registry.HOOK_TIMEOUTS["minimax-code"].values())
     assert host_registry.HOSTS["antigravity"].remote_hook_wire == "antigravity"
     assert host_registry.HOSTS["antigravity"].integration == "hook"
+    assert host_registry.HOSTS["minimax-code"].integration == "hook"
     assert "cherry-studio" not in host_registry.REMOTE_HOSTS

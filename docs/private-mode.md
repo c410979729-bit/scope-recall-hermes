@@ -49,7 +49,7 @@ scope-recall private off --all --root /path/to/store
 ```
 
 The same store selection flags as the management commands apply: `--root` for a
-shared store, or `--host hermes|codex|claude-code|workbuddy|dsh|antigravity` with
+shared store, or `--host hermes|codex|claude-code|workbuddy|dsh|antigravity|minimax-code` with
 `--instance-root` for a host's own store. `--json` emits
 `scope-recall-private/1`, defined by
 [`private_mode.schema.json`](../contracts/private_mode.schema.json). A refused

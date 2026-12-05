@@ -7,6 +7,11 @@ WorkBuddy can be such a client as well (`--host workbuddy` below, `"host": "work
 forwarded and its session record read like the `claude-code` host's, and where its setup differs is said below.
 dsh can also be a remote entry (`--host dsh`, `"host": "dsh"`); its native plugin sends the turn's messages
 inside the Stop payload instead of reading a transcript file.
+MiniMax Code can also be a remote entry (`--host minimax-code`, `"host": "minimax-code"` in `client.json`); it
+writes a compatible local plugin under `~/.minimax/plugins/scope-recall` with exec-form hook arguments, exposes MCP
+under server key `scope_recall`, reads its `.compatible.jsonl` session record on the client machine, and spools offline
+hooks under `state_dir/spool` so transient disconnects do not drop turns before the host cleans up its temporary
+transcript projection.
 Hermes gateway, CLI and Desktop can also use a remote entry (`"host": "hermes"`); its memory provider forwards
 host observations to the ordinary Hermes adapter on the store machine. See [Hermes setup](#hermes-on-the-client-machine).
 
@@ -106,7 +111,8 @@ reaches the server to receive the more specific refusal.
    python -m scope_recall.adapters.codex.remote_client install --config <client.json> --plugin-dir <dir>
    ```
 
-   Claude Code: `<dir>` is `~/.claude/skills/scope-recall`; it loads in the next session. Codex: `<dir>` is
+   Claude Code: `<dir>` is `~/.claude/skills/scope-recall`; it loads in the next session. MiniMax Code: `<dir>` is
+   `~/.minimax/plugins/scope-recall`; it is watched and loaded automatically on the next session. Codex: `<dir>` is
    `~/plugins/scope-recall-codex`, listed in the personal marketplace (`~/.agents/plugins/marketplace.json`)
    and enabled in Codex, which then asks you to approve its hooks.
 
@@ -124,7 +130,7 @@ reaches the server to receive the more specific refusal.
    Quit WorkBuddy before installation and restart it afterward, then approve the MCP server `scope-recall`
    in its MCP settings. Migrating or unregistering an older HTTP entry requires matching Scope Recall
    hooks that already name this connection file. To unregister this entry, quit WorkBuddy and run the same command with `uninstall`
-   in place of `install`. Codex and Claude Code remove their plugins through their own plugin controls.
+   in place of `install`. Codex and Claude Code remove their plugins through their own plugin controls; MiniMax Code loads local plugins from `<data-dir>/plugins/scope-recall`, so remove that directory to uninstall its remote plugin.
 
 ### Hermes on the client machine
 
@@ -282,8 +288,7 @@ python -m scope_recall.adapters.codex.remote_client status --config "<client.jso
 4,096 turns: 68 hours at 60 turns/hour, or 34 hours at 120 turns/hour. API attempts do not multiply the snapshot
 count. Sizes vary; this is an estimate, and the policy-check restriction above can prevent new offline retention.
 `dropped_count` counts capacity evictions and permanently oversized snapshots, not successful deliveries or policy
-refusals. The four coding clients
-keep their existing queue behavior.
+refusals. The coding clients keep their existing queue behavior.
 
 To return to local mode, stop the profile, preserve or flush pending hooks, remove its remote binding and wrapper,
 and follow [local Hermes setup](install/hermes.md).
@@ -335,15 +340,16 @@ hook tries, so while the server is away a prompt is held up once a minute at mos
 A Claude Code session's record carries what was said to that session's next Stop that reaches the server,
 and the cursor on the client moves only as far as the server stored; what a session had not sent when it
 ended stays unsent, and a message the store was too busy to take when its hook came (the server log says
-`not stored`) is stored from the record at the next Stop. A Codex hook is written to a spool on the client
-before it is sent and removed once the server has answered for it; what stays is sent, with the moment it
-happened, by a process a later hook starts once the server answers again. A hook sent twice is the same source,
-not two. A hook whose message the busy store could not take stays in the spool (the server log says `not stored,
-to be sent again`), and one the server refuses for good (HTTP 400 or 413: malformed, too large) is dropped
-rather than kept, since it would be refused again and would stop every later flush. The spool keeps 256 hooks
-and drops its oldest past that. What did not get through, what the spool sent and what it dropped is logged in
-the client's `state_dir\remote-client.log`. While a hook's own request is sending a spooled item, the background
-sender skips that item; a failed send leaves it for the next flush.
+`not stored`) is stored from the record at the next Stop. A Codex or MiniMax Code hook is written to a spool on the
+client before it is sent and removed once the server has answered for it (MiniMax Code also keeps incremental parsed
+record lines in its spool and trims/retains any unacknowledged tail because its temporary `.compatible.jsonl` file is
+removed after `SessionEnd`); what stays is sent, with the moment it happened, by a process a later hook starts once the
+server answers again. A hook sent twice is the same source, not two. A hook whose message the busy store could not take
+stays in the spool (the server log says `not stored, to be sent again`), and one the server refuses for good (HTTP 400
+or 413: malformed, too large) is dropped rather than kept, since it would be refused again and would stop every later
+flush. The spool keeps up to 256 hooks and 32 MiB and drops its oldest past either ceiling. What did not get through,
+what the spool sent and what it dropped is logged in the client's `state_dir\remote-client.log`. While a hook's own
+request is sending a spooled item, the background sender skips that item; a failed send leaves it for the next flush.
 
 dsh does **not** use the Codex forwarder's spool. Its native plugin keeps unacknowledged messages in
 `state_dir/scope-recall/dsh-spool`; failed/empty responses do not advance its acknowledgement cursor. The next
@@ -380,7 +386,8 @@ needs the new one.
 ## Limits
 
 Over a relayed path a request takes one to three round trips of the network, so a slow relay adds to every
-hook and a direct path adds little. A prompt's hook waits at most 15 s, as a local one does, and the server's
-work on it at most the entry's `hook_processing_seconds` (6 s unless set lower); both are ceilings, and the
-prompt goes on as soon as recall is done. Codex allows SessionEnd and Interrupt at most 3 s, so on a slow path
-those may time out; the hook is already in the spool then, and is sent from there.
+hook and a direct path adds little. A prompt's hook waits at most 15 s (10 s on MiniMax Code), as a local one does,
+and the server's work on it at most the entry's `hook_processing_seconds` (6 s unless set lower); both are ceilings,
+and the prompt goes on as soon as recall is done. Codex allows SessionEnd and Interrupt at most 3 s (spooled locally
+on timeout), and MiniMax Code caps SessionEnd at 3 s (unacknowledged tail lines are trimmed and retained in the local
+spool for background flush, except when private rules are already cached on the client and cannot be verified offline).
