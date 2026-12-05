@@ -10,7 +10,7 @@ English | [简体中文](README.zh-CN.md)
 **Local-first, source-backed long-term memory for AI coding and desktop assistants.**  
 Keep memory on one machine or share one SQLite truth store across your own agents, with verifiable source references, explicit scope boundaries, and optional local ONNX reranking.
 
-*Current cycle: `4.2.1.dev0` (latest release: `4.2.0`) · [PyPI](https://pypi.org/project/hermes-scope-recall/) · [GitHub Releases](https://github.com/c410979729-bit/scope-recall-hermes/releases/latest) · [Changelog](CHANGELOG.md).*
+*Release: `4.2.1` · [PyPI](https://pypi.org/project/hermes-scope-recall/) · [GitHub Releases](https://github.com/c410979729-bit/scope-recall-hermes/releases/latest) · [Changelog](CHANGELOG.md).*
 
 ---
 
@@ -28,16 +28,16 @@ Measured under identical local model routes (`DeepSeek-V4.1-Flash` + `Qwen3-Embe
 
 ### Sealed Blind Accuracy Across Three Benchmarks
 
-| Sealed Benchmark | Questions | `4.2.0` (ONNX) | **`4.2.1.dev0` (`main`)** | Naive RAG (Top-6) | Paired Stat (`main` vs `4.2.0` / Naive RAG) |
+| Sealed Benchmark | Questions | `4.2.0` (ONNX) | **`4.2.1` (ONNX)** | Naive RAG (Top-6) | Paired Stat (`4.2.1` vs `4.2.0` / Naive RAG) |
 |---|---:|---:|---:|---:|---|
 | **MemoryAgentBench `Conflict_Resolution` 32k** (ICLR 2026) | 200 | `49.5%`<br>(`97.0%` sh / `2.0%` mh) | **`80.5%`**<br>(**`98.0%`** sh / **`63.0%`** mh) | `57.0%`<br>(`100.0%` sh / `14.0%` mh) | **`+31.0pp`** vs `4.2.0` (`64w/2l`, Holm `p = 1.80e-16`); **`+23.5pp`** vs RAG (`53w/6l`, Holm `p = 5.26e-10`) |
 | **LoCoMo Sealed** (ACL 2024, 8 unseen convs, LLM-Judge) | 1,594 | `66.0%`<br>(ans. `57.6%`) | **`68.4%`**<br>(ans. **`60.6%`**) | `62.4%`<br>(ans. `53.5%`) | **`+2.4pp`** vs `4.2.0` (`97w/58l`, Holm `p = 0.0043`); **`+6.0pp`** vs RAG (`198w/102l`, Holm `p = 6.37e-8`) |
 | **LongMemEval-S Sealed — Causally Valid**\* (ICLR 2025) | 275 | `64.7%` | **`69.5%`** | `68.7%` | **`+4.7pp`** vs `4.2.0` (`18w/5l`, `p = 0.0106`); **`+0.7pp`** over RAG with **`-30.1pp` less noise** |
 | **LongMemEval-S Sealed — All**\* (ICLR 2025) | 300 | `61.7%` | **`65.7%`** | `68.0%`\* | **`+4.0pp`** vs `4.2.0` (`21w/9l`, Holm `p = 0.0428`; up from `4.1.1`'s `52.0%`) |
 
-### Context Purity, Precision, and Key Categories (`4.2.1.dev0` vs Naive RAG Top-6)
+### Context Purity, Precision, and Key Categories (`4.2.1` vs Naive RAG Top-6)
 
-| Benchmark / Metric | `4.2.0` (ONNX) | **`4.2.1.dev0` (`main`)** | Naive RAG (Top-6) | `main` vs Naive RAG |
+| Benchmark / Metric | `4.2.0` (ONNX) | **`4.2.1` (ONNX)** | Naive RAG (Top-6) | `4.2.1` vs Naive RAG |
 |---|---:|---:|---:|---|
 | **LoCoMo (1,594q) — Turn Recall / `P@3` / `P@6`** | `58.7%` / `24.5%` / `15.5%` | **`64.3%` / `29.7%` / `23.2%`** | `51.6%` / `17.3%` / `10.7%` | **`+12.6pp`** recall, **`1.71×` / `2.17×`** precision |
 | **LoCoMo (1,594q) — No Noise Above / Noise Tokens / Items** | `47.3%` / `84.7%` / `5.54` | **`52.6%` / `75.2%` / `4.47`** | `31.2%` / `86.4%` / `6.00` | **`+21.5pp`** cleaner top, **`-11.3pp`** noise, **26% fewer items** |
@@ -46,7 +46,7 @@ Measured under identical local model routes (`DeepSeek-V4.1-Flash` + `Qwen3-Embe
 | **LongMemEval-S Sealed (300q) — No Noise Above / Noise / Items** | `80.0%` / `43.7%` / `3.15` | **`78.3%` / `46.1%` / `3.34`** | `56.7%` / `76.2%` / `6.00` | **`+21.7pp`** cleaner top, **`-30.1pp`** noise, **44% fewer items** |
 | **LongMemEval-S Sealed — Knowledge Update / Multi-Session / Abstention** | `87.8%` / `45.1%` / `100.0%` | **`91.8%` / `50.7%` / `100.0%`** | `77.6%` / `49.3%` / `94.4%` | **`+14.3pp`** / **`+1.4pp`** / **`+5.6pp`** (zero category regressions vs `4.2.0`) |
 
-*\*25 of the 300 upstream LongMemEval-S `sealed` questions (24 `temporal-reasoning` + 1 `abstention`) have gold sessions dated after `question_date`. Scope Recall enforces causal time (`occurred_at <= now`) and never leaks future sessions, whereas Naive RAG ignores timestamps (`14/24` answered via future sessions). On LongMemEval-S `sealed`, `4.2.0` and `4.2.1.dev0` are compared on the exact same 300 settled stores (`82.3%` consolidated / `93.0%` embedded within the 1,800s per-store settle cap; `4.2.0` matches its fully settled `61.7%` score).*
+*\*25 of the 300 upstream LongMemEval-S `sealed` questions (24 `temporal-reasoning` + 1 `abstention`) have gold sessions dated after `question_date`. Scope Recall enforces causal time (`occurred_at <= now`) and never leaks future sessions, whereas Naive RAG ignores timestamps (`14/24` answered via future sessions). On LongMemEval-S `sealed`, `4.2.0` and `4.2.1` are compared on the exact same 300 settled stores (`82.3%` consolidated / `93.0%` embedded within the 1,800s per-store settle cap; `4.2.0` matches its fully settled `61.7%` score).*
 
 - **MemoryAgentBench `Conflict_Resolution` 6k (200q):** **`93.5%`** overall (`4.2.0`: `51.0%`; Naive RAG: `59.0%`), with multi-hop jumping from `2.0%` to **`87.0%`**.
 - **Retrieval hygiene (`compare_modes`, real local ONNX `hs-rerank-1`):** `dev` passes **12/12 hard limits** (`0` cross-scope leaks, `0.0%` `outdated_above_current`, `0.0%` negated distractors, `100%` multi-hop, `100%` temporal answered, `100%` assistant attribution); `heldout` maintains `0` leaks, `100%` multi-hop `R@3`, and `6.7%` `outdated_above_current`. See [Memory benchmarks](docs/benchmarks.md) for reproduction commands.

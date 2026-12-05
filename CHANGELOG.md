@@ -1,7 +1,37 @@
 # Changelog
 
-## [4.2.1.dev0]
+## [4.2.1] - 2026-12-05
 
+No schema change is needed: stores from `4.1.x` and `4.2.0` work directly with this release.
+
+- **MiniMax Code host integration and remote offline spool.** Added full local and remote support for MiniMax Code
+  (`--host minimax-code`) across `host_registry`, `setup` auto-discovery (`MINIMAX_DATA_DIR` / `~/.minimax`),
+  `install_minimax_code`, `install_remote`, `doctor`, and `SKILL.md`, using exec-form hook commands and MCP server key
+  `scope_recall` (avoiding QuickJS hyphen subtraction in PTC `run_code` dot access). Added `.compatible.jsonl` parsing
+  with SHA-256 session-hash path guards, `sessionId` verification, compaction/rewritten-transcript cursor resets, and
+  stripping of unwrapped PTC preambles, `<system-reminder>` / `<plugin-hook-context>` / `<plugin-hook-rejection>`
+  envelopes, image placeholders, and serialized non-text blocks. Enabled incremental offline spooling of hook payloads
+  and parsed record lines for remote MiniMax Code entries (capped at 256 hooks / 32 MiB), partial `SessionEnd` tail
+  trimming and background flush, and per-line private-mode filtering during flush.
+- **Multi-hop retrieval, preference confirmation, and compacted session hygiene.** Improved multi-hop bridging,
+  slot-negation supersession, dialogue speaker parsing, and local ONNX cross-encoder score calibration, and filtered
+  compacted and aged same-session bare conversational prompts from automatic recall while preserving active and
+  code-anchored turns. Across 2,094 strictly sealed blind questions spanning three published benchmarks under identical
+  local routes (`DeepSeek-V4.1-Flash` + `Qwen3-Embedding-4B` + local `hs-rerank-1` ONNX, single-pass automatic recall),
+  `4.2.1` passed Holm-Bonferroni corrected significance (`p_Holm < 0.05`) over `4.2.0` on all three datasets:
+  MemoryAgentBench `Conflict_Resolution` 32k rose from `49.5%` to `80.5%` (`+31.0pp`, multi-hop `2.0% -> 63.0%`;
+  `+23.5pp` over Naive RAG's `57.0%`), LoCoMo Sealed (1,594q) rose from `66.0%` to `68.4%` (`+2.4pp`; `+6.0pp` over
+  Naive RAG's `62.4%` with `2.17x` Top-6 precision), and LongMemEval-S Sealed rose from `61.7%` to `65.7%` (`+4.0pp`;
+  `69.5%` vs `68.7%` for Naive RAG on the 275 causally valid questions with `-30.1pp` fewer noise tokens and `91.8%` on
+  `knowledge-update`).
+- **Hermes nested tool dispatch deadlock fix (#30).** Released `NativeRequests.lock` before invoking `next_call(args)`
+  and its per-context active token `try/finally` block in `tool()`, matching `llm()` and preventing cross-thread RLock
+  deadlocks when nested tool calls arrive from worker threads while preserving atomic call consumption and mutation
+  isolation.
+- **Autostart `env_file` preservation and `doctor` runtime selection.** Preserved previously saved `env_file` and
+  `env_allow` on `autostart plan`/`enable` when `--env-file` is omitted (clearing them when explicitly empty), and
+  selected the newest existing `installs/*/facts.json` runtime record in `doctor` instead of the alphabetically first
+  entry.
 - **Candidate flow diagnostics (#27).** Added the read-only `scope-recall-maintenance candidate-flow` command
   (`maintenance/candidate_flow.py`) reporting how many candidate evaluations were answered locally before queueing vs.
   queued for a model, how often a rule answer arrived after queueing, and pending `evaluate_candidate` queue age
