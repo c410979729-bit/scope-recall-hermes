@@ -24,6 +24,7 @@ from .boundary import (
     TURN_FIELD,
     assistant_stop_source_event,
     authorized_attachment_refs,
+    claude_code_person_text,
     host_prompt,
     in_context_since,
     is_codex_question_reply,
@@ -91,7 +92,7 @@ class HookEvents:
 
     def _end_capture_wait(self, deadline: float) -> float:
         """Non-recall hooks have no retrieval phase after capture, so let them wait past a transient worker commit."""
-        return min(3.5, max(0.25, self._hook.remaining(deadline) - 0.25))
+        return min(3.5, max(CAPTURE_TIMEOUT_S, self._hook.remaining(deadline) - 0.25))
 
     def session_end(self, session_id: str, audience, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
         reason = payload.get("reason")
@@ -422,9 +423,11 @@ class HookEvents:
             if type(prompt) is not str:
                 self._hook.note("missing_prompt", gaps=(*gaps, "capability_gap:missing_prompt"))
                 return None
-            if self._hook.host in {"claude-code", "minimax-code"}:
-                # Host-injected system reminders are not the person's words; one that holds nothing else stores
-                # nothing and is recalled for nothing, as an empty prompt.
+            if self._hook.host == "claude-code":
+                # The reminders Claude's desktop app puts in a message are not the person's; one that holds nothing
+                # else stores nothing and is recalled for nothing, as an empty prompt.
+                prompt = claude_code_person_text(prompt)
+            elif self._hook.host == "minimax-code":
                 prompt = person_text(self._hook.host, prompt)
             notice = self._hook.host in {"claude-code", "minimax-code"} and host_prompt(self._hook.host, prompt)
         if notice:

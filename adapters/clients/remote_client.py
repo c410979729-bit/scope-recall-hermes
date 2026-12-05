@@ -76,6 +76,7 @@ AWAY_SECONDS = 60.0
 LOG_BYTES = 256 * 1024
 _SPOOLED = frozenset({"UserPromptSubmit", "Stop", "SessionEnd", "Interrupt"})
 _ACTIVE_SPOOL: ContextVar[Path | None] = ContextVar("scope_recall_active_spool", default=None)
+_SPOOL_STATE: ContextVar[dict[str, Any] | None] = ContextVar("scope_recall_spool_state", default=None)
 
 
 @contextmanager
@@ -85,6 +86,15 @@ def _bound_spool(spooled: Path | None):
         yield
     finally:
         _ACTIVE_SPOOL.reset(token)
+
+
+@contextmanager
+def _bound_spool_state(state: dict[str, Any]):
+    token = _SPOOL_STATE.set(state)
+    try:
+        yield
+    finally:
+        _SPOOL_STATE.reset(token)
 
 
 #: The server refused the request itself (malformed, too large): sent again it is refused again, so it is
@@ -910,7 +920,6 @@ def _settle_spool(
     spooled: Path | None,
     body: dict[str, Any],
     answer: dict[str, Any] | None,
-    spool_state: dict[str, Any] | None,
 ) -> None:
     """Drop fully acknowledged spool files, trim partial record tails, and report durable staging."""
     if spooled is None:
@@ -933,6 +942,7 @@ def _settle_spool(
                 )
             elif not answer.get("retry"):
                 spooled.unlink(missing_ok=True)
+    spool_state = _SPOOL_STATE.get()
     if spool_state is not None and include_record and spooled.exists():
         spool_state["record_kept"] = True
 
@@ -1144,11 +1154,11 @@ def run_hook(
 
         scrub_remote(body)
     spool_state: dict[str, Any] = {}
-    answer = (
-        _post(config, body, until - time.monotonic())
-        if direct_command
-        else _send_checked(config, body, until, spool_state=spool_state)
-    )
+    if direct_command:
+        answer = _post(config, body, until - time.monotonic())
+    else:
+        with _bound_spool_state(spool_state):
+            answer = _send_checked(config, body, until)
     _save_record_cursor(cursor, record_page, body, answer, spool_state)
     if answer is None or answer.get("refused"):
         return command_block(host, "Scope Recall could not change recording mode.") if direct_command else {}
@@ -1159,14 +1169,7 @@ def run_hook(
     return result if isinstance(result, dict) else {}
 
 
-def _send_ordinary(
-    config: dict[str, Any],
-    body: dict[str, Any],
-    until: float,
-    claims,
-    *,
-    spool_state: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
+def _send_ordinary(config: dict[str, Any], body: dict[str, Any], until: float, claims) -> dict[str, Any] | None:
     """Keep ordinary offline hooks before connecting, including during the server cooldown."""
     payload = body["payload"]
     event = payload.get("hook_event_name")
@@ -1185,26 +1188,20 @@ def _send_ordinary(
     )
     if _server_away(config):
         _log(config, f"{event}: not sent, the server was away less than {AWAY_SECONDS:.0f} s ago")
-        _settle_spool(config, spooled, body, None, spool_state)
+        _settle_spool(config, spooled, body, None)
         return None
     with _bound_spool(spooled):
         answer = _post(config, body, until - time.monotonic())
-    _settle_spool(config, spooled, body, answer, spool_state)
+    _settle_spool(config, spooled, body, answer)
     return answer
 
 
-def _send_checked(
-    config: dict[str, Any],
-    body: dict[str, Any],
-    until: float,
-    *,
-    spool_state: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
+def _send_checked(config: dict[str, Any], body: dict[str, Any], until: float) -> dict[str, Any] | None:
     """Select the local spool policy; the transport always verifies before sending."""
     with ExitStack() as claims:
         if config["host"] != "antigravity" and not _private_rules(config):
-            return _send_ordinary(config, body, until, claims, spool_state=spool_state)
-        return _send_private(config, body, until, claims, spool_state=spool_state)
+            return _send_ordinary(config, body, until, claims)
+        return _send_private(config, body, until, claims)
 
 
 def _full_private_notice(state: dict[str, Any], event: object) -> dict[str, Any] | None:
@@ -1221,7 +1218,7 @@ def _full_private_notice(state: dict[str, Any], event: object) -> dict[str, Any]
     return None
 
 
-def _send_private(config, body, until, claims, *, spool_state: dict[str, Any] | None = None):
+def _send_private(config, body, until, claims):
     """Check before keeping a foreground spool copy; the transport checks again before sending."""
     payload = body["payload"]
     event = payload.get("hook_event_name")
@@ -1252,7 +1249,7 @@ def _send_private(config, body, until, claims, *, spool_state: dict[str, Any] | 
     )
     with _bound_spool(spooled):
         answer = _post(config, body, until - time.monotonic())
-    _settle_spool(config, spooled, body, answer, spool_state)
+    _settle_spool(config, spooled, body, answer)
     return answer
 
 
