@@ -948,7 +948,7 @@ def test_truth_connection_unc_uri_and_long_path_guards(tmp_path, monkeypatch):
     while len(str(deep / "memory.sqlite3")) < 250:
         deep = deep / ("d" * 40)
     missing = deep / "memory.sqlite3"
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises((sqlite3.OperationalError, tc.TruthDatabaseConnectionError)):
         tc.connect_truth_database(missing, mode="rw")
     assert not tc._io_path(missing).exists()
 

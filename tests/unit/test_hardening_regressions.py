@@ -559,6 +559,7 @@ def test_evidence_quote_handles_markdown_and_windows_paths_uniquely() -> None:
     assert parsed == []
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS reparse tags are Windows-only")
 def test_onedrive_cloud_reparse_allowed_while_mount_point_rejected() -> None:
     cloud_info = SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x400, st_reparse_tag=0x9000001A)
     mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)

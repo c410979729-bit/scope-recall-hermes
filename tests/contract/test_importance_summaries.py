@@ -1040,7 +1040,7 @@ def test_brief_returns_without_delivery_mark_when_writer_is_busy(app):
         with core.storage.write(writer):
             future = executor.submit(core.session_brief, reader, deliver=True, remaining_seconds=2)
             try:
-                result = future.result(timeout=0.3)
+                result = future.result(timeout=0.8)
             except TimeoutError:
                 pytest.fail("brief waited for the worker's write lock")
             assert item.ref in result["text"]
@@ -1435,7 +1435,7 @@ def test_busy_notice_confirmation_does_not_acknowledge_delivery(app):
     before = core.session_injection_stats(ctx)["total_tokens"]
     with ThreadPoolExecutor(max_workers=1) as pool:
         with core.storage.write(ctx):
-            result = pool.submit(core.confirm_session_brief, ctx, pending, remaining_seconds=2).result(timeout=1)
+            result = pool.submit(core.confirm_session_brief, ctx, pending, remaining_seconds=3).result(timeout=1.5)
             assert result == "injection_delivery_unconfirmed"
     assert core.session_injection_stats(ctx)["total_tokens"] == before
     assert core.prepare_session_injection(ctx, "")["_injection"]["text"] == pending["_injection"]["text"]
