@@ -157,7 +157,10 @@ def test_flush_uses_the_rule_answer_received_from_the_preceding_record(tmp_path,
             NOW,
         )
     assert remote_client.flush_spool(config) == 0
-    assert transport.connections == 3
+    assert transport.connections == 2
+    assert json.loads((config["state_dir"] / "private-rules.json").read_text(encoding="utf-8")) == {
+        "private_rules": True
+    }
     assert [path for path, _body in transport.calls] == ["/private/check", "/private/check"]
     assert list(remote_client._spool_dir(config).glob("*.json")) == []
 

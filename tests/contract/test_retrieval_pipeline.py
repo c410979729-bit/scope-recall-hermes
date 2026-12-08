@@ -469,7 +469,7 @@ def test_P08_the_recent_channel_reads_the_pending_queue_not_every_consolidation(
             self._conn = conn
 
         def execute(self, sql, params=()):
-            if "JOIN work_items w" in sql:
+            if "FROM work_items w" in sql or "JOIN work_items w" in sql:
                 plans.append(self._conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()[0][3])
             return self._conn.execute(sql, params)
 
@@ -484,7 +484,7 @@ def test_P08_the_recent_channel_reads_the_pending_queue_not_every_consolidation(
         monkeypatch.setattr(tx, "_check", lambda: Planned(check()))
         found = [candidate.ref for candidate in retrieval_storage.RetrievalStorage().recent(tx, context, limit=8)]
     assert found == [waiting.ref]
-    assert plans and plans[0].startswith("SEARCH w USING INDEX work_ready"), plans
+    assert plans and plans[0].startswith("SEARCH w USING INDEX work_type_state"), plans
 
 
 def test_P08_a_candidate_statement_past_the_deadline_is_interrupted(app, monkeypatch):

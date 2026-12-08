@@ -24,6 +24,7 @@ from .worker_entities import defer_held_entity, needs_entity_projection, process
 from .worker_outcomes import (
     budget_left,
     deadline_result,
+    defer_model_pass,
     derivation_changed,
     epoch_changed,
     finalize_work,
@@ -736,8 +737,11 @@ def process_rebuild_projection(
                     storage, clock, context, item, started=started, budget=budget, error_code=defer_code
                 )
                 if defer_code is not None
-                else process_entity_projection(
-                    storage, clock, context, item, model=active_model, started=started, budget=budget
+                else (
+                    defer_model_pass(storage, clock, context, item, active_model, started=started, budget=budget)
+                    or process_entity_projection(
+                        storage, clock, context, item, model=active_model, started=started, budget=budget
+                    )
                 )
             )
     now = clock.utc_now()

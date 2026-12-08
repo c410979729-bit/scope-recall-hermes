@@ -1107,6 +1107,74 @@ def test_worker_skip_projections_avoids_starving_fresh_lexical_work(tmp_path):
         )
     assert states2 == {claim.ref: "pending", ev_ref: "done"}
 
+    # Case 3: exhausted pass_call_limit defers summary_parts once (never spinning max_items),
+    # skips entity model calls, and still completes lexical event-% work in the same pass.
+    from scope_recall.core.summary_storage import close_session, queue_summaries
+
+    judge_calls: list[int] = []
+
+    class ExhaustedPassModel:
+        remaining_calls = 0
+
+        def propose(self, *_args, **_kwargs):
+            raise AssertionError("propose must not run when remaining_calls == 0")
+
+        def judge(self, *_args, **_kwargs):
+            judge_calls.append(1)
+            return "{}"
+
+    with core.storage.write(ctx) as tx:
+        conn = tx._check(write=True)
+        conn.execute("DELETE FROM work_items")
+        close_session(tx, ctx.session_id, now=clock.utc_now())
+        queue_summaries(tx, now=clock.utc_now())
+        summary_row = conn.execute(
+            "SELECT w.subject_ref FROM work_items w JOIN summary_parts p ON p.claim_ref=w.subject_ref "
+            "WHERE w.work_type='rebuild_projection' AND w.state='pending' LIMIT 1"
+        ).fetchone()
+        assert summary_row is not None
+        summary_ref = summary_row["subject_ref"]
+        conn.execute(
+            "UPDATE work_items SET available_at='2026-12-06T11:00:00Z' "
+            "WHERE work_type='rebuild_projection' AND subject_ref=?",
+            (summary_ref,),
+        )
+        conn.execute(
+            "INSERT INTO work_items(work_type,subject_ref,subject_revision,scope_id,state,available_at) "
+            "VALUES('rebuild_projection',?,1,?,'pending','2026-12-06T11:01:00Z')",
+            (claim.ref, scope),
+        )
+        conn.execute(
+            "INSERT INTO work_items(work_type,subject_ref,subject_revision,scope_id,state,available_at) "
+            "VALUES('rebuild_projection',?,1,?,'pending','2026-12-06T11:02:00Z')",
+            (ev_ref, scope),
+        )
+
+    receipt3 = drain_worker(
+        core.storage,
+        clock,
+        ctx,
+        config=WorkerConfig(owner_id="w-pass-cap", max_items=32, summary_capable=True, reflection_capable=True),
+        consolidation=ExhaustedPassModel(),
+        remaining_seconds=10.0,
+    )
+    assert receipt3.processed == 2
+    assert receipt3.deferred == 1
+    assert receipt3.completed == 1
+    assert judge_calls == []
+    with core.storage.read(ctx) as tx:
+        rows3 = {
+            row["subject_ref"]: (row["state"], row["last_error_code"])
+            for row in tx._check()
+            .execute("SELECT subject_ref,state,last_error_code FROM work_items WHERE work_type='rebuild_projection'")
+            .fetchall()
+        }
+    assert rows3 == {
+        summary_ref: ("pending", "pass_call_limit"),
+        claim.ref: ("pending", None),
+        ev_ref: ("done", None),
+    }
+
 
 def _seed_dead_candidate_evidence(conn, seed_ref: str, cand, *, prefix: str, count: int, observed_at: str) -> None:
     seed_row = dict(conn.execute("SELECT * FROM source_events WHERE event_id=?", (seed_ref,)).fetchone())

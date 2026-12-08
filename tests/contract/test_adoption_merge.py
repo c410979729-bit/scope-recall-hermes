@@ -247,7 +247,7 @@ def test_shared_cli_allowance_defers_summary_and_adoption_to_next_pass(app):
 
     def step():
         port = Port()
-        drain_worker(
+        receipt = drain_worker(
             core.storage,
             core.clock,
             ctx,
@@ -256,8 +256,11 @@ def test_shared_cli_allowance_defers_summary_and_adoption_to_next_pass(app):
             remaining_seconds=30,
         )
         assert port.used <= 1
+        return receipt
 
-    step()
+    first_receipt = step()
+    assert first_receipt.processed < 16
+    assert sum(1 for it in first_receipt.items if it.work_type == "rebuild_projection") == 1
     with core.storage.read(ctx) as tx:
         rows = (
             tx._check()

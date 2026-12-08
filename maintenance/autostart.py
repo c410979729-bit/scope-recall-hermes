@@ -670,7 +670,7 @@ def apply(prepared, *, install: bool = False):
 
 
 def _disable_windows(config, control: dict, *, remove: bool) -> dict:
-    if os.name != "nt":
+    if not _windows():
         raise ValueError("autostart_unsupported_platform")
     args = (
         ["/Delete", "/TN", control["task_name"], "/F"]

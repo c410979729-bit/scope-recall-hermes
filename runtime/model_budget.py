@@ -509,7 +509,9 @@ def read_auxiliary_budget_status(path: Path, *, policy: BudgetPolicy | None = No
     if not target.is_file():
         return {"ledger_exists": False, "requests": 0, "charge_micro_usd": 0, "meter_breach": False}
     window = budget_window(policy, time.time_ns() if now_ns is None else now_ns) if policy is not None else None
-    with closing(connect_readonly_sqlite(target, timeout=2.0, row_factory=None)) as db:
+    with closing(
+        connect_readonly_sqlite(target, timeout=2.0, query_only=False, allow_temp=True, row_factory=None)
+    ) as db:
         db.execute("BEGIN")
         prepare_budget_totals(db, policy, readonly=True)
         totals = budget_totals(db, window)

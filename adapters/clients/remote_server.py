@@ -833,9 +833,10 @@ def _build_remote_mcp_server(client: SharedClientConfig) -> Any:
     from .mcp_server import build_server
 
     mcp_server = build_server(client, workspace=None, remote=True)
+    mcp_server._remote = True
 
     def _live_remote_subjects(principal_ref: str | None) -> tuple[str, ...]:
-        live_cfg = mcp_server.config
+        live_cfg = mcp_server.config if hasattr(mcp_server, "_binding_lock") else client
         assert isinstance(live_cfg, SharedClientConfig)
         return owner_subjects(
             live_cfg.to_binding(),

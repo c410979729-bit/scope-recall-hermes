@@ -468,7 +468,6 @@ def test_windows_autostart_domain_user_cleanup_and_missing_task_removal(tmp_path
     (binding.data_directory / "runtime-autostart.json").write_text(
         json.dumps({k: v for k, v in prepared.items() if k != "xml"}), encoding="utf-8"
     )
-    monkeypatch.setattr(autostart.os, "name", "nt")
     monkeypatch.setattr(
         autostart.subprocess,
         "run",

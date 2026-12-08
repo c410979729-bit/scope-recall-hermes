@@ -1798,6 +1798,7 @@ def test_http_worker_arms_saved_socket_on_connection_close_and_enforces_deadline
     class FakeSock:
         def __init__(self) -> None:
             self.timeouts: list[float] = []
+            self._closed = False
 
         def settimeout(self, value: float) -> None:
             self.timeouts.append(value)
@@ -1836,6 +1837,7 @@ def test_http_worker_arms_saved_socket_on_connection_close_and_enforces_deadline
 
         def getresponse(self) -> FakeCloseResponse:
             # Mirror stdlib http.client.HTTPConnection.getresponse() when Connection: close is set.
+            close_sock._closed = True
             self.sock = None
             return close_resp
 

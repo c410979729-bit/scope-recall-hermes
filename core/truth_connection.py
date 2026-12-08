@@ -113,6 +113,7 @@ _READONLY_PRAGMAS = frozenset(
         "collation_list",
         "integrity_check",
         "quick_check",
+        "busy_timeout",
     }
 )
 _VACUUM_ACTION = getattr(sqlite3, "SQLITE_VACUUM", None)
@@ -143,10 +144,12 @@ def _same_database_target(candidate_raw: str, main_path: Path) -> bool:
 
 
 def _make_main_readonly_authorizer(
-    main_path: Path, *, allow_attach_scratch: bool = False
+    main_path: Path, *, allow_attach_scratch: bool = False, allow_temp: bool = False
 ) -> Callable[[int, object, object, str | None, object], int]:
     """Keep ``main`` strictly read-only even when ``query_only=False`` for scratch caches."""
-    writable_dbs = frozenset({"mirror_cache", "temp"}) if allow_attach_scratch else frozenset()
+    writable_dbs = frozenset(
+        (*(("mirror_cache", "temp") if allow_attach_scratch else ()), *(("temp",) if allow_temp else ()))
+    )
 
     def _authorize(action: int, arg1: object, arg2: object, db_name: str | None, _trigger: object) -> int:
         if _VACUUM_ACTION is not None and action == _VACUUM_ACTION:
@@ -702,6 +705,7 @@ def connect_readonly_sqlite(
     readonly_shm: bool = False,
     query_only: bool = True,
     allow_attach_scratch: bool = False,
+    allow_temp: bool = False,
     row_factory: Any = sqlite3.Row,
 ) -> sqlite3.Connection:
     """Open any existing SQLite file read-only across long Windows paths and ``#/%`` filenames."""
@@ -736,7 +740,11 @@ def connect_readonly_sqlite(
         if query_only:
             require_query_only(conn)
         else:
-            conn.set_authorizer(_make_main_readonly_authorizer(db_path, allow_attach_scratch=allow_attach_scratch))
+            conn.set_authorizer(
+                _make_main_readonly_authorizer(
+                    db_path, allow_attach_scratch=allow_attach_scratch, allow_temp=allow_temp
+                )
+            )
         conn.row_factory = row_factory
         return conn
     except BaseException:

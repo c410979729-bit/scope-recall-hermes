@@ -875,7 +875,11 @@ def drain_worker(
         name
         for name, enabled in (("summary", config.summary_capable), ("reflection", config.reflection_capable))
         if not enabled or not has_judge or consolidation_paused
-    ) | (frozenset({"entity"}) if consolidation_paused and consolidation is not None else frozenset())
+    ) | (
+        frozenset({"entity"})
+        if consolidation is not None and (consolidation_paused or getattr(consolidation, "remaining_calls", None) == 0)
+        else frozenset()
+    )
     processors: dict[str, Any] = {
         "embed": partial(process_embed, embed=embed),
         "evaluate_candidate": partial(process_candidate_evaluation, evaluator=candidate),
@@ -940,11 +944,12 @@ def drain_worker(
             error_code,
             has_evaluator=candidate is not None,
         )
-        if "consolidate" in state.paused or (
-            _port_refused(disposition, error_code)
-            and item.work_type in {"consolidate", "rebuild_projection", "evaluate_candidate"}
-        ):
+        if getattr(consolidation, "remaining_calls", None) == 0:
+            state.skip_projections = state.skip_projections | {"entity"}
+        if "consolidate" in state.paused:
             consolidation_paused = True
+            state.skip_projections = state.skip_projections | {"summary", "reflection", "entity"}
+        elif error_code == "pass_call_limit" and item.work_type == "rebuild_projection":
             state.skip_projections = state.skip_projections | {"summary", "reflection", "entity"}
         state.allowed = allowed
         if budget_left(started, clock, budget) <= 0:

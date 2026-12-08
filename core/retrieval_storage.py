@@ -1238,17 +1238,17 @@ class RetrievalStorage(RetrievalHydration):
         excluded = set(context.current_source_refs)
         entry_filter = " AND e.entry_id=?" if trusted.entry_id is not None else ""
         entry_params = (trusted.entry_id,) if trusted.entry_id is not None else ()
-        # From the queue's pending rows (``work_ready``), never from every consolidation ever made: done items are kept,
-        # and with no planner statistics SQLite would read all of them by their work type (3,070 on a shared store,
-        # growing with every consolidation) or, with one scope, every event of it.  ``+`` keeps those filters from
-        # choosing an index; the rows are the same.
+        # Seek only pending/leased consolidate rows via ``work_type_state(work_type, state)``: done items are kept,
+        # and with no planner statistics SQLite would otherwise read every consolidation ever made or, with one scope,
+        # every event of it.  ``+`` on ``e.scope_id`` keeps the scope filter from picking a scope scan; ``CROSS JOIN``
+        # anchors the join order on ``work_items``.
         rows = (
             tx._check()
             .execute(
                 f"""SELECT e.event_id,e.source_revision,e.content,e.recorded_at
                 FROM work_items w CROSS JOIN source_events e
                 ON w.subject_ref=e.event_id AND w.subject_revision=e.source_revision
-                WHERE +w.work_type='consolidate' AND w.state IN ('pending','leased')
+                WHERE w.work_type='consolidate' AND w.state IN ('pending','leased')
                   AND e.session_id=?{entry_filter} AND +e.scope_id IN ({_marks(scopes)})
                   AND (e.project_id IS NULL OR e.project_id=?)
                   AND (e.branch_id IS NULL OR e.branch_id=?)

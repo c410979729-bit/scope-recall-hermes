@@ -400,7 +400,17 @@ def _arm(connection: http.client.HTTPConnection, deadline: float, *, sock=None) 
         raise _Failure("timeout")
     active = connection.sock if connection.sock is not None else sock
     if active is not None:
-        active.settimeout(remaining)
+        fileno = getattr(active, "fileno", None)
+        if fileno is None:
+            if not getattr(active, "_real_closed", False):
+                active.settimeout(remaining)
+        else:
+            try:
+                fd = fileno()
+            except (OSError, ValueError):
+                fd = -1
+            if fd != -1:
+                active.settimeout(remaining)
     return remaining
 
 
@@ -459,7 +469,8 @@ def _request(raw: bytes, connections: dict | None = None, *, progress=None) -> b
             raise _Failure("http_redirect")
         total = 0
         read_chunk = getattr(response, "read1", None) or response.read
-        while True:
+        isclosed = getattr(response, "isclosed", None)
+        while not (isclosed is not None and isclosed()):
             _arm(connection, deadline, sock=sock)
             # HTTPResponse.read1() preserves Content-Length/chunked framing and
             # keep-alive state while returning after each underlying read so

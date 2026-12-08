@@ -389,7 +389,7 @@ class CodexMCPServer:
 
     def _live_binding(self) -> tuple[CodexInstallationConfig | SharedClientConfig, CodexRuntimeAudience]:
         """Re-read a shared entry's grants on disk change so revocations, scope edits and detaches apply immediately."""
-        if not isinstance(self.config, SharedClientConfig):
+        if not isinstance(self.config, SharedClientConfig) or not hasattr(self, "_binding_lock"):
             return self.config, self.audience
         with self._binding_lock:
             current_stamp = self._live_stamp(self.config)
@@ -426,7 +426,7 @@ class CodexMCPServer:
             return fresh, audience
 
     def _subject_resolver_for(self, config: CodexInstallationConfig | SharedClientConfig):
-        if not isinstance(config, SharedClientConfig):
+        if not isinstance(config, SharedClientConfig) or not hasattr(self, "_binding_lock"):
             return self.context.subject_resolver
         current_resolver = self.context.subject_resolver
         use_current_owner = self._remote or (
