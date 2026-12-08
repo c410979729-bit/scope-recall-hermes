@@ -284,9 +284,13 @@ def _repeated_tool_output(tx, scope_id, text, source_ref, source_revision) -> bo
     return (
         tx._check()
         .execute(
-            """SELECT 1 FROM source_events WHERE scope_id=? AND role='tool' AND content_sha256=? AND read_blocked=0
-           AND COALESCE(json_extract(extra_json,'$._scope_recall_admission.disposition'),'')!='source_only'
-           AND NOT(event_id IS ? AND source_revision IS ?) LIMIT 1""",
+            """SELECT 1 FROM source_events f
+           WHERE f.scope_id=? AND f.role='tool' AND f.content_sha256=? AND f.read_blocked=0
+           AND COALESCE(json_extract(f.extra_json,'$._scope_recall_admission.disposition'),'')!='source_only'
+           AND NOT EXISTS (
+               SELECT 1 FROM expired_vectors x WHERE x.source_ref=f.event_id AND x.source_revision=f.source_revision
+           )
+           AND NOT(f.event_id IS ? AND f.source_revision IS ?) LIMIT 1""",
             (scope_id, digest, source_ref, source_revision),
         )
         .fetchone()

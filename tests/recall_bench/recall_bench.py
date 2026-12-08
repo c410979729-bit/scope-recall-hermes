@@ -530,6 +530,10 @@ class BenchStore:
             cursor = page.next_cursor
 
     def close(self) -> None:
+        self.core.recall_diagnostics.close()
+        storage_close = getattr(self.core.storage, "close", None)
+        if callable(storage_close):
+            storage_close()
         self.companion.close()
 
 

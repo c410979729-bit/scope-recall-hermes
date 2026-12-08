@@ -105,6 +105,7 @@ FRESH_CONVERSATION_ORIGINS = frozenset({"human_direct", "tool_observation"})
 FRESH_LANE_ORIGINS = {
     "consolidate": FRESH_CONVERSATION_ORIGINS,
     "embed": FRESH_CONVERSATION_ORIGINS | {"assistant_visible"},
+    "rebuild_projection": FRESH_CONVERSATION_ORIGINS,
 }
 #: Recently available rows one lane claim examines, newest first.  The bound
 #: keeps the query off the backlog: a reverse range scan of ``work_ready``, one
@@ -370,6 +371,7 @@ class WorkItems(EmbeddingQueue):
         limit: int = 1,
         allowed_work_types: frozenset[str] = ALLOWED_WORK_TYPES,
         fresh_lane: bool = False,
+        skip_projections: frozenset[str] = frozenset(),
     ) -> tuple[LeasedWork, ...]:
         """Lease ready work: purge first, candidate evaluation last until it has waited
         ``EVALUATION_AGING_SECONDS``, FIFO by availability within each.
@@ -396,9 +398,31 @@ class WorkItems(EmbeddingQueue):
         visible, params = self._visible_filter()
         kinds = sorted(allowed_work_types)
         self.release_stale(now)
+        skip_sql = ""
+        if "summary" in skip_projections:
+            skip_sql += (
+                " AND NOT (work_type='rebuild_projection' AND EXISTS("
+                "SELECT 1 FROM summary_parts sp "
+                "WHERE sp.claim_ref=work_items.subject_ref AND sp.claim_revision=work_items.subject_revision))"
+            )
+        if "reflection" in skip_projections:
+            skip_sql += (
+                " AND NOT (work_type='rebuild_projection' AND EXISTS("
+                "SELECT 1 FROM reflection_groups rg "
+                "WHERE rg.job_ref=work_items.subject_ref AND rg.job_revision=work_items.subject_revision))"
+            )
+        if "entity" in skip_projections:
+            skip_sql += (
+                " AND NOT (work_type='rebuild_projection' AND subject_ref LIKE 'claim-%' AND EXISTS("
+                "SELECT 1 FROM claims c JOIN claim_versions v "
+                "ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
+                "WHERE c.claim_id=work_items.subject_ref AND v.revision=work_items.subject_revision "
+                "AND c.kind IN ('fact','preference','constraint','decision','intention') "
+                "AND v.state='active' AND v.entity_resolved=0))"
+            )
         rows = conn.execute(
             f"""SELECT work_id,work_type FROM work_items
-                WHERE state='pending' AND available_at<=? AND {visible} AND work_type IN ({_marks(kinds)})
+                WHERE state='pending' AND available_at<=? AND {visible} AND work_type IN ({_marks(kinds)}){skip_sql}
                 ORDER BY {_AGED_CLAIM_ORDER}, available_at, work_id LIMIT ?""",
             (now, *params, *kinds, _after(now, -EVALUATION_AGING_SECONDS), limit),
         ).fetchall()
@@ -948,7 +972,7 @@ class WorkItems(EmbeddingQueue):
         # Validate the timestamp through the strict UTC parser before any row
         # is changed.  The worker's clock remains the authority.
         _parse_time(now)
-        current_epoch = self._tx.status().memory_epoch
+        current_epoch = self._tx.memory_epoch()
         results = []
         for work_id in work_ids:
             row = conn.execute("SELECT * FROM work_items WHERE work_id=?", (work_id,)).fetchone()
@@ -960,7 +984,7 @@ class WorkItems(EmbeddingQueue):
         # deletion/update cannot commit between the eligibility check and the
         # requeue commit; a later worker fence still handles a post-commit
         # epoch change conservatively.
-        if expected_memory_epoch is not None and self._tx.status().memory_epoch != expected_memory_epoch:
+        if expected_memory_epoch is not None and self._tx.memory_epoch() != expected_memory_epoch:
             raise ContractError("VERSION_CONFLICT", "memory_epoch")
         return tuple(results)
 
@@ -978,7 +1002,7 @@ class WorkItems(EmbeddingQueue):
         if expected_memory_epoch is not None:
             if type(expected_memory_epoch) is not int or expected_memory_epoch < 0:
                 raise ContractError("INPUT_INVALID", "memory_epoch")
-            if self._tx.status().memory_epoch != expected_memory_epoch:
+            if self._tx.memory_epoch() != expected_memory_epoch:
                 raise ContractError("VERSION_CONFLICT", "memory_epoch")
 
     def _operator_retry_rejection(self, row, operation_id: str, current_epoch: int) -> tuple[str, str, str] | None:

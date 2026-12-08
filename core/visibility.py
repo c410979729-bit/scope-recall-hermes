@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 
 from ..contracts import ContractError
+from . import lineage, private
 from .claims import select_effective
 from .delete_storage import retraction_after
 from .injection_guard import blocked_refs
@@ -164,7 +165,30 @@ def epoch_retracted(tx, context, epoch: int) -> bool:
     release.  Only a deletion or suppression in the reader's scopes withdraws; any other change is
     caught by each object's own fresh load, which follows in the same transaction.
     """
-    return tx.status().memory_epoch != epoch and retraction_after(tx._check(), context.allowed_scope_ids, epoch)
+    return tx.memory_epoch() != epoch and retraction_after(tx._check(), context.allowed_scope_ids, epoch)
+
+
+def object_private_blocked(tx, intervals, kind: str, item) -> bool:
+    """Whether an active full-private interval covers a stored object or its evidence."""
+    if not intervals:
+        return False
+    if private.source_blocked(intervals, None):
+        return True
+    if kind == "event":
+        return private.source_blocked(intervals, item)
+    if kind in {"claim", "procedure"}:
+        return private.claim_blocked(tx, intervals, item)
+    rows = (
+        tx._check()
+        .execute(
+            f"""SELECT e.session_id,e.project_root,e.extra_json FROM evidence_links l
+           JOIN source_events e ON e.event_id=l.source_ref AND e.source_revision=l.source_revision
+           WHERE l.object_kind=? AND l.object_ref=? AND l.object_revision{lineage.revision_bound(kind)}?""",
+            (kind, item.ref, item.revision),
+        )
+        .fetchall()
+    )
+    return any(private.source_blocked(intervals, row) for row in rows)
 
 
 def release_objects(
@@ -200,6 +224,7 @@ def release_objects(
     with storage.read(context) as tx:
         if epoch_retracted(tx, context, expected_epoch):
             raise ContractError("VERSION_CONFLICT", "memory_epoch")
+        intervals = () if owner_authority is not None else private.active_intervals(tx, clock.utc_now())
         result = []
         for ref in refs:
             if not allowed(tx, ref.kind, ref.ref, automatic=automatic):
@@ -207,6 +232,8 @@ def release_objects(
             load = _RELEASE.get(ref.kind, _released_versioned)
             item = load(tx, clock, ref, automatic=automatic, history=history, owner_review=owner_review)
             if item is None or (automatic and item.suppressed):
+                raise ContractError("SOURCE_MISSING")
+            if intervals and object_private_blocked(tx, intervals, ref.kind, item):
                 raise ContractError("SOURCE_MISSING")
             result.append(item)
         return tuple(result)

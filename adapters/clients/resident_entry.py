@@ -22,6 +22,7 @@ from pathlib import Path
 
 from ... import _version
 from ..._version import __version__
+from ...core.backup_primitives import atomic_write
 from ...core.file_lock import advisory_file_lock
 from ...host_registry import RESIDENT_HOSTS
 from ...runtime.running_code import version_on_disk
@@ -118,15 +119,44 @@ def main(argv: list[str] | None = None) -> int:
         return 0  # another resident server of this entry and client runs
 
 
+def _build_credential_loader(config, env_file: Path) -> Callable[[], dict[str, str]]:
+    """Build a resilient credential loader isolating per-entry runtime-config read failures."""
+
+    def load_credentials() -> dict[str, str]:
+        merged: dict[str, str] = {}
+        primary_ok = False
+        try:
+            merged.update(host_process_credential_environment(config.runtime_config_path, env_file))
+            primary_ok = True
+        except (OSError, ValueError):
+            pass
+        if config.to_binding().installation_kind == "shared":
+            from .store_service import resident_entries
+
+            seen = {config.runtime_config_path.resolve()}
+            for entry_config, _stamp in resident_entries(config.to_binding()):
+                try:
+                    rc_path = entry_config.runtime_config_path.resolve()
+                except OSError:
+                    continue
+                if rc_path in seen:
+                    continue
+                seen.add(rc_path)
+                try:
+                    merged.update(host_process_credential_environment(rc_path, env_file))
+                    primary_ok = True
+                except (OSError, ValueError):
+                    continue
+        if not primary_ok:
+            raise ValueError("credential_config_unreadable")
+        return merged
+
+    return load_credentials
+
+
 def _serve_until_idle(home: Path, host: str, env_file: Path | None, idle: float, *, configured: bool) -> int:
     config = load_resident_target(home, host)
-    credentials: Callable[[], dict[str, str]] | None = None
-    if env_file is not None:
-
-        def load_credentials() -> dict[str, str]:
-            return host_process_credential_environment(config.runtime_config_path, env_file)
-
-        credentials = load_credentials
+    credentials = _build_credential_loader(config, env_file) if env_file is not None else None
 
     endpoint = serve(
         home,
@@ -182,10 +212,8 @@ def _keep_record(path: Path, host: str) -> None:
     from ...runtime.process_probe import probe_process
 
     record = {"host": host, "pid": os.getpid(), "start": probe_process(os.getpid()).start_token, "version": __version__}
-    pending = path.with_name(path.name + ".tmp")
     try:
-        pending.write_text(json.dumps(record), encoding="utf-8")
-        os.replace(pending, path)
+        atomic_write(path, json.dumps(record).encode("utf-8"))
     except OSError:
         pass  # its name says the same, until a hook removes that
 

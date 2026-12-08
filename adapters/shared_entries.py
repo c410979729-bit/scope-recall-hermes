@@ -225,6 +225,10 @@ def _entry_view(store: Path, payload: dict[str, Any], record: Mapping[str, Any])
     fields = {name: check(record.get(name)) for name, check in REQUIRED_FIELDS}
     if HOSTS[record["host"]].integration == "mcp" and any(row["writable_scope_ids"] for row in fields["audiences"]):
         raise HermesIdentityError("a read-only MCP entry cannot hold writable scopes")
+    raw_pin = record.get("local_account_id")
+    checked_pin = account_pin(raw_pin)
+    if raw_pin is not None and checked_pin is None:
+        raise HermesIdentityError("shared store entry local_account_id is malformed")
     manifest = InstallationManifest(
         schema_version=SCHEMA_VERSION,
         installation_id=payload["installation_id"],
@@ -236,7 +240,7 @@ def _entry_view(store: Path, payload: dict[str, Any], record: Mapping[str, Any])
         entry_id=_entry_id(record.get("entry_id")),
         entry_name=_display_name(record.get("display_name")),
         entry_host=record["host"],
-        local_account_id=account_pin(record.get("local_account_id")),
+        local_account_id=checked_pin,
         agent_identity=bounded_text(record["agent_identity"], field="agent_identity")
         if "agent_identity" in record
         else None,
@@ -422,8 +426,14 @@ def attach_shared_entry(
 
 
 def may_inspect_entry_home(entry: dict) -> bool:
-    """A client must belong to this OS account before its recorded home can be inspected."""
-    return entry["host"] not in CLIENT_HOSTS or local_account_matches(entry.get("local_account_id"))
+    """A client (or account-pinned Hermes entry) must belong to this OS account before its home can be inspected."""
+    host = entry.get("host")
+    if host == "hermes":
+        pinned = entry.get("local_account_id")
+        return True if pinned is None else local_account_matches(pinned)
+    if host in CLIENT_HOSTS:
+        return local_account_matches(entry.get("local_account_id"))
+    return False
 
 
 def check_attachment_target(store: Path, payload: dict[str, Any], *, home: Path, entry_id: str, host: str) -> None:

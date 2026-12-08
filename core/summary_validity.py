@@ -27,7 +27,12 @@ def is_conversation_summary(version):
 def group_members(tx, group):
     """Return a bounded, ordered manifest of current conversation source versions."""
     task = group["kind"] == "task"
-    join = "JOIN episode_events ee ON ee.source_ref=s.event_id AND ee.source_revision=s.source_revision" if task else ""
+    source_from = (
+        "episode_events ee CROSS JOIN source_events s "
+        "ON s.event_id=ee.source_ref AND s.source_revision=ee.source_revision"
+        if task
+        else "source_events s"
+    )
     roles = "('user','assistant','tool')" if task else "('user','assistant')"
     origins = "'human_direct','assistant_visible','tool_observation'" if task else "'human_direct','assistant_visible'"
     target = "ee.episode_id=? AND s.entry_id=?" if task else "s.session_id=? AND s.entry_id=?"
@@ -38,14 +43,14 @@ def group_members(tx, group):
             f"""SELECT s.event_id AS ref,s.source_revision AS revision,s.content_sha256 AS digest,
              length(s.content) AS total,s.role,s.entry_id,s.session_id,s.occurred_at,s.recorded_at,
              s.read_blocked,s.suppressed
-          FROM source_events s {join} WHERE {target} AND s.scope_id=?
+          FROM {source_from} WHERE {target} AND s.scope_id=?
           AND s.project_id IS ? AND s.branch_id IS ? AND s.role IN {roles}
           AND (s.origin IN ({origins}) OR (s.origin='imported'
                AND s.import_provenance_sha256 IS NOT NULL
                AND s.source_original_origin IN ({origins})))
           AND NOT EXISTS(SELECT 1 FROM source_events n WHERE n.source_group_key=s.source_group_key
               AND n.source_revision>s.source_revision)
-          ORDER BY s.occurred_at,s.event_id,s.source_revision LIMIT 2049""",
+          ORDER BY +s.occurred_at,s.event_id,s.source_revision LIMIT 2049""",
             (*params, group["scope_id"], group["project_id"], group["branch_id"]),
         )
     ]

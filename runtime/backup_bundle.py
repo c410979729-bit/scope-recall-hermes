@@ -9,6 +9,7 @@ and a cryptographic manifest covering all files.
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -323,11 +324,33 @@ def _write_archive(stage_dir: Path, output_path: Path, manifest_content: dict[st
         if not os.path.samestat(owned, temporary.lstat()):
             raise BackupBundleError("owned temporary archive was replaced")
         # A same-directory hard link publishes the complete file atomically and
-        # refuses a concurrent output. No cross-volume copy or replace is used.
+        # refuses a concurrent output. Filesystems without hard links (exFAT, FAT32,
+        # some SMB shares) fall back to an exclusive O_CREAT|O_EXCL copy.
         try:
             os.link(temporary, output_path, follow_symlinks=False)
         except FileExistsError as exc:
             raise BackupBundleError("refusing to overwrite existing bundle") from exc
+        except OSError as exc:
+            unsupported = exc.errno in {
+                errno.EXDEV,
+                errno.EPERM,
+                errno.EOPNOTSUPP,
+                errno.ENOSYS,
+            } or getattr(exc, "winerror", None) in {1, 50}
+            if not unsupported:
+                raise
+            try:
+                fd = os.open(output_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+            except FileExistsError as exists_exc:
+                raise BackupBundleError("refusing to overwrite existing bundle") from exists_exc
+            try:
+                with os.fdopen(fd, "wb") as dst, temporary.open("rb") as src:
+                    copy_stream(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+            except BaseException:
+                output_path.unlink(missing_ok=True)
+                raise
     finally:
         if temporary.exists() and os.path.samestat(owned, temporary.lstat()):
             temporary.unlink()
@@ -535,7 +558,9 @@ def _quick_check_database(archive: zipfile.ZipFile, manifest: dict[str, Any]) ->
         target = Path(raw) / "database.sqlite3"
         with archive.open(info) as source, target.open("wb") as output:
             copy_stream(source, output)
-        with closing(sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)) as conn:
+        from ..core.truth_connection import connect_readonly_sqlite
+
+        with closing(connect_readonly_sqlite(target, row_factory=None)) as conn:
             quick = str(conn.execute("PRAGMA quick_check").fetchone()[0])
             if quick.lower() != "ok":
                 raise BackupBundleError(f"database quick_check failed: {quick}")

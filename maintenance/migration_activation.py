@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sqlite3
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Mapping
@@ -27,7 +26,7 @@ from scope_recall.adapters.hermes.installation import (
     write_installation_manifest,
 )
 from scope_recall.contracts import InstanceBinding
-from scope_recall.core.truth_connection import connect_truth_database
+from scope_recall.core.truth_connection import connect_readonly_sqlite, connect_truth_database
 from scope_recall.core.writer_lease import TruthWriterBusyError
 
 from .backup import safe_path
@@ -137,7 +136,7 @@ def existing_target_scopes(path: Path) -> frozenset[str] | None:
     db = path / "memory.sqlite3"
     if not db.exists():
         return None
-    conn = sqlite3.connect(f"file:{db.resolve().as_posix()}?mode=ro", uri=True)
+    conn = connect_readonly_sqlite(db)
     try:
         return frozenset(str(row[0]) for row in conn.execute("SELECT scope_id FROM instance_scopes"))
     finally:

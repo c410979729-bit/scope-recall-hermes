@@ -100,7 +100,7 @@ def read_trace(storage, clock, context, request, *, seconds: float = 5.0) -> dic
     frozen = SimpleNamespace(utc_now=lambda: now)
     now = clock.utc_now()
     with bounded.read(context) as tx:
-        epoch = tx.status().memory_epoch
+        epoch = tx.memory_epoch()
     result = dict(
         protocol_version="1.1",
         request_id=body["request_id"],
@@ -195,7 +195,7 @@ def read_trace(storage, clock, context, request, *, seconds: float = 5.0) -> dic
     # Each step is already released by entity. A final epoch fence rejects a
     # deletion/revision racing any earlier hop; stale prefixes are never sent.
     with storage.read(context, remaining_seconds=max(0.001, deadline - time.monotonic())) as tx:
-        if tx.status().memory_epoch != epoch:
+        if tx.memory_epoch() != epoch:
             return _unavailable(result, "memory_changed")
     result["visited_nodes"] = len(cache)
     return _bounded_result(result, candidates, gaps, body)

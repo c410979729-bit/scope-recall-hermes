@@ -64,21 +64,82 @@ def event_times(body: dict[str, Any], observed_at: str | None, host: str | None 
     return list(dict.fromkeys(moments))
 
 
+_FRESH_PROMPT_CLOCK_WINDOW_SECONDS = 60.0
+_FRESH_RECORD_CLOCK_WINDOW_SECONDS = 300.0
+
+
+def _parse_utc(value: object) -> datetime | None:
+    if type(value) is not str:
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return None
+    return moment.astimezone(UTC)
+
+
+def _valid_clock_anchor(clock: object) -> datetime | None:
+    """Return the calibration client_at timestamp when clock carries a complete round-trip triple."""
+    if not isinstance(clock, dict):
+        return None
+    sent = _parse_utc(clock.get("client_at"))
+    server = _parse_utc(clock.get("server_at"))
+    received = _parse_utc(clock.get("received_at"))
+    if sent is None or server is None or received is None or received < sent:
+        return None
+    return sent
+
+
+def _fresh_clock_for(
+    moment: object, body: dict[str, Any], envelope_clock: dict[str, Any] | None, max_delta: float
+) -> dict[str, Any] | None:
+    """Allow freshly observed live turn timestamps within max_delta of calibration to inherit envelope_clock."""
+    if body.get("fresh_observation") is not True:
+        return None
+    anchor = _valid_clock_anchor(envelope_clock)
+    parsed = _parse_utc(moment)
+    if anchor is None or parsed is None:
+        return None
+    if abs((anchor - parsed).total_seconds()) > max_delta:
+        return None
+    return envelope_clock
+
+
 def private_metadata(body: dict[str, Any], times: list | None = None, *, host: str | None = None) -> dict[str, Any]:
     """Bind each event to its original clock; ambiguous duplicates stay uncalibrated."""
     payload = _payload(body)
     moments = event_times(body, body.get("observed_at"), host) if times is None else times
-    clocks = {body.get("observed_at"): body.get("clock")}
+    envelope_clock = body.get("clock") if isinstance(body.get("clock"), dict) else None
+    clocks: dict[Any, Any] = {body.get("observed_at"): envelope_clock}
 
     def remember(moment, clock):
+        if moment is None:
+            return
         clocks[moment] = clock if moment not in clocks or clocks[moment] == clock else None
 
     if payload.get("hook_event_name") == "PrivateCheck":
         supplied = payload.get("clocks") or [None] * len(payload.get("times") or [])
         for moment, clock in zip(payload.get("times") or [], supplied, strict=True):
-            remember(moment, body.get("clock") if payload.get("fresh_observation") is True else clock)
+            remember(moment, envelope_clock if payload.get("fresh_observation") is True else clock)
+    if (
+        host == "antigravity"
+        and payload.get("hook_event_name") == "UserPromptSubmit"
+        and payload.get("prompt")
+        and isinstance(payload.get("occurred_at"), str)
+    ):
+        remember(
+            payload["occurred_at"],
+            _fresh_clock_for(payload["occurred_at"], body, envelope_clock, _FRESH_PROMPT_CLOCK_WINDOW_SECONDS),
+        )
     for moment, clock in _record_clocks(body):
-        remember(moment, clock)
+        resolved = (
+            clock
+            if isinstance(clock, dict)
+            else _fresh_clock_for(moment, body, envelope_clock, _FRESH_RECORD_CLOCK_WINDOW_SECONDS)
+        )
+        remember(moment, resolved)
     return dict(
         session_id=payload.get("session_id"),
         project=payload.get("cwd"),

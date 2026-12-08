@@ -848,7 +848,7 @@ def accept_claim_proposals(
         items = []
         for proposal in result["claim_proposals"]:
             items.extend(apply_claim_frames(tx, proposal, scope_id, clock.utc_now()))
-        epoch = tx.status().memory_epoch
+        epoch = tx.memory_epoch()
     return MutationReceipt(tuple(items), epoch)
 
 
@@ -1176,7 +1176,7 @@ def revise(
                 row["memory_epoch"],
             )
         item = _revise_in_transaction(tx, clock, request)
-        epoch = tx.status().memory_epoch
+        epoch = tx.memory_epoch()
         if receipts is not None:
             receipts.record(item, epoch)
     return MutationReceipt((item,), epoch)

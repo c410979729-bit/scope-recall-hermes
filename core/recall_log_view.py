@@ -142,8 +142,8 @@ def _pair(ref):
     return name, int(revision)
 
 
-def visible_record(core, context, record, *, owner=False):
-    """Filter metadata by recorded scope and recheck each reference in one fresh read."""
+def _visible_record_in_tx(tx, reader, core, context, record, *, owner=False):
+    """Filter metadata by recorded scope and recheck each reference using an already-open read transaction."""
     if record["installation_id"] != context.binding.installation_id:
         return None
     if not set(record.get("scope_ids", ())) <= context.allowed_scope_ids:
@@ -169,19 +169,17 @@ def visible_record(core, context, record, *, owner=False):
         scoped,
         background_without_evidence=False,
     )
-    reader = RetrievalStorage(clock=core.clock)
-    with core.storage.read(scoped) as tx:
-        if not owner and private.recall_state(tx, scoped, search.now)[0] is not None:
-            raise ContractError("ACCESS_DENIED", "private_mode")
-        items = [_reference(tx, reader, search, item) for item in record.get("items", ())]
-        # Captured query references are just as private and deletable as recalled items.
-        refs = []
-        for ref in record.get("query", {}).get("refs", ()):
-            name, revision = _pair(ref)
-            if _reference(
-                tx, reader, search, dict(kind="event", ref=name, revision=revision, reason="current_prompt")
-            ).get("ref"):
-                refs.append(ref)
+    if not owner and private.recall_state(tx, scoped, search.now)[0] is not None:
+        raise ContractError("ACCESS_DENIED", "private_mode")
+    items = [_reference(tx, reader, search, item) for item in record.get("items", ())]
+    # Captured query references are just as private and deletable as recalled items.
+    refs = []
+    for ref in record.get("query", {}).get("refs", ()):
+        name, revision = _pair(ref)
+        if _reference(tx, reader, search, dict(kind="event", ref=name, revision=revision, reason="current_prompt")).get(
+            "ref"
+        ):
+            refs.append(ref)
     capture = dict(record.get("capture", {}), refs=refs)
     if isinstance(gatekeeper := record.get("gatekeeper"), dict):
         # Older records stored candidate scores and reasons in the summary too.
@@ -198,7 +196,30 @@ def visible_record(core, context, record, *, owner=False):
     )
 
 
-def history(core, context, *, session=None, request_id=None, entry_id=None, before=None, limit=30):
+def visible_record(core, context, record, *, owner=False):
+    """Filter metadata by recorded scope and recheck each reference in one fresh read."""
+    if record["installation_id"] != context.binding.installation_id:
+        return None
+    if not set(record.get("scope_ids", ())) <= context.allowed_scope_ids:
+        return None
+    if not owner and (
+        record["session_id"] != context.session_id
+        or record.get("entry_id") != (context.entry_id or context.binding.agent_id)
+        or record.get("project_id") != context.project_id
+        or record.get("branch_id") != context.branch_id
+    ):
+        return None
+    scoped = (
+        replace(context, project_id=record.get("project_id"), branch_id=record.get("branch_id")) if owner else context
+    )
+    reader = RetrievalStorage(clock=core.clock)
+    with core.storage.read(scoped) as tx:
+        return _visible_record_in_tx(tx, reader, core, context, record, owner=owner)
+
+
+def history(
+    core, context, *, session=None, request_id=None, entry_id=None, before=None, limit=30, read_only: bool = False
+):
     """Owner-authorized bounded pagination, newest first, without returning stored bodies."""
     if (
         type(limit) is not int
@@ -209,8 +230,9 @@ def history(core, context, *, session=None, request_id=None, entry_id=None, befo
     for value in (session, request_id, entry_id):
         if value is not None and (type(value) is not str or not 1 <= len(value) <= 240):
             raise ContractError("INPUT_INVALID", "session_or_request")
-    core.recall_diagnostics.expire(core.clock.utc_now())
-    core.recall_diagnostics.flush()
+    if not read_only:
+        core.recall_diagnostics.expire(core.clock.utc_now())
+        core.recall_diagnostics.flush()
     rows = core.recall_diagnostics.store.list(
         installation_id=context.binding.installation_id,
         session_id=session,
@@ -220,5 +242,20 @@ def history(core, context, *, session=None, request_id=None, entry_id=None, befo
         limit=limit + 1,
         now=core.clock.utc_now(),
     )
-    items = [view for row in rows[:limit] if (view := visible_record(core, context, row, owner=True)) is not None]
+    page = rows[:limit]
+    if not page:
+        return dict(items=[], next_before=None)
+    reader = RetrievalStorage(clock=core.clock)
+    grouped: dict[tuple[str | None, str | None], list[tuple[int, dict]]] = {}
+    for index, row in enumerate(page):
+        grouped.setdefault((row.get("project_id"), row.get("branch_id")), []).append((index, row))
+    resolved: dict[int, dict] = {}
+    for (proj_id, branch_id), entries in grouped.items():
+        scoped = replace(context, project_id=proj_id, branch_id=branch_id)
+        with core.storage.read(scoped) as tx:
+            for index, row in entries:
+                view = _visible_record_in_tx(tx, reader, core, context, row, owner=True)
+                if view is not None:
+                    resolved[index] = view
+    items = [resolved[index] for index in range(len(page)) if index in resolved]
     return dict(items=items, next_before=rows[limit - 1]["sequence"] if len(rows) > limit else None)

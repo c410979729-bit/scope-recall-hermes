@@ -18,6 +18,7 @@ from pathlib import Path
 from scope_recall.contracts import ContractError, TrustedContext
 from scope_recall.core.file_lock import advisory_file_lock
 from scope_recall.core.storage import SQLiteStorage
+from scope_recall.core.truth_connection import connect_readonly_sqlite
 
 from .backup import atomic_json as _write
 from .backup import backup_sqlite, safe_path, sha256
@@ -215,12 +216,12 @@ def run_upgrade(job, *, source_quiesced=False, legacy_reader_contract=None) -> d
                     kwargs["legacy_memory_reader_contract"] = legacy_reader_contract
 
                 with closing(
-                    sqlite3.connect(
-                        (root / "source.sqlite3").as_uri() + "?mode=ro&immutable=1",
-                        uri=True,
+                    connect_readonly_sqlite(
+                        root / "source.sqlite3",
+                        immutable=True,
+                        row_factory=sqlite3.Row,
                     )
                 ) as conn:
-                    conn.row_factory = sqlite3.Row
                     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                     if "shared_bridge_outbox" in tables:
                         archive = build_completed_bridge_archive(conn)
@@ -271,8 +272,7 @@ def _verify_upgrade(job) -> dict:
     context = TrustedContext(binding, "upgrade:" + value["operation_id"], binding.scope_ids, "host_generated")
     with SQLiteStorage(binding).read(context) as tx:
         status = tx.status()
-    with closing(sqlite3.connect((binding.data_directory / "memory.sqlite3").as_uri() + "?mode=ro", uri=True)) as conn:
-        conn.execute("PRAGMA query_only=ON")
+    with closing(connect_readonly_sqlite(binding.data_directory / "memory.sqlite3", row_factory=None)) as conn:
         if (
             conn.execute("PRAGMA quick_check").fetchone()[0] != "ok"
             or conn.execute("PRAGMA foreign_key_check").fetchone()

@@ -231,31 +231,25 @@ def profile_subject_filter(context: TrustedContext) -> tuple[str, tuple]:
 def _matched_profile_rows(
     conn,
     eligible: list[tuple],
-    common_sql: str,
-    common_params: tuple,
     terms: tuple[str, ...],
     context: SearchContext,
 ) -> list[tuple]:
     """Rank eligible profile claims by distinct query-term hits across supporting sources."""
     scopes = tuple(sorted(context.trusted_context.allowed_scope_ids))
-    if len(eligible) <= 150:
-        id_placeholders = ",".join("?" for _ in eligible)
-        profile_cte = (
-            "profile AS MATERIALIZED ("
-            "SELECT c.claim_id,c.current_revision,c.pinned,c.importance,v.recorded_from "
-            "FROM claims c CROSS JOIN claim_versions v "
-            "ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
-            f"WHERE c.claim_id IN ({id_placeholders}))"
-        )
-        head_params = tuple(r[0] for r in eligible)
-    else:
-        profile_cte = (
-            "profile AS MATERIALIZED ("
-            f"SELECT c.claim_id,c.current_revision,c.pinned,c.importance,c.recorded_from {common_sql})"
-        )
-        head_params = common_params
+    # Reuse already-materialized eligible heads directly instead of rescanning claims/claim_versions.
+    profile_rows = json.dumps(
+        [[row[0], row[1], row[3], row[4], row[6]] for row in eligible],
+        ensure_ascii=False,
+    )
     return conn.execute(
-        f"""WITH {profile_cte}, links AS MATERIALIZED (
+        f"""WITH profile AS MATERIALIZED (
+          SELECT json_extract(value,'$[0]') AS claim_id,
+                 CAST(json_extract(value,'$[1]') AS INTEGER) AS current_revision,
+                 CAST(json_extract(value,'$[2]') AS INTEGER) AS pinned,
+                 CAST(json_extract(value,'$[3]') AS INTEGER) AS importance,
+                 json_extract(value,'$[4]') AS recorded_from
+          FROM json_each(?)
+        ), links AS MATERIALIZED (
           SELECT c.claim_id,c.current_revision,l.source_ref,l.source_revision
           FROM profile c CROSS JOIN evidence_links l ON l.object_kind='claim' AND l.object_ref=c.claim_id
             AND l.object_revision=c.current_revision WHERE l.relation='supports'
@@ -277,7 +271,7 @@ def _matched_profile_rows(
         ORDER BY c.pinned DESC,CASE WHEN c.pinned=1 THEN 5 ELSE c.importance END DESC,
                    hits DESC,c.recorded_from DESC,c.claim_id LIMIT ?""",
         (
-            *head_params,
+            profile_rows,
             *terms,
             *scopes,
             context.trusted_context.project_id,
@@ -311,7 +305,8 @@ def _profile_rows(tx, context: SearchContext, gaps: list[str] | None = None, *, 
     active_subquery = f"""(
         SELECT c.claim_id,c.current_revision,c.scope_id,c.project_id,c.branch_id,c.subject,
                c.pinned,c.importance,c.kind,v.recorded_from,
-               json_array_length(v.payload_json,'$.conditions') AS cond_len
+               CASE WHEN c.project_id IS NULL
+                    THEN json_array_length(v.payload_json,'$.conditions') ELSE 1 END AS cond_len
         FROM claims c INDEXED BY claim_profile_heads
         CROSS JOIN claim_versions v ON v.claim_id=c.claim_id AND v.revision=c.current_revision
         WHERE {where} AND c.kind IN ('preference','constraint')
@@ -328,7 +323,7 @@ def _profile_rows(tx, context: SearchContext, gaps: list[str] | None = None, *, 
     rows: list[tuple] = []
     terms = meaningful_query_terms(context.query)
     if terms:
-        matched = _matched_profile_rows(conn, eligible, f"FROM {active_subquery}", all_params, terms, context)
+        matched = _matched_profile_rows(conn, eligible, terms, context)
         note_truncation(gaps, "profile_terms", considered=PROFILE_WINDOW, available=len(matched), at_least=True)
         rows.extend(matched[:PROFILE_WINDOW])
     # Python's Timsort is stable: sorting by claim_id ASC then recorded_from DESC reproduces

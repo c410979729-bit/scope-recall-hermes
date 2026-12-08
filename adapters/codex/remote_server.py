@@ -24,14 +24,19 @@ def _hermes_private(config, body):
     return check_private(config.home, body)
 
 
-def build_app(config, *, warm=False):
+def build_app(config, *, warm=False, env_file=None):
     """Assemble the token-gated transport with the host's existing capture and tool adapter."""
     if config.host != "hermes":
-        return server.build_app(config, warm=warm)
+        return server.build_app(config, warm=warm, env_file=env_file)
     from ..hermes.remote_handler import HermesMCPServer
 
     return server.build_app(
-        config, hook_handler=_hermes_hook, private_handler=_hermes_private, tools_server=HermesMCPServer(config.home)
+        config,
+        warm=warm,
+        env_file=env_file,
+        hook_handler=_hermes_hook,
+        private_handler=_hermes_private,
+        tools_server=HermesMCPServer(config.home),
     )
 
 

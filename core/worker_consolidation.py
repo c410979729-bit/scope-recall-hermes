@@ -27,6 +27,7 @@ from .admission import is_memory_material
 from .adoption_work import adoption_checkpoint, process_adoption
 from .candidate_evaluations import restore_candidate_identity
 from .candidate_tables import ECHO_ORIGINS
+from .claim_storage import parse_source_ref
 from .consolidate import (
     ConsolidationWorkFence,
     RejectedProposal,
@@ -344,17 +345,49 @@ def _undecorate_spans(spans: object, source_text: dict) -> None:
             span.pop("end", None)
 
 
+_STATEMENT_KIND_ALIASES = {
+    "fact": "assertion",
+    "preference": "assertion",
+    "constraint": "assertion",
+    "rule": "assertion",
+    "procedure": "assertion",
+    "intention": "assertion",
+    "alias": "assertion",
+    "observation": "assertion",
+    "statement": "assertion",
+}
+
+
+def _clean_optional_string_list(container: dict, key: str, *, unique: bool = False) -> None:
+    """Normalize blank/null optional string-list entries without masking non-string type errors."""
+    if key not in container:
+        return
+    raw = container[key]
+    if raw is None:
+        container[key] = []
+    elif type(raw) is str:
+        stripped = raw.strip()
+        container[key] = [stripped] if stripped else []
+    elif isinstance(raw, list) and all(item is None or type(item) is str for item in raw):
+        cleaned = [item.strip() for item in raw if type(item) is str and item.strip()]
+        container[key] = list(dict.fromkeys(cleaned)) if unique else cleaned
+
+
 def _undecorate_claim(claim: dict, source_text: dict, *, lenient_batch: bool = False) -> None:
     """Normalize optional transport decoration before checking item shape."""
     for kind_field in ("procedure", "intention", "alias"):
         if claim.get("kind") != kind_field and claim.get(kind_field) in (None, {}):
             claim.pop(kind_field, None)
-    if lenient_batch and "conditions" in claim:
-        conds = claim["conditions"]
-        if conds is None:
-            claim["conditions"] = []
-        elif type(conds) is str:
-            claim["conditions"] = [conds.strip()] if conds.strip() else []
+    if lenient_batch:
+        _clean_optional_string_list(claim, "conditions")
+        _clean_optional_string_list(claim, "entity_names", unique=True)
+        proc = claim.get("procedure")
+        if isinstance(proc, dict):
+            for proc_field in ("conditions", "non_applicable", "method"):
+                _clean_optional_string_list(proc, proc_field)
+        intent = claim.get("intention")
+        if isinstance(intent, dict):
+            _clean_optional_string_list(intent, "conditions")
     for optional_field in ("entity_type", "entity_names", "importance"):
         if optional_field in claim and claim[optional_field] is None:
             claim.pop(optional_field, None)
@@ -363,6 +396,9 @@ def _undecorate_claim(claim: dict, source_text: dict, *, lenient_batch: bool = F
         # discarding a grounded claim or retrying candidate evaluation; non-string types still fail validation.
         normalized_entity_type = claim["entity_type"].strip().lower()
         claim["entity_type"] = normalized_entity_type if normalized_entity_type in ENTITY_TYPES else "unknown"
+    if lenient_batch and type(claim.get("statement_kind")) is str:
+        normalized_kind = claim["statement_kind"].strip().lower()
+        claim["statement_kind"] = _STATEMENT_KIND_ALIASES.get(normalized_kind, normalized_kind)
     for time_field in ("valid_from", "valid_to", "occurred_at"):
         if time_field in claim:
             claim[time_field] = utc_instant(claim[time_field])
@@ -412,32 +448,38 @@ def _normalize_claim_refs(claims: object, unique_revisions: dict[str, int]) -> N
                 _normalize_ref_list(nested.get(key), unique_revisions)
 
 
+def _locate_resume_text(text: str, sources) -> tuple[str, list[str]]:
+    """Locate ``text`` verbatim or via typographic anchor normalization, preferring human_direct sources."""
+    human = [
+        f"{s.ref}@{s.revision}" for s in sources if source_origin(s) == "human_direct" and text in s.event["content"]
+    ]
+    refs = human or [f"{s.ref}@{s.revision}" for s in sources if text in s.event["content"]]
+    if refs:
+        return text, refs
+    ordered = sorted(sources, key=lambda s: source_origin(s) != "human_direct")
+    for source in ordered:
+        content = source.event["content"]
+        located = QuoteAnchors(content).locate(text)
+        if located is not None:
+            start, end = located
+            return content[start:end], [f"{source.ref}@{source.revision}"]
+    return text, []
+
+
 def _ground_resume_item(item: object, sources) -> object:
     """Coerce a verbatim string or unreferenced SupportedText dict to grounded evidence_refs when unambiguous."""
     if type(item) is str and item.strip():
-        text = item.strip()
-        human = [
-            f"{s.ref}@{s.revision}"
-            for s in sources
-            if source_origin(s) == "human_direct" and text in s.event["content"]
-        ]
-        refs = human or [f"{s.ref}@{s.revision}" for s in sources if text in s.event["content"]]
-        return {"text": text, "evidence_refs": refs} if refs else item
+        matched, refs = _locate_resume_text(item.strip(), sources)
+        return {"text": matched, "evidence_refs": refs} if refs else item
     if (
         isinstance(item, dict)
         and type(item.get("text")) is str
         and item["text"].strip()
         and not item.get("evidence_refs")
     ):
-        text = item["text"]
-        human = [
-            f"{s.ref}@{s.revision}"
-            for s in sources
-            if source_origin(s) == "human_direct" and text in s.event["content"]
-        ]
-        refs = human or [f"{s.ref}@{s.revision}" for s in sources if text in s.event["content"]]
+        matched, refs = _locate_resume_text(item["text"], sources)
         if refs:
-            return {**item, "evidence_refs": refs}
+            return {**item, "text": matched, "evidence_refs": refs}
     return item
 
 
@@ -486,10 +528,21 @@ def _normalize_envelope_refs(value: dict, unique_revisions: dict[str, int]) -> N
             _normalize_ref_list(binding.get("evidence_refs"), unique_revisions)
 
 
+def _valid_versioned_ref(ref: object) -> bool:
+    """Whether ``ref`` is a syntactically valid ``id@revision`` reference."""
+    if type(ref) is not str:
+        return False
+    try:
+        parse_source_ref(ref)
+    except ContractError:
+        return False
+    return True
+
+
 def _filter_batch_references(
     value: dict, available: dict[tuple[str, int], StoredSource], rejected_items: list[RejectedProposal]
 ) -> None:
-    """Isolate individual proposals citing undeclared sources or invalid progress origins."""
+    """Isolate individual proposals citing undeclared sources, malformed artifact refs, or invalid progress origins."""
     if not available:
         return
     declared = set(value["source_refs"])
@@ -516,6 +569,9 @@ def _filter_batch_references(
         if not set(refs) <= declared:
             rejected_items.append(RejectedProposal("summary", "DERIVATION_INVALID", "resume_evidence_refs"))
             continue
+        if not all(_valid_versioned_ref(ref) for ref in resume["artifact_refs"]):
+            rejected_items.append(RejectedProposal("summary", "DERIVATION_INVALID", "artifact_version"))
+            continue
         progress_ok = all(
             any(source_origin(by_key[ref]) in {"human_direct", "tool_observation"} for ref in item["evidence_refs"])
             for item in resume["verified_progress"]
@@ -530,6 +586,11 @@ def _filter_batch_references(
     for binding in value["reference_proposals"]:
         if not set(binding["evidence_refs"]) <= declared:
             rejected_items.append(RejectedProposal("summary", "DERIVATION_INVALID", "reference_evidence_refs"))
+            continue
+        if not all(_valid_versioned_ref(ref) for ref in binding["candidate_refs"]) or (
+            binding["resolved_ref"] is not None and not _valid_versioned_ref(binding["resolved_ref"])
+        ):
+            rejected_items.append(RejectedProposal("summary", "DERIVATION_INVALID", "reference_artifact_ref"))
             continue
         kept_refs.append(binding)
     value["reference_proposals"] = kept_refs

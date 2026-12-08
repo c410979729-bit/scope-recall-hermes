@@ -47,8 +47,9 @@ validate_reuse = _ENTRY.validate_reuse
 
 
 def default_home() -> Path:
-    """The global Antigravity configuration home, without inspecting account data."""
-    return Path.home() / ".gemini"
+    """The global Antigravity configuration home, honoring ``SCOPE_RECALL_ANTIGRAVITY_HOME`` when set."""
+    configured = os.environ.get("SCOPE_RECALL_ANTIGRAVITY_HOME", "").strip()
+    return Path(configured).expanduser() if configured else Path.home() / ".gemini"
 
 
 def host_config_files(target_plugin_dir: Path) -> tuple[Path, ...]:
@@ -92,7 +93,15 @@ def _hook_arguments(value: object) -> list[str]:
     try:
         script = base64.b64decode(encoded, validate=True).decode("utf-16-le")
         args = [item.replace("''", "'") for item in _PS_ARG.findall(script)]
-        return args if args and command(args) == value else []
+        if not args:
+            return []
+        expected_launcher, _, expected_encoded = command(args).rpartition(f" {_POWERSHELL_FLAGS} ")
+        same_launcher = (
+            os.path.normcase(os.path.normpath(launcher)) == os.path.normcase(os.path.normpath(expected_launcher))
+            if os.name == "nt"
+            else launcher == expected_launcher
+        )
+        return args if same_launcher and encoded == expected_encoded else []
     except (ValueError, InstallError):
         return []
 

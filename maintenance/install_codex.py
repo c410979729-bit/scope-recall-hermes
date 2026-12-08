@@ -94,8 +94,22 @@ def _hook_argv(python_executable: Path, config: Path, *, env_file: Path | None =
 def _windows_hook_launcher_bytes(python_executable: Path, config: Path, *, env_file: Path | None = None) -> bytes:
     """UTF-8 .cmd so cmd.exe can start python without a PowerShell EncodedCommand tax."""
     argv = _hook_argv(python_executable, config, env_file=env_file)
-    quoted = " ".join('"' + part.replace('"', "") + '"' for part in argv)
+    for part in argv:
+        if any(char in part for char in '"\r\n\x00'):
+            raise InstallError(f"Codex Windows hook path contains unsupported characters: {part!r}")
+    # Double '%' inside quoted .cmd arguments so cmd.exe does not expand environment variables.
+    quoted = " ".join('"' + part.replace("%", "%%") + '"' for part in argv)
     return ("@echo off\r\nchcp 65001 >nul\r\n" + quoted + "\r\nexit /b %ERRORLEVEL%\r\n").encode("utf-8")
+
+
+def _windows_cmd_command(launcher: Path) -> str:
+    """Format a Windows .cmd launcher path for ``cmd.exe /C``, quoting paths with spaces or shell operators."""
+    text = str(launcher.resolve())
+    if any(char in text for char in '"\r\n\x00%'):
+        raise InstallError(f"Codex Windows hook launcher path contains unsupported characters: {text!r}")
+    if any(char in text for char in " \t&|<>^(),;="):
+        return f'"{text}"'
+    return text
 
 
 def _hook_command(
@@ -117,7 +131,7 @@ def _hook_command(
     if write_launcher:
         launcher.parent.mkdir(parents=True, exist_ok=True)
         launcher.write_bytes(_windows_hook_launcher_bytes(python_executable, config, env_file=env_file))
-    return shlex.join(argv), str(launcher.resolve())
+    return shlex.join(argv), _windows_cmd_command(launcher)
 
 
 def _hooks_json(

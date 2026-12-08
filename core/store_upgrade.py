@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sqlite3
 import time
 import uuid
 from collections.abc import Callable
 from contextlib import closing, contextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,23 +27,30 @@ from .backup_primitives import (
     sqlite_busy,
 )
 from .file_lock import advisory_file_lock
+from .retained_artifacts import extended_path
+from .truth_connection import connect_readonly_sqlite
 
 UPGRADE_STATE = "store-upgrade.json"
 UPGRADE_LOCK = "store-upgrade.lock"
 
 
+def _io(path: Path) -> Path:
+    return extended_path(path) if os.name == "nt" and len(str(path)) >= 240 else path
+
+
 def upgrade_in_progress(directory: Path) -> bool:
     """Check the coordinator lock without waiting or changing the truth database."""
-    if not (directory / UPGRADE_LOCK).exists():
+    lock_path = directory / UPGRADE_LOCK
+    if not _io(lock_path).exists():
         return False
     try:
-        with advisory_file_lock(directory / UPGRADE_LOCK, timeout_seconds=0):
+        with advisory_file_lock(lock_path, timeout_seconds=0):
             return False
     except TimeoutError:
         # Initialization also uses this lock for current stores. Only a running
         # migration record makes its contention a schema capability gap.
         try:
-            state = json.loads((directory / UPGRADE_STATE).read_text(encoding="utf-8"))
+            state = json.loads(_io(directory / UPGRADE_STATE).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
         return isinstance(state, dict) and state.get("status") == "running"
@@ -49,7 +59,7 @@ def upgrade_in_progress(directory: Path) -> bool:
 def read_upgrade_state(directory: Path) -> dict[str, Any]:
     """Read content-free progress; an abandoned running record means interruption."""
     try:
-        value = json.loads((directory / UPGRADE_STATE).read_text(encoding="utf-8"))
+        value = json.loads(_io(directory / UPGRADE_STATE).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
@@ -72,22 +82,38 @@ def _failure_reason(exc: BaseException) -> str:
 
 
 def _snapshot_markers(path: Path) -> tuple[int, int | None]:
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+    with closing(connect_readonly_sqlite(path, row_factory=None)) as db:
         header = int(db.execute("PRAGMA user_version").fetchone()[0])
         row = db.execute("SELECT schema_version FROM instance_meta WHERE singleton=1").fetchone()
         return header, int(row[0]) if row else None
 
 
+def _check_upgrade_disk_space(source_path: Path, snapshot_dir: Path) -> tuple[int, int]:
+    """Verify sufficient free bytes exist for the pre-upgrade snapshot plus migration headroom."""
+    source_bytes = 0
+    for candidate in (source_path, source_path.with_name(source_path.name + "-wal")):
+        io_candidate = extended_path(candidate)
+        if io_candidate.is_file():
+            source_bytes += io_candidate.stat().st_size
+    headroom = max(source_bytes // 10, min(64 * 1024 * 1024, max(4 * 1024 * 1024, source_bytes)))
+    required_bytes = source_bytes + headroom
+    probe_dir = snapshot_dir
+    while not extended_path(probe_dir).exists() and probe_dir.parent != probe_dir:
+        probe_dir = probe_dir.parent
+    free_bytes = shutil.disk_usage(extended_path(probe_dir)).free
+    return required_bytes, free_bytes
+
+
 def _automatic_snapshots(directory: Path, role: str | None = None) -> list[Path]:
     """Select only coordinator-owned outputs, never explicit backup directories."""
     snapshots = []
-    for manifest in directory.glob("memory-*.json"):
+    for manifest in _io(directory).glob("memory-*.json"):
         parts = manifest.stem.split("-")
         if len(parts) != 3 or not parts[1].isdigit() or len(parts[2]) != 32:
             continue
         try:
             uuid.UUID(hex=parts[2])
-            value = json.loads(safe_path(manifest).read_text(encoding="utf-8"))
+            value = json.loads(_io(safe_path(manifest)).read_text(encoding="utf-8"))
         except (OSError, ValueError, BackupError):
             continue
         if (
@@ -95,17 +121,17 @@ def _automatic_snapshots(directory: Path, role: str | None = None) -> list[Path]
             and value.get("automatic_upgrade") is True
             and (role is None or value.get("upgrade_role", "rollback") == role)
         ):
-            snapshots.append(manifest.with_suffix(".sqlite3"))
+            snapshots.append(directory / f"{manifest.stem}.sqlite3")
     return snapshots
 
 
 def _verified_snapshot(path: Path) -> bool:
     try:
-        manifest = json.loads(safe_path(path.with_suffix(".json")).read_text(encoding="utf-8"))
+        manifest = json.loads(_io(safe_path(path.with_suffix(".json"))).read_text(encoding="utf-8"))
         return (
             isinstance(manifest, dict)
             and manifest.get("quick_check") == "ok"
-            and sha256(safe_path(path)) == manifest.get("backup_sha256")
+            and sha256(_io(safe_path(path))) == manifest.get("backup_sha256")
         )
     except (FileNotFoundError, ValueError):
         return False
@@ -114,7 +140,7 @@ def _verified_snapshot(path: Path) -> bool:
 def _remove_snapshot(path: Path) -> None:
     """Unlink only the named attempt's outputs after all its SQLite handles close."""
     for candidate in (path, path.with_suffix(".json"), Path(str(path) + "-journal")):
-        safe_path(candidate).unlink(missing_ok=True)
+        _io(safe_path(candidate)).unlink(missing_ok=True)
 
 
 def _rotate_snapshots(directory: Path, role: str, keep: Path) -> None:
@@ -127,7 +153,7 @@ def _rotate_snapshots(directory: Path, role: str, keep: Path) -> None:
 def _promote_snapshot(path: Path) -> None:
     """Publish the committed upgrade's rollback role before retiring either older role."""
     manifest = path.with_suffix(".json")
-    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    metadata = json.loads(_io(manifest).read_text(encoding="utf-8"))
     if not isinstance(metadata, dict):
         raise BackupError("invalid snapshot manifest")
     atomic_json(manifest, seal_backup_manifest({**metadata, "upgrade_role": "rollback"}))
@@ -261,6 +287,10 @@ def upgrade_store(
     journal = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
     try:
         with backup_deadline(deadline):
+            required_bytes, free_bytes = _check_upgrade_disk_space(path, directory)
+            if free_bytes < required_bytes:
+                state.update(required_bytes=required_bytes, free_bytes=free_bytes)
+                raise ContractError("STORAGE_UNAVAILABLE", "insufficient_disk_space")
             atomic_json(path.parent / UPGRADE_STATE, state)
             backup_sqlite(path, snapshot, manifest=snapshot.with_suffix(".json"), automatic_upgrade=automatic)
             header, metadata = _snapshot_markers(snapshot)
@@ -288,7 +318,11 @@ def upgrade_store(
         )
         if state["phase"] == "migration" and _blocked_reader(conn, exc, journal):
             reason = "upgrade_blocked_by_reader"
-        state.update(status="failed", reason=reason)
+        state.update(
+            status="failed",
+            reason=reason,
+            failed_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        )
         if automatic:
             with suppress(OSError, BackupError):
                 if state["snapshot_verified"]:

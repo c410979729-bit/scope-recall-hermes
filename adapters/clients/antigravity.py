@@ -16,7 +16,7 @@ from uuid import UUID
 
 from ...core.capture_filters import redact_secret_text
 from . import transcript
-from .boundary import IN_CONTEXT_FIELD
+from .boundary import IN_CONTEXT_FIELD, without_lone_surrogates
 
 EVENTS = {"SessionStart": "SessionStart", "PreInvocation": "UserPromptSubmit", "PostInvocation": "Stop", "Stop": "Stop"}
 #: Interactive PreInvocation bounds tail reads so oversized logs never spend the hook budget scanning 16 MiB.
@@ -67,7 +67,11 @@ def _prompt_snapshot(path: Path, count: int, expected: str) -> tuple[transcript.
                     if row["step_index"] >= count:
                         return None
                     latest = transcript.antigravity_said(row)
-                    return (latest, replied) if latest is not None and complete and latest.text == expected else None
+                    if latest is None or not complete:
+                        return None
+                    actual_text = without_lone_surrogates(latest.text).replace("\r\n", "\n")
+                    expected_text = without_lone_surrogates(expected).replace("\r\n", "\n")
+                    return (latest, replied) if actual_text == expected_text else None
                 if (row.get("type"), row.get("source"), row.get("status")) == ("PLANNER_RESPONSE", "MODEL", "DONE"):
                     # A resumed run can reset invocationNum even though the model already acted on this user step.
                     replied = True
@@ -81,7 +85,7 @@ def _prompt(path: Path, payload: dict[str, Any]) -> tuple[transcript.Said, bool]
     if type(count) is not int or count < 1 or type(expected) is not str or not expected.strip():
         return None
     previous = None
-    for delay in (0.0, 0.04, 0.08, 0.12):
+    for delay in (0.0, 0.04, 0.08, 0.12, 0.16, 0.20):
         if delay:
             time.sleep(delay)
         try:
@@ -125,16 +129,15 @@ def normalize(payload: object, event: str) -> dict[str, Any]:
     path = transcript.antigravity_record_path(payload.get("transcriptPath"), session)
     if path is not None:
         result["transcript_path"] = str(path)
-    if event == "PreInvocation" and path is not None:
-        found = _prompt(path, payload)
-        if found is not None:
-            prompt, replied = found
-            if replied:
-                return {}
-            result.update(prompt=prompt.text, turn_id=prompt.entry_id, occurred_at=prompt.occurred_at)
-            since = transcript.context_since(path, record_format="antigravity")
-            if since is not None:
-                result[IN_CONTEXT_FIELD] = since
+    if event == "PreInvocation":
+        found = _prompt(path, payload) if path is not None else None
+        if path is None or found is None or found[1]:
+            return {}
+        prompt, _replied = found
+        result.update(prompt=prompt.text, turn_id=prompt.entry_id, occurred_at=prompt.occurred_at)
+        since = transcript.context_since(path, record_format="antigravity")
+        if since is not None:
+            result[IN_CONTEXT_FIELD] = since
     return result
 
 

@@ -9,6 +9,7 @@ from typing import Any
 
 from scope_recall.adapters.hermes.shared_entries import attachment_path, read_shared_payload
 from scope_recall.contracts import ENTRY_ID
+from scope_recall.core.retained_artifacts import extended_path
 from scope_recall.core.schema import SCHEMA_VERSION
 from scope_recall.runtime.instance_config import RuntimeInstanceConfig
 from scope_recall.runtime.model_budget import initialize_auxiliary_budget_ledger
@@ -126,7 +127,9 @@ def _worker(plan, config_path: Path, python: str, backups: list[str], env_file: 
         if mode == "on-demand"
         else "Run this command to process queued memory.",
     )
-    write_configuration(config_path.parent / "worker-command.json", json.dumps(value, indent=2) + "\n", backups)
+    write_configuration(
+        config_path.parent / "worker-command.json", json.dumps(value, ensure_ascii=False, indent=2) + "\n", backups
+    )
     return value
 
 
@@ -175,8 +178,18 @@ def _register_copy(item: dict, backups: list[str]) -> None:
 
 def _write_setup_receipt(path: Path, value: dict[str, Any], backups: list[str]) -> dict[str, Any]:
     """Journal paths and digests without including any original configuration bytes."""
-    value["backup_hashes"] = {name: sha256(Path(name)) for name in backups if Path(name).is_file()}
-    atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+    try:
+        hashes: dict[str, str] = {}
+        for name in backups:
+            target = Path(name)
+            io_target = extended_path(target) if len(name) >= 240 else target
+            if io_target.is_file():
+                hashes[name] = sha256(io_target)
+        value["backup_hashes"] = hashes
+        atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+    except OSError as exc:
+        value.setdefault("backup_hashes", {})
+        value["receipt_write_error"] = type(exc).__name__
     return value
 
 
@@ -215,6 +228,45 @@ def _verification_result(results: list[dict], ready: bool) -> dict:
     )
 
 
+def _sync_shared_worker_config(row: dict[str, Any], plan, config_path: Path, backups: list[str]) -> Path:
+    """Resolve the worker config path, syncing the shared runtime-config.json when applicable."""
+    binding, _directory = load_binding(row["host"], Path(row["home"]))
+    if binding.installation_kind != "shared":
+        return config_path
+    root = binding.data_directory
+    worker_path = root / "runtime-config.json"
+    payload = read_shared_payload(root)
+    shared_binding = store_binding(payload, root, frozenset(payload["scope_ids"]))
+    if not worker_path.is_file() or plan.models is not None:
+        existing = json.loads(worker_path.read_text("utf-8")) if worker_path.is_file() else None
+        raw = runtime_payload(
+            shared_binding,
+            models=plan.models,
+            existing=existing,
+            worker=plan.worker if plan.worker_explicit or existing is None else None,
+        )
+        write_configuration(worker_path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n", backups)
+    elif plan.worker_explicit:
+        raw = json.loads(worker_path.read_text(encoding="utf-8"))
+        raw["supervisor_enabled"] = plan.worker == "on-demand"
+        RuntimeInstanceConfig.from_mapping(raw)
+        write_configuration(worker_path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n", backups)
+    return worker_path
+
+
+def _missing_setup_items(results: list[dict[str, Any]], *, full: bool) -> list[str]:
+    """Collect deduplicated capability gaps and model-configuration hints after setup verification."""
+    if full:
+        return []
+    missing_items = sorted({gap for item in results for gap in item["doctor"]["capability_gaps"]})
+    models_verified_all = bool(results) and all(item["verification"].get("models_verified") for item in results)
+    if not models_verified_all:
+        missing_items.append(
+            "Configure embedding and extraction routes, credentials and a nonzero budget; rerun setup to verify them."
+        )
+    return missing_items
+
+
 def apply_setup(plan, *, register_copies: bool = False) -> dict[str, Any]:
     """Apply one approved plan and preserve completed stages and rollback paths on failure."""
     from .setup_verify import verify_memory
@@ -226,7 +278,7 @@ def apply_setup(plan, *, register_copies: bool = False) -> dict[str, Any]:
         return dict(status="blocked", failed_step="preflight", completed=[], conflicts=conflicts)
     completed, backups, results = [], [], []
     receipt_home = setup_receipts_directory(Path(plan.hosts[0]["home"]))
-    receipt = receipt_home / (uuid.uuid4().hex + ".json")
+    receipt = receipt_home / f"setup-{uuid.uuid4().hex[:12]}.json"
     stage = "binding"
     value: dict[str, Any]
     try:
@@ -249,27 +301,7 @@ def apply_setup(plan, *, register_copies: bool = False) -> dict[str, Any]:
             stage = row["host"] + ":install"
             installed = _install(row, plan, backups)
             completed.append(stage)
-            worker_path = config_path
-            binding, _directory = load_binding(row["host"], Path(row["home"]))
-            if binding.installation_kind == "shared":
-                root = binding.data_directory
-                worker_path = root / "runtime-config.json"
-                payload = read_shared_payload(root)
-                shared_binding = store_binding(payload, root, frozenset(payload["scope_ids"]))
-                if not worker_path.is_file() or plan.models is not None:
-                    existing = json.loads(worker_path.read_text("utf-8")) if worker_path.is_file() else None
-                    raw = runtime_payload(
-                        shared_binding,
-                        models=plan.models,
-                        existing=existing,
-                        worker=plan.worker if plan.worker_explicit or existing is None else None,
-                    )
-                    write_configuration(worker_path, json.dumps(raw, indent=2) + "\n", backups)
-                elif plan.worker_explicit:
-                    raw = json.loads(worker_path.read_text(encoding="utf-8"))
-                    raw["supervisor_enabled"] = plan.worker == "on-demand"
-                    RuntimeInstanceConfig.from_mapping(raw)
-                    write_configuration(worker_path, json.dumps(raw, indent=2) + "\n", backups)
+            worker_path = _sync_shared_worker_config(row, plan, config_path, backups)
             worker = _worker(plan, worker_path, row["python"], backups, row.get("env_file"))
             stage = row["host"] + ":doctor"
             doctor = run_doctor(
@@ -305,15 +337,7 @@ def apply_setup(plan, *, register_copies: bool = False) -> dict[str, Any]:
         value = dict(
             **_verification_result(results, ready),
             state=("完整记忆功能可用" if full else "原文检索可用") if ready else None,
-            missing=[]
-            if full
-            else sorted({gap for item in results for gap in item["doctor"]["capability_gaps"]})
-            + [
-                (
-                    "Configure embedding and extraction routes, credentials and a nonzero budget; "
-                    "rerun setup to verify them."
-                )
-            ],
+            missing=_missing_setup_items(results, full=full),
             completed=completed,
             hosts=results,
             backups=backups,

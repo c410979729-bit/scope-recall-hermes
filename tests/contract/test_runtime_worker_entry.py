@@ -883,7 +883,8 @@ def test_lazy_vector_facade_reopens_poisoned_cached_store_on_next_search(tmp_pat
     store = RecoveringStore()
     factory_calls = []
     instance = build_runtime_instance(config, vector_factory=lambda _: factory_calls.append(store) or store)
-    owned_auxiliary = instance.auxiliary
+    owned_before = list(instance._owned_resources)
+    assert instance.auxiliary in owned_before
     instance.auxiliary = replace(instance.auxiliary, query_embedding=QueryEmbedding())
     instance.core.initialize()
     first = SearchContext(
@@ -910,7 +911,7 @@ def test_lazy_vector_facade_reopens_poisoned_cached_store_on_next_search(tmp_pat
     assert len(store.open_deadlines) == 2
     assert store.open_deadlines[1] is not None
     assert store.open_deadlines[1] <= second.deadline
-    assert instance._owned_resources == [owned_auxiliary, store]
+    assert instance._owned_resources == [*owned_before, store]
     instance.close()
     assert store.closed
 

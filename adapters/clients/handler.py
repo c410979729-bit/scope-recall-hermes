@@ -97,7 +97,6 @@ _DELIVERY_USAGE = (
     "started,started_at,started_compacted_at,started_compacted_seq,compacted_seq"
 )
 _DELIVERY_MARK = "delivered_at,delivery_compacted_at,delivery_compacted_seq,source,notice_marker,delivery_level"
-_SUPPORTED_EVENTS = frozenset({"SessionStart", "UserPromptSubmit", "Stop", "PostToolUse", "Interrupt", "SessionEnd"})
 #: Attached prompt hooks may use the entry's bounded processing allowance. The installed command timeout also
 #: leaves room for loading, serialization and shutdown outside the recall operation.
 
@@ -149,7 +148,7 @@ def _hook_core(
     return MemoryCore(
         CoreConfig(
             binding,
-            write_timeout_seconds=PROMPT_CAPTURE_TIMEOUT_S,
+            write_timeout_seconds=max(PROMPT_CAPTURE_TIMEOUT_S, 5.0),
             admission_policy=AdmissionPolicy(tool_output_embedding=vector.tool_output_embedding if vector else True),
         ),
         clock=clock,
@@ -748,9 +747,13 @@ class CodexHookHandler:
                 deadline,
                 self._confirm_brief(result, deadline, self.context(audience, session_id, "host_generated")),
             )
+        output = self._host_output(result, context, deadline)
         if event == "UserPromptSubmit":
-            self._wake_queued_prompt(session_id, audience, deadline)
-        return self._host_output(result, context, deadline)
+            try:
+                self._wake_queued_prompt(session_id, audience, deadline)
+            except Exception:  # noqa: BLE001 - worker wake is best effort after confirmed prompt output
+                self.note("runtime_worker", gaps=(GAP_WORKER_LAUNCH_FAILED,))
+        return output
 
     def _host_output(self, result: dict, context: TrustedContext, deadline: float) -> dict:
         """Withhold expired host text and refund confirmation within a separate cleanup budget."""
@@ -1085,6 +1088,13 @@ class CodexHookHandler:
         if left <= 0:
             prepared["_confirmation_stage"] = "host_output"
             return "deadline_exceeded"
+        pending_capture = self.pending_capture
+        if pending_capture is not None and not pending_capture.done.is_set():
+            pending_capture.done.wait(timeout=min(0.25, max(0.0, left * 0.35)))
+            left = self.remaining(deadline) - _HOST_OUTPUT_RESERVE_S
+            if left <= 0:
+                prepared["_confirmation_stage"] = "host_output"
+                return "deadline_exceeded"
         reason = self.core.confirm_session_brief(context, prepared, remaining_seconds=left)
         if snapshot is not None and reason in {"brief_delivered", "injection_delivered"}:
             self._late_delivery = snapshot, prepared
@@ -1170,6 +1180,18 @@ class CodexHookHandler:
             result = self.events.stop(session_id, audience, payload, deadline, record=record)
         else:
             result = self.events.session_end(session_id, audience, payload, deadline)
+        unsettled_stop = (
+            (
+                self.diagnostics.capture_stage,
+                self.diagnostics.capture_disposition,
+                self.diagnostics.capture_durability,
+                self.diagnostics.capture_error_code,
+                self.diagnostics.capture_error_detail,
+                self.diagnostics.capture_error_type,
+            )
+            if not self.diagnostics.capture_settled
+            else None
+        )
         # A server for a client on another machine reads only the lines that client sent (``local_record``
         # False): the payload's transcript_path names a file over there, and a path from a request is never
         # opened here.
@@ -1183,6 +1205,15 @@ class CodexHookHandler:
                 closed_reply=self.call.closed_reply,
                 reply_line=self.call.reply_line,
             )
+        if unsettled_stop is not None and self.diagnostics.capture_settled:
+            (
+                self.diagnostics.capture_stage,
+                self.diagnostics.capture_disposition,
+                self.diagnostics.capture_durability,
+                self.diagnostics.capture_error_code,
+                self.diagnostics.capture_error_detail,
+                self.diagnostics.capture_error_type,
+            ) = unsettled_stop
         if self.host == "workbuddy" and event == "SessionEnd":
             forget_turns(self.config, session_id)
         self._wake_after_capture(session_id, audience, deadline)

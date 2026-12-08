@@ -413,7 +413,9 @@ class CompositeGatekeeper(GatekeeperPort):
         if self._mode == "clue_only" or not request.candidates:
             return _clue_fallback(request, "clue_only" if request.candidates else "no_candidates")
         paid_configured = self._cloud_reranker is not None or self._fast_lane is not None
-        if not request.allow_paid_llm and paid_configured and (self._mode == "llm" or self._local_scorer is None):
+        local_available = getattr(self._local_scorer, "is_available", None)
+        local_ready = self._local_scorer is not None and (not callable(local_available) or bool(local_available()))
+        if not request.allow_paid_llm and paid_configured and (self._mode == "llm" or not local_ready):
             return _clue_fallback(request, "paid_gatekeeper_disallowed")
         try:
             deadline = start + validate_timeout_seconds(remaining_seconds)
@@ -431,6 +433,34 @@ class CompositeGatekeeper(GatekeeperPort):
         if len(scores) != len(documents) or not all(_valid_score(score) for score in scores):
             raise AuxiliaryModelError("invalid_local_scores")
         return scores
+
+    def _score_deferred_joins(
+        self,
+        deferred_checks: list[tuple[tuple[int, ...], float, str, str]],
+        approved_by_seed: dict[int, tuple[float, tuple[int, ...]]],
+        deadline: float,
+    ) -> None:
+        """Batch conditional multi-hop checks by shared prefix context within the remaining budget."""
+        pending_deferred = sorted(
+            (item for item in deferred_checks if item[0][0] not in approved_by_seed),
+            key=lambda item: (-item[1], len(item[0])),
+        )
+        grouped_deferred: dict[str, list[tuple[tuple[int, ...], float, str]]] = {}
+        for chain, score, cond_query, last_doc in pending_deferred[:6]:
+            grouped_deferred.setdefault(cond_query, []).append((chain, score, last_doc))
+        for cond_query, items in grouped_deferred.items():
+            active = [(chain, score, last_doc) for chain, score, last_doc in items if chain[0] not in approved_by_seed]
+            if not active or seconds_left(deadline) <= 0.05:
+                continue
+            try:
+                cond_scores = self._local_scores(cond_query, [last_doc for _, _, last_doc in active], deadline)
+            except Exception:  # noqa: BLE001
+                break
+            # Cross-encoders score context-prefixed multi-hop terminal hops around 0.04–0.99, while unrelated
+            # noise hops score <0.005; combined with joint >= 0.92 this cleanly separates true multi-hop links.
+            for (chain, score, _last_doc), cond_score in zip(active, cond_scores, strict=True):
+                if chain[0] not in approved_by_seed and cond_score >= 0.025:
+                    approved_by_seed[chain[0]] = (score, chain)
 
     def _score_joins(self, request, query, deadline, verdict, solo_scores: Sequence[float]) -> GatekeeperVerdict:
         """Use only surplus scoring time for complete chains, requiring real synthesis gain over solo hops."""
@@ -476,21 +506,7 @@ class CompositeGatekeeper(GatekeeperPort):
                 prior_ctx = " ".join(request.candidates[idx].text_view for idx in chain[:-1])
                 cond_query = f"Context: {prior_ctx}\nQuestion: {query}"
                 deferred_checks.append((chain, score, cond_query, request.candidates[chain[-1]].text_view))
-        pending_deferred = sorted(
-            (item for item in deferred_checks if item[0][0] not in approved_by_seed),
-            key=lambda item: (-item[1], len(item[0])),
-        )
-        for chain, score, cond_query, last_doc in pending_deferred[:6]:
-            if chain[0] in approved_by_seed or seconds_left(deadline) <= 0.05:
-                continue
-            try:
-                cond_score = self._local_scores(cond_query, [last_doc], deadline)[0]
-            except Exception:  # noqa: BLE001
-                break
-            # Cross-encoders score context-prefixed multi-hop terminal hops around 0.04–0.99, while unrelated
-            # noise hops score <0.005; combined with joint >= 0.92 this cleanly separates true multi-hop links.
-            if cond_score >= 0.025:
-                approved_by_seed[chain[0]] = (score, chain)
+        self._score_deferred_joins(deferred_checks, approved_by_seed, deadline)
         approved = tuple(
             tuple(request.candidates[index].key for index in chain) for _, chain in approved_by_seed.values()
         )
@@ -499,7 +515,10 @@ class CompositeGatekeeper(GatekeeperPort):
     def _evaluate(self, request: GatekeeperRequest, deadline: float) -> GatekeeperVerdict:
         use_reranker = self._mode in {"auto", "reranker"}
         local_reason: str | None = None
+        local_assets_present = False
         if use_reranker and self._local_scorer is not None:
+            has_assets = getattr(self._local_scorer, "has_local_assets", None)
+            local_assets_present = callable(has_assets) and bool(has_assets())
             query, documents = _local_input(request)
             try:
                 scores = self._local_scores(query, documents, deadline)
@@ -524,6 +543,15 @@ class CompositeGatekeeper(GatekeeperPort):
                 return self._score_joins(request, query, deadline, verdict, scores)
         if request.allow_paid_llm and use_reranker and self._cloud_reranker is not None:
             return self._cloud_reranker.evaluate(request, remaining_seconds=seconds_left(deadline))
-        if request.allow_paid_llm and self._mode in {"auto", "llm"} and self._fast_lane is not None:
+        # When local ONNX assets are already provisioned on disk (or a live resident failed its challenge),
+        # never silently fall back to paid consolidation_llm on a transient resident restart or hiccup.
+        if (
+            request.allow_paid_llm
+            and self._mode in {"auto", "llm"}
+            and self._fast_lane is not None
+            and not (
+                self._mode == "auto" and (local_assets_present or local_reason == "local_reranker_endpoint_unproven")
+            )
+        ):
             return self._fast_lane.evaluate(request, remaining_seconds=seconds_left(deadline))
         return _clue_fallback(request, local_reason or "backend_unavailable")

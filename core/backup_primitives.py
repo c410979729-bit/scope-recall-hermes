@@ -9,18 +9,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
-import stat
 import time
-import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from typing import IO, Any
 
 from .file_access import preserve_file_access
 from .file_lock import advisory_file_lock
+from .retained_artifacts import extended_path, is_link_reparse, is_macos_system_symlink
+from .truth_connection import connect_readonly_sqlite
 from .writer_lease import holding_truth_writer_lease, truth_writer_process_snapshot
 
 
@@ -108,13 +109,13 @@ def exclusive_store(data_directory: Path, *, busy: Callable[[str], Exception]) -
 
 
 def first_link(path: Path) -> Path | None:
-    """The path itself or nearest ancestor that is a symlink or reparse point."""
+    """The path itself or nearest ancestor that is a symlink or link/junction reparse point."""
     for part in (path, *path.parents):
         try:
-            info = part.lstat()
+            info = extended_path(part).lstat()
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        if is_link_reparse(info) and not (part != path and is_macos_system_symlink(part)):
             return part
     return None
 
@@ -126,33 +127,57 @@ def safe_path(value: str | Path, *, must_exist: bool = False, error_type: type[E
         path = Path.cwd() / path
     if first_link(path) is not None:
         raise error_type("symlink or reparse paths are not allowed")
-    return path.resolve(strict=must_exist)
+    try:
+        return path.resolve(strict=must_exist)
+    except OSError:
+        if os.name == "nt" and len(os.fspath(path)) >= 240:
+            if must_exist:
+                extended_path(path).lstat()
+            return Path(os.path.normpath(os.path.abspath(os.fspath(path))))
+        raise
 
 
 def create_output(path: Path, *, error_type=BackupError) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    extended_path(path.parent).mkdir(parents=True, exist_ok=True)
     safe_path(path, error_type=error_type)
+    target = extended_path(path) if (os.name == "nt" and len(os.fspath(path)) >= 240) else path
     try:
-        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError as exc:
         raise error_type("refusing to overwrite existing output") from exc
     os.close(descriptor)
 
 
 def sha256(path: Path) -> str:
-    with path.open("rb") as stream:
+    with extended_path(path).open("rb") as stream:
         return stream_digest(stream)
+
+
+def replace_file_with_retry(source: Path, target: Path, *, attempts: int = 40, delay: float = 0.025) -> None:
+    """Replace ``target`` with ``source``, retrying transient Windows sharing violations."""
+    io_source = extended_path(source)
+    io_target = extended_path(target)
+    for attempt in range(max(1, attempts)):
+        try:
+            os.replace(io_source, io_target)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt + 1 >= attempts:
+                raise
+            time.sleep(delay)
 
 
 def atomic_write(
     path: Path, content: str | bytes, *, mode: int | None = None, access_source: Path | None = None
 ) -> None:
     """Flush a complete checkpoint before atomically publishing it beside its target."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    extended_path(path.parent).mkdir(parents=True, exist_ok=True)
+    # Keep temporary names short and collision-safe so deep Windows directories never exceed MAX_PATH.
+    temporary = path.with_name(f".sr.{secrets.token_hex(6)}.tmp")
+    io_temp = extended_path(temporary)
     owned = None
     try:
-        with temporary.open("xb") as stream:
+        with io_temp.open("xb") as stream:
             owned = os.fstat(stream.fileno())
             if mode is not None and os.name != "nt":
                 # Restrict the empty temporary before any sensitive bytes enter it.
@@ -163,9 +188,9 @@ def atomic_write(
             stream.write(content if isinstance(content, bytes) else content.replace("\n", os.linesep).encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
-        if not os.path.samestat(owned, temporary.lstat()):
+        if not os.path.samestat(owned, io_temp.lstat()):
             raise BackupError("checkpoint temporary file identity changed")
-        os.replace(temporary, path)
+        replace_file_with_retry(temporary, path)
         if os.name != "nt":
             descriptor = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
@@ -173,8 +198,10 @@ def atomic_write(
             finally:
                 os.close(descriptor)
     finally:
-        if owned is not None and temporary.exists() and os.path.samestat(owned, temporary.lstat()):
-            temporary.unlink()
+        if owned is not None:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(owned, io_temp.lstat()):
+                    io_temp.unlink()
 
 
 def atomic_json(path: Path, value: object, *, sort_keys: bool = False) -> None:
@@ -196,30 +223,38 @@ class _ClosedWalChangedError(sqlite3.OperationalError):
 
 
 def _sqlite_sidecars_present(path: Path) -> bool:
-    return any(os.path.lexists(path.with_name(path.name + suffix)) for suffix in ("-wal", "-shm", "-journal"))
+    return any(
+        os.path.lexists(extended_path(path.with_name(path.name + suffix))) for suffix in ("-wal", "-shm", "-journal")
+    )
 
 
 def _sqlite_header_stamp(path: Path) -> tuple[int, int, int, int, int, bytes]:
-    info = path.stat()
-    with path.open("rb") as stream:
+    io_path = extended_path(path)
+    info = io_path.stat()
+    with io_path.open("rb") as stream:
         header = stream.read(100)
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, header)
 
 
 @contextmanager
 def readonly_sqlite(
-    path: Path, *, timeout: float = 5.0, immutable_when_closed: bool = True
+    path: Path, *, timeout: float = 5.0, immutable_when_closed: bool = True, allow_attach_scratch: bool = False
 ) -> Iterator[sqlite3.Connection]:
     """Read SQLite without creating empty WAL/SHM sidecars on a cleanly closed WAL file."""
     stamp: tuple[int, int, int, int, int, bytes] | None = None
-    uri = f"{path.as_uri()}?mode=ro"
     if immutable_when_closed and not _sqlite_sidecars_present(path):
         candidate = _sqlite_header_stamp(path)
         header = candidate[5]
         if len(header) >= 20 and header[:16] == b"SQLite format 3\x00" and header[18:20] == b"\x02\x02":
             stamp = candidate
-            uri = f"{path.as_uri()}?mode=ro&immutable=1"
-    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    conn = connect_readonly_sqlite(
+        path,
+        timeout=timeout,
+        immutable=stamp is not None,
+        query_only=not allow_attach_scratch,
+        allow_attach_scratch=allow_attach_scratch,
+        row_factory=None,
+    )
     try:
         yield conn
     finally:
@@ -238,7 +273,7 @@ def _copy_verified_sqlite(
     writer: sqlite3.Connection | None = None
     try:
         with readonly_sqlite(source_path, immutable_when_closed=immutable_when_closed) as reader:
-            writer = sqlite3.connect(destination_path)
+            writer = sqlite3.connect(extended_path(destination_path))
             reader.backup(writer, pages=256, progress=lambda _status, _remaining, _total: check_backup_deadline())
             writer.commit()
         writer.execute("PRAGMA journal_mode=DELETE")
@@ -253,10 +288,15 @@ def _copy_verified_sqlite(
         check_backup_deadline()
         if quick.lower() != "ok":
             raise BackupError(f"backup quick_check failed: {quick}")
+        dest_io = (
+            extended_path(destination_path)
+            if os.name == "nt" and len(str(destination_path)) >= 240
+            else destination_path
+        )
         structural: dict[str, Any] = {
             "format": "scope-recall-p15-sqlite-backup/1",
-            "backup_sha256": sha256(destination_path),
-            "size_bytes": destination_path.stat().st_size,
+            "backup_sha256": sha256(dest_io),
+            "size_bytes": dest_io.stat().st_size,
             "user_version": int(writer.execute("PRAGMA user_version").fetchone()[0]),
             "application_id": int(writer.execute("PRAGMA application_id").fetchone()[0]),
             "quick_check": quick,
@@ -280,12 +320,23 @@ def backup_sqlite(
     """Create a consistent, verified backup into a new isolated path."""
     source_path = safe_path(source, must_exist=True)
     destination_path = safe_path(destination)
-    if source_path == destination_path or source_path.is_symlink() or not source_path.is_file():
+    source_io = extended_path(source_path) if os.name == "nt" and len(str(source_path)) >= 240 else source_path
+    dest_io = (
+        extended_path(destination_path) if os.name == "nt" and len(str(destination_path)) >= 240 else destination_path
+    )
+    if source_path == destination_path or source_io.is_symlink() or not source_io.is_file():
         raise BackupError("invalid source database")
-    if destination_path.exists() or destination_path.is_symlink():
+    if dest_io.exists() or dest_io.is_symlink():
         raise BackupError("refusing to overwrite existing backup")
     manifest_path = safe_path(manifest) if manifest is not None else None
-    if manifest_path is not None and (manifest_path in {source_path, destination_path} or manifest_path.exists()):
+    manifest_io = (
+        extended_path(manifest_path)
+        if manifest_path is not None and os.name == "nt" and len(str(manifest_path)) >= 240
+        else manifest_path
+    )
+    if manifest_path is not None and (
+        manifest_path in {source_path, destination_path} or (manifest_io is not None and manifest_io.exists())
+    ):
         raise BackupError("refusing to overwrite existing backup manifest")
     create_output(destination_path)
     try:
@@ -297,10 +348,10 @@ def backup_sqlite(
             source_path, destination_path, automatic_upgrade=automatic_upgrade, immutable_when_closed=False
         )
     structural = seal_backup_manifest(structural)
-    if manifest_path is not None:
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    if manifest_path is not None and manifest_io is not None:
+        manifest_io.parent.mkdir(parents=True, exist_ok=True)
         safe_path(manifest_path)
-        with manifest_path.open("x", encoding="utf-8") as stream:
+        with manifest_io.open("x", encoding="utf-8") as stream:
             stream.write(json.dumps(structural, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
     return {"backup_path": str(destination_path), **structural}
 

@@ -84,12 +84,21 @@ def _candidate_failure(
     return verdict(code=code, mutate=mutate)
 
 
+class _StaleCandidateWrite(Exception):
+    """Abort a verdict write transaction when completing the work item loses its lease."""
+
+    def __init__(self, mutation) -> None:
+        self.outcome = work_result(mutation)
+        super().__init__(self.outcome)
+
+
 def _defer_short_candidate_lease(tx, item, now, *, began: bool = False):
     """Refund the claim when its remaining window cannot support a request."""
     code = "lease_ending"
-    if began:
+    mutation = tx.work.defer_without_attempt(*item.lease, now=now, error_code=code, seconds=1)
+    if mutation.disposition != "stale" and began:
         tx.candidates._release_attempt(item.subject_revision, code, code)
-    return tx.work.defer_without_attempt(*item.lease, now=now, error_code=code, seconds=1)
+    return mutation
 
 
 def _apply_verdict(tx, item, current, value, live_sources, now):
@@ -242,6 +251,8 @@ def _record_verdict(tx, item, evaluation, dependencies, value, result_digest: st
         reason=reason,
         result_digest=result_digest,
     )
+    if mutation.disposition == "stale":
+        raise _StaleCandidateWrite(mutation)
     applied_head = tx.claims.version(applied.ref, applied.revision)
     if (applied.ref, applied.revision) != (
         current.candidate.ref,
@@ -268,7 +279,7 @@ def _coerce_unpromoted_verdict(raw: _T) -> _T | str:
     encoded = raw.strip()
     if encoded.startswith("```"):
         lines = encoded.splitlines()
-        if len(lines) >= 3 and lines[0].strip() in {"```", "```json"} and lines[-1].strip() == "```":
+        if len(lines) >= 3 and lines[0].strip().lower() in {"```", "```json"} and lines[-1].strip() == "```":
             encoded = "\n".join(lines[1:-1]).strip()
     try:
         parsed = json.loads(encoded)
@@ -425,6 +436,8 @@ def _publish_candidate_verdict(storage, clock, context, item, attempt, response,
             if not tx.work._verify_lease(*item.lease, now=now):
                 return stale_result(tx, item)
             return _record_verdict(tx, item, evaluation, dependencies, value, result_digest, now)
+    except _StaleCandidateWrite as exc:
+        return exc.outcome
     except ContractError as exc:
         code = exc.code or "DERIVATION_INVALID"
         if code in {"SOURCE_MISSING", "VERSION_CONFLICT", "ACCESS_DENIED"}:

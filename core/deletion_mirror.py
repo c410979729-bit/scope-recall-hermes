@@ -27,7 +27,7 @@ from .deletion_mirror_checkpoint import (
 from .deletion_mirror_validation import DELETION_MIRROR_FORMAT, decode_mirror_record
 from .file_lock import advisory_file_lock
 from .restore import deletion_operation_record
-from .retained_artifacts import extended_path
+from .retained_artifacts import extended_path, is_link_reparse, is_macos_system_symlink
 
 DELETION_MIRROR_FILENAME = "deletion-mirror.jsonl"
 DELETION_MIRROR_LAG_FILENAME = "deletion-mirror-lag.json"
@@ -112,7 +112,7 @@ def _safe_mirror(path: Path) -> Path:
             info = extended_path(part).lstat()
         except FileNotFoundError:
             continue
-        if part.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+        if is_link_reparse(info) and not (part != path and is_macos_system_symlink(part)):
             raise ValueError("mirror paths cannot use links or reparse points")
     return extended_path(path)
 
@@ -202,7 +202,7 @@ def _catchup(
         target.open("a+b") as stream,
         _safe_mirror(data_directory / DELETION_MIRROR_CHECKPOINT_FILENAME).open("a+b") as cache_stream,
     ):
-        with readonly_sqlite(db_path) as conn:
+        with readonly_sqlite(db_path, allow_attach_scratch=True) as conn:
             conn.row_factory = sqlite3.Row
 
             def validate_files():

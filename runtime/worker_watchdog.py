@@ -40,6 +40,65 @@ from .worker_launch import (
 #: honours that deadline has already written its receipt and exited; one still
 #: running after the grace is hung, and its tree is killed.
 KILL_GRACE_SECONDS = 5.0
+#: Windows process-creation flag that holds the primary thread suspended until Job assignment completes,
+#: preventing venv launcher trampolines (such as ``uv``) from spawning a real Python child outside the job.
+_CREATE_SUSPENDED = 0x00000004
+
+
+def _resume_windows_process(pid: int) -> None:
+    """Resume the primary thread of a suspended Windows child after it is assigned to a Job Object."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class _ThreadEntry32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG),
+            ("tpDeltaPri", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ThreadEntry32)]
+    kernel.Thread32First.restype = wintypes.BOOL
+    kernel.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ThreadEntry32)]
+    kernel.Thread32Next.restype = wintypes.BOOL
+    kernel.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenThread.restype = wintypes.HANDLE
+    kernel.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel.ResumeThread.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+
+    snap = kernel.CreateToolhelp32Snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    resumed = 0
+    try:
+        entry = _ThreadEntry32()
+        entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+        ok = kernel.Thread32First(snap, ctypes.byref(entry))
+        while ok:
+            if entry.th32OwnerProcessID == pid:
+                thread_handle = kernel.OpenThread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                if thread_handle:
+                    try:
+                        if kernel.ResumeThread(thread_handle) != 0xFFFFFFFF:
+                            resumed += 1
+                    finally:
+                        kernel.CloseHandle(thread_handle)
+            ok = kernel.Thread32Next(snap, ctypes.byref(entry))
+    finally:
+        kernel.CloseHandle(snap)
+    if resumed == 0:
+        raise OSError("worker_resume_failed")
 
 
 class _OwnedWindowsJob:
@@ -189,7 +248,7 @@ def _wait_for_prior_worker(pid: int, deadline: float) -> bool:
         kernel.CloseHandle.restype = wintypes.BOOL
         handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE only.
         if not handle:
-            if ctypes.get_last_error() == 87:  # Already exited.
+            if ctypes.get_last_error() in (5, 87):  # Already exited (or PID reused by an inaccessible process).
                 return True
             raise ctypes.WinError(ctypes.get_last_error())
         try:
@@ -216,7 +275,12 @@ def _wait_for_prior_worker(pid: int, deadline: float) -> bool:
 
 
 def _spawn_worker(
-    config_path: Path, python_executable: Path, deadline: float, *, job_kind: str = "drain"
+    config_path: Path,
+    python_executable: Path,
+    deadline: float,
+    *,
+    job_kind: str = "drain",
+    suspended: bool = False,
 ) -> subprocess.Popen[str]:
     # A monotonic reading means nothing in another process: hand the child
     # the same instant in epoch seconds, as an argument only it receives.
@@ -230,6 +294,9 @@ def _spawn_worker(
     ]
     if job_kind in {"backup", "upgrade"}:
         command.append(job_kind)
+    flags = detached_creationflags()
+    if suspended and os.name == "nt":
+        flags |= _CREATE_SUSPENDED
     return subprocess.Popen(
         command,
         cwd=str(Path(__file__).resolve().parents[1]),
@@ -240,9 +307,45 @@ def _spawn_worker(
         text=True,
         encoding="utf-8",
         errors="replace",
-        creationflags=detached_creationflags(),
+        creationflags=flags,
         start_new_session=(os.name != "nt"),
     )
+
+
+_SPAWN_WORKER_DEFAULT = _spawn_worker
+
+
+def _spawn_owned_worker(
+    config_path: Path,
+    python_executable: Path,
+    deadline: float,
+    *,
+    job_kind: str,
+    job: _OwnedWindowsJob,
+) -> subprocess.Popen[str]:
+    """Spawn the worker child, assign it to the enclosing Job Object before execution, and resume it."""
+    suspend_spawn = os.name == "nt" and _spawn_worker is _SPAWN_WORKER_DEFAULT
+    if job_kind in {"backup", "upgrade"}:
+        child = (
+            _spawn_worker(config_path, python_executable, deadline, job_kind=job_kind, suspended=True)
+            if suspend_spawn
+            else _spawn_worker(config_path, python_executable, deadline, job_kind=job_kind)
+        )
+    else:
+        child = (
+            _spawn_worker(config_path, python_executable, deadline, suspended=True)
+            if suspend_spawn
+            else _spawn_worker(config_path, python_executable, deadline)
+        )
+    try:
+        if not job.assign(child):
+            raise OSError("worker_job_assignment_failed")
+        if suspend_spawn:
+            _resume_windows_process(child.pid)
+    except BaseException:
+        _kill_tree(child, job)
+        raise
+    return child
 
 
 def _release_worker(child: subprocess.Popen[str]) -> None:
@@ -438,13 +541,7 @@ def _run_once(
         started_at = utc_now()
         ownership.enter_context(_maintenance_ownership(config, job_kind))
         job = _OwnedWindowsJob()
-        child = (
-            _spawn_worker(config_path, python_executable, deadline, job_kind=job_kind)
-            if job_kind in {"backup", "upgrade"}
-            else _spawn_worker(config_path, python_executable, deadline)
-        )
-        if not job.assign(child):
-            raise OSError("worker_job_assignment_failed")
+        child = _spawn_owned_worker(config_path, python_executable, deadline, job_kind=job_kind, job=job)
         # Read while it runs: a receipt is larger than a pipe, and an owner that
         # waits for exit first leaves the child blocked in write with its work
         # already done.

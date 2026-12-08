@@ -39,8 +39,130 @@ import types
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote, urlparse
 
+from .retained_artifacts import extended_path
 from .writer_lease import TruthWriterBusyError, TruthWriterLease
+
+
+def _windows_long_path(db_path: Path) -> bool:
+    """Return True when a Windows path exceeds the legacy MAX_PATH boundary."""
+    return os.name == "nt" and len(str(db_path)) >= 240
+
+
+def _io_path(path: Path) -> Path:
+    """Apply the Win32 extended-length prefix only when a Windows path approaches MAX_PATH."""
+    return extended_path(path) if _windows_long_path(path) else path
+
+
+def _sqlite_uri(db_path: Path, *params: str) -> str:
+    """Build a SQLite URI, rewriting Windows UNC authorities to SQLite's 4-slash form."""
+    raw = os.fspath(db_path)
+    if os.name == "nt":
+        lowered = raw.lower()
+        if lowered.startswith("\\\\?\\unc\\"):
+            db_path = Path("\\\\" + raw[8:])
+        elif raw.startswith("\\\\?\\"):
+            db_path = Path(raw[4:])
+    uri = db_path.as_uri()
+    if os.name == "nt" and uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file:////" + uri[len("file://") :]
+    return f"{uri}?{'&'.join(params)}" if params else uri
+
+
+def _uri_open_fallback_allowed(exc: sqlite3.OperationalError) -> bool:
+    """Only fall back from SQLite URI mode on path/URI open errors, never on lock contention."""
+    message = str(exc).casefold()
+    return "unable to open database file" in message or "invalid uri" in message
+
+
+_WRITE_ACTIONS = frozenset(
+    getattr(sqlite3, name)
+    for name in (
+        "SQLITE_INSERT",
+        "SQLITE_UPDATE",
+        "SQLITE_DELETE",
+        "SQLITE_CREATE_TABLE",
+        "SQLITE_CREATE_INDEX",
+        "SQLITE_CREATE_TRIGGER",
+        "SQLITE_CREATE_VIEW",
+        "SQLITE_CREATE_VTABLE",
+        "SQLITE_DROP_TABLE",
+        "SQLITE_DROP_INDEX",
+        "SQLITE_DROP_TRIGGER",
+        "SQLITE_DROP_VIEW",
+        "SQLITE_DROP_VTABLE",
+        "SQLITE_ALTER_TABLE",
+        "SQLITE_REINDEX",
+        "SQLITE_ANALYZE",
+    )
+    if hasattr(sqlite3, name)
+)
+_READONLY_PRAGMAS = frozenset(
+    {
+        "table_info",
+        "table_xinfo",
+        "table_list",
+        "index_list",
+        "index_info",
+        "index_xinfo",
+        "foreign_key_list",
+        "foreign_key_check",
+        "database_list",
+        "compile_options",
+        "collation_list",
+        "integrity_check",
+        "quick_check",
+    }
+)
+_VACUUM_ACTION = getattr(sqlite3, "SQLITE_VACUUM", None)
+_PRAGMA_ACTION = getattr(sqlite3, "SQLITE_PRAGMA", None)
+_ATTACH_ACTION = getattr(sqlite3, "SQLITE_ATTACH", None)
+
+
+def _same_database_target(candidate_raw: str, main_path: Path) -> bool:
+    text = candidate_raw.strip()
+    if not text or text == ":memory:":
+        return False
+    if text.lower().startswith("file:"):
+        parsed = urlparse(text)
+        raw_path = unquote(parsed.path)
+        if os.name == "nt" and len(raw_path) >= 3 and raw_path[0] == "/" and raw_path[2] == ":":
+            raw_path = raw_path[1:]
+        target = Path(os.path.abspath(raw_path))
+    else:
+        target = Path(os.path.abspath(os.path.expanduser(text)))
+    try:
+        if os.path.samefile(os.fspath(_io_path(target)), os.fspath(_io_path(main_path))):
+            return True
+    except OSError:
+        pass
+    return os.path.normcase(os.path.normpath(os.fspath(target))) == os.path.normcase(
+        os.path.normpath(os.fspath(main_path))
+    )
+
+
+def _make_main_readonly_authorizer(
+    main_path: Path, *, allow_attach_scratch: bool = False
+) -> Callable[[int, object, object, str | None, object], int]:
+    """Keep ``main`` strictly read-only even when ``query_only=False`` for scratch caches."""
+    writable_dbs = frozenset({"mirror_cache", "temp"}) if allow_attach_scratch else frozenset()
+
+    def _authorize(action: int, arg1: object, arg2: object, db_name: str | None, _trigger: object) -> int:
+        if _VACUUM_ACTION is not None and action == _VACUUM_ACTION:
+            return sqlite3.SQLITE_DENY
+        if _ATTACH_ACTION is not None and action == _ATTACH_ACTION:
+            blocked = not allow_attach_scratch or (isinstance(arg1, str) and _same_database_target(arg1, main_path))
+            return sqlite3.SQLITE_DENY if blocked else sqlite3.SQLITE_OK
+        if _PRAGMA_ACTION is not None and action == _PRAGMA_ACTION:
+            allowed = db_name in writable_dbs or arg2 is None or str(arg1 or "").lower() in _READONLY_PRAGMAS
+            return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
+        if action in _WRITE_ACTIONS and db_name not in writable_dbs:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    return _authorize
+
 
 TruthDatabaseMode = Literal["ro", "rw", "rwc"]
 _DEFAULT_ISOLATION_LEVEL = object()
@@ -124,7 +246,7 @@ def is_live_truth_database_path(path: str | Path) -> bool:
         return True
     sibling = candidate.parent / CANONICAL_LIVE_TRUTH_FILENAME
     try:
-        return bool(os.path.samefile(os.fspath(candidate), os.fspath(sibling)))
+        return bool(os.path.samefile(os.fspath(_io_path(candidate)), os.fspath(_io_path(sibling))))
     except OSError:
         return False
 
@@ -357,11 +479,13 @@ def _harden_mutable_truth_path(path: Path, *, create: bool) -> None:
     """
 
     parent = path.parent
-    if path.is_symlink() or parent.is_symlink():
+    io_path = _io_path(path)
+    io_parent = _io_path(parent)
+    if io_path.is_symlink() or io_parent.is_symlink():
         raise TruthDatabaseConnectionError("SQLite truth storage cannot use symlink paths")
     if create:
-        parent.mkdir(parents=True, exist_ok=True, mode=TRUTH_DIRECTORY_MODE)
-    if path.is_symlink() or parent.is_symlink():
+        io_parent.mkdir(parents=True, exist_ok=True, mode=TRUTH_DIRECTORY_MODE)
+    if io_path.is_symlink() or io_parent.is_symlink():
         raise TruthDatabaseConnectionError("SQLite truth storage cannot use symlink paths")
     if not _descriptor_permissions_supported():
         return
@@ -475,18 +599,13 @@ def _truth_database_target(path: str | Path, mode: str) -> tuple[str | Path, boo
     db_path = Path(os.path.abspath(os.fspath(Path(path).expanduser())))
     if mode in {"rw", "rwc"}:
         _harden_mutable_truth_path(db_path, create=mode == "rwc")
-    elif not db_path.is_file():
+    if mode != "rwc" and not _io_path(db_path).is_file():
         raise sqlite3.OperationalError(f"SQLite truth database does not exist: {db_path}")
-    # SQLite's Windows URI parser rejects otherwise-valid filenames containing
-    # URI metacharacters even when they are percent-encoded.  A plain filesystem
-    # path has no query-string surface; mode semantics are already enforced by
-    # the existence/hardening checks above and query_only below.
-    if os.name == "nt" and any(character in str(db_path) for character in "?#%"):
-        database: str | Path = db_path
-        uri = False
-    else:
-        database = f"{db_path.as_uri()}?mode={mode}"
-        uri = True
+    # ``_sqlite_uri()`` percent-encodes ``#`` and ``%`` and normalizes Windows UNC
+    # authorities cleanly for SQLite URI mode; long Windows paths fall back to
+    # extended-length plain paths only if URI open fails on a host with ``LongPathsEnabled=0``.
+    database: str | Path = _sqlite_uri(db_path, f"mode={mode}")
+    uri = True
     lease = None
     if mode in {"rw", "rwc"} and is_live_truth_database_path(db_path):
         lease = TruthWriterLease(db_path.parent, role="truth_connection")
@@ -547,7 +666,17 @@ def connect_truth_database(
         kwargs["factory"] = _LeasedTruthConnection
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(database, **kwargs)
+        try:
+            conn = sqlite3.connect(database, **kwargs)
+        except sqlite3.OperationalError as exc:
+            raw_path = os.fspath(path)
+            if raw_path == ":memory:" or not _uri_open_fallback_allowed(exc):
+                raise
+            db_path = Path(os.path.abspath(os.fspath(Path(path).expanduser())))
+            if not _windows_long_path(db_path) or (normalized_mode != "rwc" and not _io_path(db_path).is_file()):
+                raise
+            plain_kwargs = {**kwargs, "uri": False}
+            conn = sqlite3.connect(extended_path(db_path), **plain_kwargs)
         if lease is not None:
             if not isinstance(conn, _LeasedTruthConnection):
                 raise TruthDatabaseConnectionError("SQLite truth connection factory did not bind the writer lease")
@@ -565,6 +694,82 @@ def connect_truth_database(
         raise
 
 
+def connect_readonly_sqlite(
+    path: str | Path,
+    *,
+    timeout: float = 5.0,
+    immutable: bool = False,
+    readonly_shm: bool = False,
+    query_only: bool = True,
+    allow_attach_scratch: bool = False,
+    row_factory: Any = sqlite3.Row,
+) -> sqlite3.Connection:
+    """Open any existing SQLite file read-only across long Windows paths and ``#/%`` filenames."""
+    db_path = Path(os.path.abspath(os.fspath(Path(path).expanduser())))
+    io_path = _io_path(db_path)
+    if not io_path.is_file():
+        raise sqlite3.OperationalError(f"SQLite database does not exist: {db_path}")
+    params = ["mode=ro"]
+    if immutable:
+        params.append("immutable=1")
+    if readonly_shm:
+        params.append("readonly_shm=1")
+    uri = _sqlite_uri(db_path, *params)
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=float(timeout))
+    except sqlite3.OperationalError as exc:
+        # Only fall back to a plain extended-length path on Windows hosts with
+        # LongPathsEnabled=0 when neither immutable nor readonly_shm was required
+        # (dropping those URI flags on a closed WAL snapshot would create sidecars)
+        # and query_only=True enforces read-only protection on the plain handle.
+        if (
+            not _uri_open_fallback_allowed(exc)
+            or not _windows_long_path(db_path)
+            or immutable
+            or readonly_shm
+            or not query_only
+            or not io_path.is_file()
+        ):
+            raise
+        conn = sqlite3.connect(extended_path(db_path), uri=False, timeout=float(timeout))
+    try:
+        if query_only:
+            require_query_only(conn)
+        else:
+            conn.set_authorizer(_make_main_readonly_authorizer(db_path, allow_attach_scratch=allow_attach_scratch))
+        conn.row_factory = row_factory
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def connect_existing_sqlite(
+    path: str | Path,
+    *,
+    timeout: float = 5.0,
+    check_same_thread: bool = True,
+) -> sqlite3.Connection:
+    """Open an existing non-truth SQLite file read-write without creating it when missing."""
+    db_path = Path(os.path.abspath(os.fspath(Path(path).expanduser())))
+    io_path = _io_path(db_path)
+    if not io_path.is_file():
+        raise sqlite3.OperationalError(f"SQLite database does not exist: {db_path}")
+    try:
+        return sqlite3.connect(
+            _sqlite_uri(db_path, "mode=rw"),
+            uri=True,
+            timeout=float(timeout),
+            check_same_thread=bool(check_same_thread),
+        )
+    except sqlite3.OperationalError as exc:
+        if not _uri_open_fallback_allowed(exc) or not _windows_long_path(db_path) or not io_path.is_file():
+            raise
+        return sqlite3.connect(
+            extended_path(db_path), uri=False, timeout=float(timeout), check_same_thread=bool(check_same_thread)
+        )
+
+
 __all__ = [
     "CANONICAL_LIVE_TRUTH_FILENAME",
     "TRUTH_DATABASE_MODE",
@@ -572,6 +777,8 @@ __all__ = [
     "TruthDatabaseCleanupError",
     "TruthDatabaseConnectionError",
     "TruthDatabaseMode",
+    "connect_existing_sqlite",
+    "connect_readonly_sqlite",
     "connect_truth_database",
     "is_live_truth_database_path",
     "require_foreign_keys",

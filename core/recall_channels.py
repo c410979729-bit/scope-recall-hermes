@@ -165,25 +165,6 @@ def _corpus_term_stats(tx: Any, question: str, *, remaining: float | None = None
     return freqs, total
 
 
-def _conversational_corpus_size(tx: Any, *, remaining: float | None = None) -> int:
-    """Read and cache conversational turn count (`user` and `assistant`) for CJK bigram ubiquity."""
-    if not hasattr(tx, "_check") or not hasattr(tx, "remembered"):
-        return 0
-    cache = getattr(tx, "_cache", None)
-    key = ("conversational_corpus_size",)
-    if _deadline_expired(remaining) and (not isinstance(cache, dict) or key not in cache):
-        return 0
-    conn = tx._check()
-    return int(
-        tx.remembered(
-            key,
-            lambda: int(
-                conn.execute("SELECT COUNT(*) FROM source_events WHERE role IN ('user','assistant')").fetchone()[0] or 0
-            ),
-        )
-    )
-
-
 def _has_rare_identifier(tx: Any, question: str, *, remaining: float | None = None) -> bool:
     """Whether ``question`` names a store-specific identifier rather than a ubiquitous technical token."""
     identifiers = tuple(sorted(hard_identifiers(question)))[:_STAT_TERM_CAP]
@@ -583,7 +564,15 @@ class RecallChannels:
             seeds.append(replace(representative, fusion_score=fusion, semantic_score=semantic))
         return tuple(seeds)
 
-    def _automatic_floor(self, tx, candidate: CandidateRef, context: SearchContext, gaps: list[str]) -> bool:
+    def _automatic_floor(
+        self,
+        tx,
+        candidate: CandidateRef,
+        context: SearchContext,
+        gaps: list[str],
+        *,
+        stats_cache: dict[str, tuple[dict[str, int] | None, int]] | None = None,
+    ) -> bool:
         """Apply the channel floor before fusion and relation expansion.
 
         Storage reports lexical matches, including credited synonyms. Ports
@@ -593,10 +582,19 @@ class RecallChannels:
         question = self._admission_query(context)
         if candidate.source == "dated" and context.time is not None:
             question = context.time.rest
+
+        def stats_for(text: str) -> tuple[dict[str, int] | None, int]:
+            if stats_cache is not None and text in stats_cache:
+                return stats_cache[text]
+            loaded = _corpus_term_stats(tx, text, remaining=self._remaining(context))
+            if stats_cache is not None:
+                stats_cache[text] = loaded
+            return loaded
+
         freqs: dict[str, int] | None = None
         corpus_size = 0
         if candidate.source == "vector":
-            freqs, corpus_size = _corpus_term_stats(tx, question, remaining=self._remaining(context))
+            freqs, corpus_size = stats_for(question)
             base = (
                 self.policy.vector_threshold if self.policy.vector_threshold is not None else BUILTIN_VECTOR_THRESHOLD
             )
@@ -614,7 +612,7 @@ class RecallChannels:
                     return False
                 obj = self.storage_reader.hydrate(tx, candidate, context)
                 candidate = replace(candidate, matched_query_terms=_matched_statement_terms(question, obj))
-            freqs, corpus_size = _corpus_term_stats(tx, question, remaining=self._remaining(context))
+            freqs, corpus_size = stats_for(question)
         if self.policy.automatic_admission(
             candidate,
             question,
@@ -630,7 +628,14 @@ class RecallChannels:
         return False
 
     def _qualified_candidates(
-        self, tx, raw: list[CandidateRef], context: SearchContext, gaps: list[str], pool: _VectorPool | None = None
+        self,
+        tx,
+        raw: list[CandidateRef],
+        context: SearchContext,
+        gaps: list[str],
+        pool: _VectorPool | None = None,
+        *,
+        floor_cache: dict[tuple, bool] | None = None,
     ):
         """Require a passing channel per object, retaining its admitted ranking signals.
 
@@ -649,12 +654,36 @@ class RecallChannels:
         admitted = [candidate for candidate in raw if self._admit(candidate, context)]
         if not context.automatic_injection:
             return admitted
-        passing = [
-            candidate
-            for candidate in raw
-            if f"{candidate.ref}@{candidate.revision}" not in context.current_source_refs
-            and self._automatic_floor(tx, candidate, context, gaps)
-        ]
+        stats_cache: dict[str, tuple[dict[str, int] | None, int]] = {}
+        prefetch = getattr(self.storage_reader, "prefetch", None)
+        if prefetch is not None and self._remaining(context) > 0:
+            to_prefetch = tuple(
+                candidate
+                for candidate in raw
+                if f"{candidate.ref}@{candidate.revision}" not in context.current_source_refs
+                and candidate.matched_query_terms is None
+                and candidate.source not in {"exact_ref", "scoped", "relation"}
+                and (
+                    floor_cache is None
+                    or (candidate.key, candidate.source, candidate.vector_score, candidate.matched_query_terms)
+                    not in floor_cache
+                )
+            )
+            if to_prefetch:
+                prefetch(tx, to_prefetch, context)
+        passing = []
+        for candidate in raw:
+            if f"{candidate.ref}@{candidate.revision}" in context.current_source_refs:
+                continue
+            cache_key = (candidate.key, candidate.source, candidate.vector_score, candidate.matched_query_terms)
+            if floor_cache is not None and cache_key in floor_cache:
+                ok = floor_cache[cache_key]
+            else:
+                ok = self._automatic_floor(tx, candidate, context, gaps, stats_cache=stats_cache)
+                if floor_cache is not None:
+                    floor_cache[cache_key] = ok
+            if ok:
+                passing.append(candidate)
         keys = {candidate.key for candidate in passing}
         qualified = [candidate for candidate in admitted if candidate.key in keys]
         if context.time is None:
@@ -708,12 +737,15 @@ class RecallChannels:
             return ()
         raw: list[CandidateRef] = []
         pool = _VectorPool()
+        floor_cache: dict[tuple, bool] = {}
 
         def admitted(*, quiet: bool = False) -> tuple[CandidateRef, ...]:
             # Deadline exits still pass every collected candidate through the
             # same current-source and channel qualification gate.  A quiet pass
             # re-qualifies what an earlier pass already counted the rejections of.
-            accepted = self._qualified_candidates(tx, raw, context, [] if quiet else gaps, pool)
+            accepted = self._qualified_candidates(
+                tx, raw, context, [] if quiet else gaps, pool, floor_cache=floor_cache
+            )
             return self._fuse_candidates(accepted, seen)
 
         if self._collect_sql(tx, context, gaps, raw, budget):

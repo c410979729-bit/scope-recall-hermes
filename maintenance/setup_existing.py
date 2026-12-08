@@ -19,7 +19,11 @@ def _read(path: Path, *, yaml_file: bool = False):
     if path.stat().st_size > RUNTIME_CONFIG_LIMIT:
         raise InstallError("host registration exceeds the supported size")
     text = path.read_text(encoding="utf-8-sig")
-    return yaml.safe_load(text) if yaml_file else json.loads(text)
+    if yaml_file:
+        from .install_dsh import _Loader
+
+        return yaml.load(text, Loader=_Loader)
+    return json.loads(text)
 
 
 def _argument(args: list[str], name: str) -> str:
@@ -58,8 +62,9 @@ def _catalog_target(target: Path, user_root: Path) -> Path:
                 remote = isinstance(source, dict) and source.get("source", "local") != "local"
                 if remote or not isinstance(relative, str):
                     raise InstallError("existing marketplace connector is not a local plugin")
-                candidate = (user_root / relative).resolve()
-                if not candidate.is_relative_to(user_root):
+                resolved_root = user_root.resolve()
+                candidate = (resolved_root / relative).resolve()
+                if not candidate.is_relative_to(resolved_root):
                     raise InstallError("local marketplace plugin is outside its declared root")
                 local_candidates.add(candidate)
         if len(local_candidates) > 1:

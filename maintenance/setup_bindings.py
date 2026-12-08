@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 from scope_recall.adapters.hermes.installation import build_installation_manifest
 from scope_recall.adapters.hermes.shared_entries import read_shared_payload
 from scope_recall.contracts import READ_ONLY_CLIENT_HOSTS
+from scope_recall.core.truth_connection import connect_readonly_sqlite
 
 from .install_common import InstallError
 from .install_hermes import profile_identity
@@ -38,8 +38,7 @@ def profile_repair(home: Path) -> dict | None:
     if "agent_identity" in record or payload["agent_id"] != "scope-recall":
         raise InstallError("Hermes entry identity differs from its profile; preserve the existing binding")
     database = pointer.root / "memory.sqlite3"
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA query_only=ON")
+    with closing(connect_readonly_sqlite(database, row_factory=None)) as db:
         count = db.execute("SELECT count(*) FROM source_events WHERE entry_id=?", (pointer.entry_id,)).fetchone()[0]
     if count:
         raise InstallError(

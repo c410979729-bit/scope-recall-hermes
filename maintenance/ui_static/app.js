@@ -255,7 +255,7 @@ async function loadQuarantine(more) {
       const confirm = node("button", t("confirmObservation"), row);
       confirm.addEventListener("click", () => run(() => preview({action: "revise", ref: item.ref, expected_revision: item.revision, value: item.content})));
       const inspect = node("button", t("claim"), row);
-      inspect.addEventListener("click", () => run(() => detail(item.ref)));
+      inspect.addEventListener("click", () => run(async () => { await loadPage("browse"); await detail(item.ref); }));
     } else if (item.category !== "adoption") {
       const release = node("button", t("releaseQuarantine"), row);
       release.addEventListener("click", () => run(() => preview({action: "release-quarantine", ref: item.ref, expected_revision: item.revision})));
@@ -443,23 +443,27 @@ $("export-form").addEventListener("submit", (event) => {
 $("cancel").addEventListener("click", () => { reviewId = null; $("review").hidden = true; });
 $("confirm").addEventListener("click", () => run(async () => {
   $("confirm").disabled = true;
-  const data = await request("confirm", {id: reviewId, confirmed: true}, true);
-  reviewId = null;
-  $("review").hidden = true;
-  display("receipt-data", data);
-  $("receipt").hidden = false;
-  if (["health-entity", "health-merge", "health-choose"].includes(data.action)) {
-    if (currentPage === "health") await loadHealth(false);
+  try {
+    const data = await request("confirm", {id: reviewId, confirmed: true}, true);
+    reviewId = null;
+    $("review").hidden = true;
+    display("receipt-data", data);
+    $("receipt").hidden = false;
+    if (["health-entity", "health-merge", "health-choose"].includes(data.action)) {
+      if (currentPage === "health") await loadHealth(false);
+    }
+    if (data.action === "health-undo" && currentPage === "health") await loadHealth(false);
+    if (["forget", "forget-session"].includes(data.action)) $("detail").hidden = true;
+    if (["revise", "mute", "unmute", "importance"].includes(data.action) && selected) await detail(selected.ref);
+    if (currentPage === "handoffs") await loadHandoffs(false);
+    if (currentPage === "entries") await loadEntries();
+    if (currentPage === "reviews") await loadReviews(false);
+    if (currentPage === "quarantine") await loadQuarantine(false);
+    if (currentPage === "private") privateState(await request("private"));
+    $("receipt").scrollIntoView({block: "start"});
+  } finally {
+    $("confirm").disabled = false;
   }
-  if (data.action === "health-undo" && currentPage === "health") await loadHealth(false);
-  if (["forget", "forget-session"].includes(data.action)) $("detail").hidden = true;
-  if (["revise", "mute", "unmute"].includes(data.action) && selected) await detail(selected.ref);
-  if (currentPage === "handoffs") await loadHandoffs(false);
-  if (currentPage === "entries") await loadEntries();
-  if (currentPage === "reviews") await loadReviews(false);
-  if (currentPage === "quarantine") await loadQuarantine(false);
-  if (currentPage === "private") privateState(await request("private"));
-  $("receipt").scrollIntoView({block: "start"});
 }));
 $("recall-filters").addEventListener("submit", (event) => { event.preventDefault(); run(() => loadRecalls(false)); });
 $("recall-next").addEventListener("click", () => run(() => loadRecalls(true)));

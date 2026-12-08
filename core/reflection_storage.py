@@ -143,7 +143,9 @@ def queue_reflections(tx, *, now, enabled=False, limit=128):
             continue
         try:
             live_members(tx, members, now=now)
-        except ContractError:
+        except ContractError as exc:
+            if exc.field == "private_mode":
+                continue
             tx._check().execute(
                 "UPDATE reflection_groups SET buffered_json='[]',new_sources=0 WHERE group_key=?", (row["group_key"],)
             )
@@ -209,9 +211,23 @@ def session_numbers(members):
     return {name: index + 1 for index, name in enumerate(dict.fromkeys(m["session_id"] for m in members))}
 
 
+def _unwrap_json_fence(raw: str) -> str:
+    """Strip one outer Markdown JSON code fence if present."""
+    encoded = raw.strip()
+    if encoded.startswith("```"):
+        fence_lines = encoded.splitlines()
+        if (
+            len(fence_lines) >= 3
+            and fence_lines[0].strip().lower() in {"```", "```json"}
+            and fence_lines[-1].strip() == "```"
+        ):
+            return "\n".join(fence_lines[1:-1]).strip()
+    return encoded
+
+
 def decode_observations(raw, members, sources, *, rejections=None):
     """Reject malformed candidates individually; valid siblings still need independent support."""
-    value = json.loads(raw) if isinstance(raw, str) else raw
+    value = json.loads(_unwrap_json_fence(raw)) if isinstance(raw, str) else raw
     if (
         not isinstance(value, dict)
         or set(value) != {"observations"}

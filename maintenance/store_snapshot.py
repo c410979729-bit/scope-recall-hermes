@@ -14,7 +14,8 @@ from pathlib import Path
 
 from scope_recall.core.backup_primitives import BackupError, create_output, safe_path
 from scope_recall.core.file_access import preserve_file_access
-from scope_recall.core.truth_connection import require_query_only
+from scope_recall.core.retained_artifacts import is_link_reparse
+from scope_recall.core.truth_connection import connect_readonly_sqlite, require_query_only
 
 from ._compact_pager import SCRIPT_PATH
 
@@ -70,7 +71,7 @@ def _has_journal(database: Path, *, wal_format: bool) -> bool:
             info = database.with_name(database.name + suffix).lstat()
         except FileNotFoundError:
             continue
-        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if not stat.S_ISREG(info.st_mode) or is_link_reparse(info):
             raise sqlite3.OperationalError("unexpected SQLite journal file")
         journals.add(suffix)
     # Even a mode=ro connection can create shared memory for an unpaired WAL.
@@ -96,10 +97,16 @@ def read_store_snapshot(database: Path) -> Iterator[sqlite3.Connection]:
         # A closed WAL-format store must not create sidecars. If a writer opens it
         # during an immutable read, discard that preview and read its WAL on retry.
         stamp = _revision(path) if header == b"W" and not journals else None
-        uri = path.as_uri() + ("?mode=ro&immutable=1" if stamp is not None else "?mode=ro&readonly_shm=1")
-        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
-            conn.row_factory = sqlite3.Row
-            require_query_only(conn)
+        with closing(
+            connect_readonly_sqlite(
+                path,
+                timeout=1.0,
+                immutable=stamp is not None,
+                readonly_shm=stamp is None,
+                query_only=True,
+                row_factory=sqlite3.Row,
+            )
+        ) as conn:
             conn.execute("BEGIN")
             conn.execute("SELECT rootpage FROM sqlite_schema LIMIT 1").fetchone()
             yield conn

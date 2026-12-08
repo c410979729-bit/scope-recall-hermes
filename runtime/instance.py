@@ -33,7 +33,7 @@ from ..core.recall_log_storage import LogPolicy
 from ..core.retrieval import SearchContext
 from ..core.storage import SQLiteStorage
 from ..core.vector_failure import vector_phase
-from ..vector.store import build_vector_store
+from ..vector.store import build_shared_readonly_vector_store, build_vector_store
 from .auxiliary import build_auxiliary_runtime, build_gatekeeper, summary_budget_enabled
 from .backup_upkeep import mirror_if_due
 from .codex_cli import CodexCliConsolidationAdapter
@@ -375,6 +375,50 @@ class RuntimeInstance:
         if self._closed:
             raise RuntimeError("runtime_instance_closed")
 
+    @staticmethod
+    def _build_vector_store(*, allow_create: bool, factory: Any, config: Any) -> Any:
+        """Build a shared read-only vector store for query paths or a dedicated store for writes."""
+        if not allow_create and factory is default_vector_factory:
+            return build_shared_readonly_vector_store(
+                config.backend,
+                storage_dir=config.storage_dir,
+                table_name=config.table_name,
+                dimensions=config.dimensions,
+                metric=config.metric,
+            )
+        return factory(config)
+
+    def _publish_vector_store_locked(
+        self, resource: Any, *, new_resource: bool, allow_create: bool
+    ) -> tuple[Any, bool]:
+        """Publish the first completed open, upgrade shared RO to dedicated RW, or detach a redundant handle."""
+        upgrade_from_shared_ro = (
+            new_resource
+            and allow_create
+            and self._vector_store is not None
+            and self._vector_store is not resource
+            and getattr(self._vector_store, "_is_shared_readonly", False)
+            and not getattr(resource, "_is_shared_readonly", False)
+        )
+        if upgrade_from_shared_ro:
+            # Keep the displaced shared RO handle in _owned_resources so any concurrent reader finishes safely
+            # until RuntimeInstance.close() releases every owned handle.
+            self._compose_ports(resource)
+            return self._vector_port, False
+        redundant = (
+            new_resource
+            and self._vector_store is not None
+            and self._vector_store is not resource
+            and id(resource) not in self._vector_openers
+        )
+        if redundant:
+            # Only the first completed open owns the published ports.
+            # Detach the redundant connection before closing it outside the lock.
+            self._owned_resources[:] = [owned for owned in self._owned_resources if owned is not resource]
+        elif new_resource and self._vector_store is None:
+            self._compose_ports(resource)
+        return self._vector_port, redundant
+
     def _ensure_vector_port(
         self, *, allow_create: bool = False, deadline: RequestDeadline | float | None = None, during_open=None
     ) -> Any:
@@ -389,11 +433,15 @@ class RuntimeInstance:
             self._ensure_open()
             resource = self._vector_store
             factory, config = self._vector_factory, self.config.vector
+            if allow_create and resource is not None and getattr(resource, "_is_shared_readonly", False):
+                # Never upgrade a process-shared read-only handle to read-write; open a dedicated store
+                # while keeping the published RO store alive for concurrent readers until atomic replacement.
+                resource = None
         new_resource = resource is None
         if new_resource:
             if config is None or factory is None:
                 return None
-            resource = factory(config)
+            resource = self._build_vector_store(allow_create=allow_create, factory=factory, config=config)
         registered = False
         try:
             if new_resource:
@@ -417,19 +465,9 @@ class RuntimeInstance:
                 if registered:
                     self._finish_vector_open(resource)
                     registered = False
-                redundant = (
-                    new_resource
-                    and self._vector_store is not None
-                    and self._vector_store is not resource
-                    and id(resource) not in self._vector_openers
+                port, redundant = self._publish_vector_store_locked(
+                    resource, new_resource=new_resource, allow_create=allow_create
                 )
-                if redundant:
-                    # Only the first completed open owns the published ports.
-                    # Detach the redundant connection before closing it outside the lock.
-                    self._owned_resources[:] = [owned for owned in self._owned_resources if owned is not resource]
-                elif new_resource and self._vector_store is None:
-                    self._compose_ports(resource)
-                port = self._vector_port
         except BaseException:
             with self._state_lock:
                 if registered:
@@ -530,6 +568,7 @@ class RuntimeInstance:
         register = getattr(resource, "register_space", None)
         if callable(register):
             register(space_id, self.config.embedding_space())
+        is_shared_ro = getattr(resource, "_is_shared_readonly", False)
         port = None
         query_embedding = getattr(self.auxiliary, "query_embedding", None)
         if query_embedding is not None:
@@ -537,7 +576,7 @@ class RuntimeInstance:
                 resource, query_embedding, expected_embedding_space=space_id, clock=self.core.clock.monotonic
             )
             source_embedding = getattr(self.auxiliary, "source_embedding", None)
-            if source_embedding is not None:
+            if not is_shared_ro and source_embedding is not None:
                 self._default_embed = VectorEmbedPort(
                     resource,
                     source_embedding,
@@ -545,11 +584,17 @@ class RuntimeInstance:
                     installation_id=binding.installation_id,
                     embedding_space=space_id,
                 )
-        self._default_purge = VectorPurgePort(
-            resource,
-            embedding_spaces=(space_id,),
-            agent_id=binding.agent_id,
-            installation_id=binding.installation_id,
+            elif is_shared_ro:
+                self._default_embed = None
+        self._default_purge = (
+            None
+            if is_shared_ro
+            else VectorPurgePort(
+                resource,
+                embedding_spaces=(space_id,),
+                agent_id=binding.agent_id,
+                installation_id=binding.installation_id,
+            )
         )
         self._vector_store = resource
         self._vector_port = port
@@ -614,11 +659,21 @@ class RuntimeInstance:
         ingress_gaps = self._replay_ingress(budget)
         vector_gaps = self._open_vector_for_drain(deadline, budget)
         self.background_gaps = (*ingress_gaps, *vector_gaps)
+        vector_unavailable = any(not gap.startswith("vector_import_pending:") for gap in vector_gaps)
+        writable_vector = (
+            None
+            if vector_unavailable
+            or self._vector_store is None
+            or getattr(self._vector_store, "_is_shared_readonly", False)
+            else self._vector_store
+        )
+        default_embed = self._default_embed if writable_vector is not None else None
+        default_purge = self._default_purge if writable_vector is not None else None
         # Upkeep comes before the queue, not after it: on a busy instance the
         # budget is gone by the time the queue drains, so upkeep at the end is
         # upkeep that only ever runs when it is not needed.
         self.vector_retention = expire_if_due(
-            self._vector_store,
+            writable_vector,
             self.config,
             self.core.storage,
             self.config.context(),
@@ -630,7 +685,7 @@ class RuntimeInstance:
             None
             if vector_gaps
             else index_if_due(
-                self._vector_store,
+                writable_vector,
                 self.config.vector,
                 available_seconds=max(0.0, deadline - time.monotonic()),
             )
@@ -655,7 +710,7 @@ class RuntimeInstance:
             frozenset() if purge_only or candidate is None else frozenset({"evaluate_candidate"}) - held_work_types
         )
         page = self.config.max_items if max_items is None else max_items
-        embeds = not vector_gaps and (embed if embed is not None else self._default_embed) is not None
+        embeds = not vector_gaps and (embed if embed is not None else default_embed) is not None
         self.embed_backfill = (
             None
             if not embeds
@@ -669,9 +724,7 @@ class RuntimeInstance:
         )
         # An operator's re-embed run (``respace-embeddings``) goes on behind the import backfill, under the same
         # queue ceiling.  A run into another space, or a page that failed, is said where the doctor reads it.
-        respace_allowed = (embed if embed is not None else self._default_embed) is not None and (
-            not vector_gaps or all(gap.startswith("vector_import_pending:") for gap in vector_gaps)
-        )
+        respace_allowed = (embed if embed is not None else default_embed) is not None and not vector_unavailable
         self.embed_respace = (
             None
             if not respace_allowed or purge_only
@@ -683,8 +736,8 @@ class RuntimeInstance:
                 yield_ceiling=min(IMPORT_EMBED_QUEUE_CEILING, max(1, page // 2)),
             )
         )
-        if self._vector_store is not None and release_requested_reembedding(
-            self.core.storage, self.config.context(), self._vector_store, self.config.embedding_space_id()
+        if writable_vector is not None and release_requested_reembedding(
+            self.core.storage, self.config.context(), writable_vector, self.config.embedding_space_id()
         ):
             self.background_gaps = tuple(
                 gap for gap in self.background_gaps if not gap.startswith("vector_import_pending:")
@@ -695,8 +748,8 @@ class RuntimeInstance:
         elif outcome == "space_mismatch":
             self.background_gaps = (*self.background_gaps, "embedding_respace_space_mismatch")
         limit = self.config.request_seconds
-        effective_embed = embed if embed is not None else self._default_embed
-        effective_purge = purge if purge is not None else self._default_purge
+        effective_embed = embed if embed is not None else default_embed
+        effective_purge = purge if purge is not None else default_purge
         with using_owner_proof(self._owner_proof):
             return drain_worker(
                 self.core.storage,
@@ -784,14 +837,15 @@ class RuntimeInstance:
             self._ensure_vector_port(allow_create=True, deadline=vector_deadline)
             import_legacy = cast(Callable[..., dict[str, Any]], getattr(self._vector_store, "import_legacy_page", None))
             if callable(import_legacy):
+                from ..core.truth_connection import connect_readonly_sqlite
                 from ..vector.imports import visible_in_truth
 
                 truth_path = self.config.binding.data_directory / "memory.sqlite3"
                 with closing(
-                    sqlite3.connect(
-                        truth_path.resolve().as_uri() + "?mode=ro",
-                        uri=True,
+                    connect_readonly_sqlite(
+                        truth_path,
                         timeout=max(0.0, vector_deadline - time.monotonic()),
+                        row_factory=None,
                     )
                 ) as truth:
                     if (
@@ -1029,7 +1083,7 @@ def build_runtime_instance(
             ),
             recall_log_policy=LogPolicy(config.recall_log_days, config.recall_log_bytes, config.recall_log_queue),
         ),
-        storage=SQLiteStorage(config.binding),
+        storage=SQLiteStorage(config.binding, timeout_seconds=3.0),
         vectors=vectors,
         consolidation=consolidation if consolidation is not None else getattr(auxiliary, "consolidation", None),
         retrieval_policy=config.recall_policy(),
@@ -1062,7 +1116,7 @@ def build_runtime_instance(
         _vector_store=vectors,
         _ingress_authorizer=ingress_authorizer,
         _owner_proof=owner_proof,
-        _owned_resources=[resource for resource in (vectors, auxiliary) if resource is not None],
+        _owned_resources=[resource for resource in (vectors, auxiliary, local_scorer) if resource is not None],
     )
     if vectors is None and config.vector is not None:
         facade = _LazyVectorPort(instance)

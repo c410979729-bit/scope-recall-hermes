@@ -555,7 +555,7 @@ def test_the_profile_term_query_deduplicates_evidence_before_matching(app):
         )
         connection.set_trace_callback(None)
     assert selected
-    term_queries = [sql for sql in statements if "COUNT(DISTINCT t.term) AS hits" in sql and "claims c" in sql]
+    term_queries = [sql for sql in statements if "COUNT(DISTINCT t.term) AS hits" in sql and "evidence_links l" in sql]
     assert len(term_queries) == 1, statements
     with sqlite3.connect(core.storage.path) as db:
         plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + term_queries[0])]

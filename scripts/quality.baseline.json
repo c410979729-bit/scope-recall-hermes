@@ -27,11 +27,6 @@
   "adapters/clients/remote_server.py": {
    "reportOptionalMemberAccess": 1
   },
-  "adapters/clients/transcript.py": {
-   "reportArgumentType": 4,
-   "reportOperatorIssue": 2,
-   "reportOptionalMemberAccess": 4
-  },
   "adapters/hermes/__init__.py": {
    "reportUnsupportedDunderAll": 2
   },
@@ -247,12 +242,6 @@
   "adapters/clients/hook_entry.py": {
    "BLE001": 2
   },
-  "adapters/clients/local_endpoint.py": {
-   "PLR0911": {
-    "Recaller._exchange": 11,
-    "ensure_resident": 12
-   }
-  },
   "adapters/clients/mcp_server.py": {
    "E501": 2,
    "PLR0913": {
@@ -268,9 +257,6 @@
   },
   "adapters/clients/session_marks.py": {
    "UP037": 2
-  },
-  "adapters/clients/transcript.py": {
-   "E501": 1
   },
   "adapters/hermes/attachments.py": {
    "PLR0911": {
@@ -336,7 +322,7 @@
    "UP017": 1
   },
   "core/candidate_intake.py": {
-   "E501": 2
+   "E501": 1
   },
   "core/candidate_sweeps.py": {
    "E501": 3
@@ -378,13 +364,7 @@
    "E501": 1
   },
   "core/file_lock.py": {
-   "B009": 3,
-   "PLR0912": {
-    "advisory_file_lock": 16
-   },
-   "PLR0915": {
-    "advisory_file_lock": 69
-   },
+   "B009": 2,
    "UP035": 1
   },
   "core/gating.py": {
@@ -464,17 +444,8 @@
    "UP017": 2
   },
   "core/worker.py": {
-   "C901": {
-    "drain_worker": 18
-   },
-   "PLR0912": {
-    "drain_worker": 18
-   },
    "PLR0913": {
     "drain_worker": 9
-   },
-   "PLR0915": {
-    "drain_worker": 71
    }
   },
   "core/worker_outcomes.py": {
@@ -507,20 +478,10 @@
    "BLE001": 3,
    "UP035": 1
   },
-  "maintenance/doctor_store.py": {
-   "E501": 1,
-   "PLR0915": {
-    "check_storage": 62
-   }
-  },
   "maintenance/install.py": {
    "BLE001": 1,
-   "C901": {
-    "apply_install": 17
-   },
    "E501": 1,
    "PLR0912": {
-    "apply_install": 17,
     "plan_uninstall": 16
    },
    "PLR0913": {
@@ -581,14 +542,6 @@
    "UP017": 1,
    "UP035": 1
   },
-  "maintenance/package_upgrade.py": {
-   "C901": {
-    "replace_package": 16
-   },
-   "PLR0915": {
-    "replace_package": 71
-   }
-  },
   "maintenance/shared.py": {
    "PLR0913": {
     "attach": 11
@@ -638,15 +591,13 @@
   },
   "runtime/scheduling.py": {
    "C901": {
-    "next_wake": 23,
+    "next_wake": 17,
     "supervise": 23
    },
    "PLR0912": {
-    "next_wake": 19,
     "supervise": 23
    },
    "PLR0915": {
-    "next_wake": 71,
     "supervise": 83
    }
   },
@@ -661,7 +612,6 @@
    "UP037": 1
   },
   "runtime/vector_retention.py": {
-   "E501": 1,
    "UP017": 1,
    "UP035": 1
   },
@@ -669,10 +619,7 @@
    "BLE001": 2
   },
   "runtime/worker_watchdog.py": {
-   "BLE001": 2,
-   "C901": {
-    "_run_once": 16
-   }
+   "BLE001": 2
   },
   "scripts/check.py": {
    "B905": 1,

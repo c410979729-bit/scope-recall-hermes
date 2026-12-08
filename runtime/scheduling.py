@@ -14,12 +14,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from ..contracts import ContractError
 from ..core.capture_staging import pending_paths
 from ..core.failure_policy import AUTO_RECOVERABLE_ERRORS, CAPABILITY_RECHECK, SETTLE_RETRY, SUPERVISOR_RETRY
 from ..core.file_lock import advisory_file_lock
 from ..core.inbox_rules import REPLAY_CANDIDATES, RETRIED, deferred_until, replayable
 from ..core.installation_copy import copy_task_name, installation_copy_id
-from ..core.storage import SQLiteStorage
+from ..core.retained_artifacts import extended_path
+from ..core.storage import SQLiteStorage, upgrade_fits
+from ..core.store_upgrade import UPGRADE_STATE, read_upgrade_state
 from ..core.work_storage import AUTO_RECOVERABLE_WORK_TYPES
 from .auxiliary import CREDENTIAL_RECHECK_SECONDS, credential_routes, summary_budget_enabled
 from .backup_upkeep import BACKUP_JOB_SECONDS, next_backup_wake
@@ -239,6 +242,69 @@ def _conflict_wakes(tx, now):
     return [(now, "observation_conflict_scan")] if conflict_candidates(tx) else []
 
 
+def _read_inbox_wakes(conn, config, scopes, marks: str, now: datetime, candidates: list) -> int:
+    """Count replayable staged captures and record deferred-capture wake times."""
+    inbox = len(pending_paths(config.binding.data_directory, scopes, config.project_id, config.branch_id))
+    # The partition a pass replays (``replay_inbox``): a row of another woke a pass that never took it.  A key
+    # collision is the pass's too (``resolve_conflicted_ingress``).
+    for (code,) in conn.execute(
+        f"""SELECT last_error_code FROM capture_inbox WHERE scope_id IN ({marks})
+                AND project_id IS ? AND branch_id IS ?
+                AND ({REPLAY_CANDIDATES} OR last_error_code='VERSION_CONFLICT')""",
+        (*scopes, config.project_id, config.branch_id, *RETRIED),
+    ):
+        if replayable(code, now):
+            inbox += 1
+        elif (until := deferred_until(code, now)) is not None:
+            # A row put off wakes the worker when its hour is up.
+            candidates.append((until, "durable_capture_deferred"))
+    if inbox:
+        candidates.append((now, "durable_capture_ingress"))
+    return inbox
+
+
+def _read_work_rows(
+    conn,
+    base: str,
+    params: tuple,
+    capable: set[str],
+    scheduled,
+    candidates: list,
+    *,
+    summary_capable: bool = True,
+) -> tuple[int, int, int]:
+    """Summarize pending, blocked and failed queue items and append due wakes."""
+    pending = blocked = failed = 0
+    rows = conn.execute(
+        f"""SELECT work_type,state,
+                CASE WHEN work_type='rebuild_projection' AND (
+                    EXISTS(SELECT 1 FROM summary_parts sp
+                           WHERE sp.claim_ref=work_items.subject_ref AND sp.claim_revision=work_items.subject_revision)
+                    OR EXISTS(SELECT 1 FROM reflection_groups rg
+                              WHERE rg.job_ref=work_items.subject_ref AND rg.job_revision=work_items.subject_revision)
+                ) THEN 1 ELSE 0 END AS summary_lane,
+                count(*) AS n,
+                min(CASE WHEN state='leased' THEN lease_until ELSE available_at END) AS due
+            FROM work_items WHERE {base} AND state IN ('pending','leased','failed')
+            GROUP BY work_type,state,summary_lane""",
+        params,
+    ).fetchall()
+    for row in rows:
+        if row["state"] == "failed":
+            failed += row["n"]
+            continue
+        pending += row["n"]
+        if row["work_type"] not in capable or row["due"] is None or (row["summary_lane"] and not summary_capable):
+            blocked += row["n"]
+            continue
+        due = _utc(row["due"])
+        if row["state"] == "leased":
+            due += timedelta(milliseconds=1)  # release_stale uses strict <.
+        reason = "lease_expiry" if row["state"] == "leased" else "work_available"
+        candidates.append(scheduled(row["work_type"], due, reason))
+    return pending, blocked, failed
+
+
 def next_wake(config, *, now: datetime | None = None, unavailable_until=None) -> WakePlan:
     """Read only generic work fields under the same partition as claim_next.
 
@@ -280,85 +346,105 @@ def next_wake(config, *, now: datetime | None = None, unavailable_until=None) ->
     candidates = []
     pending = blocked = failed = 0
     storage = SQLiteStorage(config.binding)
-    with storage.read(config.context(), remaining_seconds=1.0) as tx:
-        conn = tx._check()
-        candidates.extend(_conflict_wakes(tx, now))
-        if source_pages := tx.candidates.pending_source_pages():
-            pending += source_pages
+    try:
+        with storage.read(config.context(), remaining_seconds=1.0) as tx:
+            conn = tx._check()
+            candidates.extend(_conflict_wakes(tx, now))
+            if source_pages := tx.candidates.pending_source_pages():
+                pending += source_pages
+                if "evaluate_candidate" in capable:
+                    cooldown = unavailable_until.get("evaluate_candidate", unavailable_until.get("consolidate"))
+                    candidates.append(cooled(*budgeted(now, "candidate_evidence_remainder"), cooldown))
+                else:
+                    blocked += source_pages
             if "evaluate_candidate" in capable:
-                cooldown = unavailable_until.get("evaluate_candidate", unavailable_until.get("consolidate"))
-                candidates.append(cooled(*budgeted(now, "candidate_evidence_remainder"), cooldown))
-            else:
-                blocked += source_pages
-        if "evaluate_candidate" in capable:
-            # A candidate still collecting evidence is in no queue: wake when it becomes ready.  The last pass
-            # whose sweep saw every ready candidate leaves only those ready or changed since it began; with none on
-            # record, every ready candidate counts.  A later pass that could not sweep holds the wake for a while.
-            swept = _control_stamp(config, "last_pass_at")
-            ready = tx.candidates.next_settle_at(after=_stamp(swept) if swept else None, now=_stamp(now))
-            if ready is not None:
-                due = max(_utc(ready), now)
-                unswept = _control_stamp(config, "unswept_pass_at")
-                if unswept is not None and (swept is None or unswept > swept):
-                    due = max(due, unswept + timedelta(seconds=SETTLE_RETRY_SECONDS))
-                cooldown = unavailable_until.get("evaluate_candidate", unavailable_until.get("consolidate"))
-                candidates.append(cooled(*budgeted(due, "candidate_settle_window"), cooldown))
-        inbox = len(pending_paths(config.binding.data_directory, scopes, config.project_id, config.branch_id))
-        # The partition a pass replays (``replay_inbox``): a row of another woke a pass that never took it.  A key
-        # collision is the pass's too (``resolve_conflicted_ingress``).
-        for (code,) in conn.execute(
-            f"""SELECT last_error_code FROM capture_inbox WHERE scope_id IN ({marks})
-                    AND project_id IS ? AND branch_id IS ?
-                    AND ({REPLAY_CANDIDATES} OR last_error_code='VERSION_CONFLICT')""",
-            (*scopes, config.project_id, config.branch_id, *RETRIED),
-        ):
-            if replayable(code, now):
-                inbox += 1
-            elif (until := deferred_until(code, now)) is not None:
-                # A row put off wakes the worker when its hour is up.
-                candidates.append((until, "durable_capture_deferred"))
-        if inbox:
-            pending += inbox
-            candidates.append((now, "durable_capture_ingress"))
-        rows = conn.execute(
-            f"""SELECT work_type,state,count(*) AS n,
-                    min(CASE WHEN state='leased' THEN lease_until ELSE available_at END) AS due
-                FROM work_items WHERE {base} AND state IN ('pending','leased','failed')
-                GROUP BY work_type,state""",
-            params,
-        ).fetchall()
-        for row in rows:
-            if row["state"] == "failed":
-                failed += row["n"]
-                continue
-            pending += row["n"]
-            if row["work_type"] not in capable or row["due"] is None:
-                blocked += row["n"]
-                continue
-            due = _utc(row["due"])
-            if row["state"] == "leased":
-                due += timedelta(milliseconds=1)  # release_stale uses strict <.
-            reason = "lease_expiry" if row["state"] == "leased" else "work_available"
-            candidates.append(scheduled(row["work_type"], due, reason))
-        candidates.extend(
-            _consolidation_candidates(
-                tx,
-                capable,
-                now,
-                base,
-                params,
-                scheduled,
-                lambda due, reason: cooled(*budgeted(due, reason), unavailable_until.get("consolidate")),
-                config.auxiliary,
+                # A candidate still collecting evidence is in no queue: wake when it becomes ready.  The last pass
+                # whose sweep saw every ready candidate leaves only those ready or changed since it began; with none on
+                # record, every ready candidate counts.  A later pass that could not sweep holds the wake for a while.
+                swept = _control_stamp(config, "last_pass_at")
+                ready = tx.candidates.next_settle_at(after=_stamp(swept) if swept else None, now=_stamp(now))
+                if ready is not None:
+                    due = max(_utc(ready), now)
+                    unswept = _control_stamp(config, "unswept_pass_at")
+                    if unswept is not None and (swept is None or unswept > swept):
+                        due = max(due, unswept + timedelta(seconds=SETTLE_RETRY_SECONDS))
+                    cooldown = unavailable_until.get("evaluate_candidate", unavailable_until.get("consolidate"))
+                    candidates.append(cooled(*budgeted(due, "candidate_settle_window"), cooldown))
+            pending += _read_inbox_wakes(conn, config, scopes, marks, now, candidates)
+            summary_capable = "consolidate" in capable and summary_budget_enabled(config.auxiliary)
+            row_pending, row_blocked, row_failed = _read_work_rows(
+                conn, base, params, capable, scheduled, candidates, summary_capable=summary_capable
             )
-        )
-        if config.max_auto_recoveries:
-            for row in _auto_recovery_rows(conn, base, params, config):
-                if row["work_type"] not in capable or row["work_type"] not in AUTO_RECOVERABLE_WORK_TYPES:
-                    continue
-                due = _utc(row["due"]) + timedelta(seconds=config.auto_retry_cooldown_seconds)
-                candidates.append(scheduled(row["work_type"], due, "failure_cooldown"))
+            pending += row_pending
+            blocked += row_blocked
+            failed += row_failed
+            candidates.extend(
+                _consolidation_candidates(
+                    tx,
+                    capable,
+                    now,
+                    base,
+                    params,
+                    scheduled,
+                    lambda due, reason: cooled(*budgeted(due, reason), unavailable_until.get("consolidate")),
+                    config.auxiliary,
+                )
+            )
+            if config.max_auto_recoveries:
+                for row in _auto_recovery_rows(conn, base, params, config):
+                    if row["work_type"] not in capable or row["work_type"] not in AUTO_RECOVERABLE_WORK_TYPES:
+                        continue
+                    due = _utc(row["due"]) + timedelta(seconds=config.auto_retry_cooldown_seconds)
+                    candidates.append(scheduled(row["work_type"], due, "failure_cooldown"))
+    except ContractError as exc:
+        if exc.code == "SCHEMA_UNSUPPORTED" and exc.field == "upgrade_pending":
+            return _schema_upgrade_wake(config, now)
+        raise
     return _wake_plan(config, now, candidates, pending, blocked, failed)
+
+
+#: Cooldown before automatically retrying a failed or oversized schema upgrade.
+_SCHEMA_UPGRADE_BACKOFF_SECONDS = 3600.0
+_SCHEMA_UPGRADE_READER_BACKOFF_SECONDS = 300.0
+
+
+def _schema_upgrade_wake(config, now: datetime) -> WakePlan:
+    """Schedule a pending schema upgrade with backoff after failures or for oversized stores."""
+    data_dir = config.binding.data_directory
+    if isinstance(data_dir, Path):
+        state = read_upgrade_state(data_dir)
+        if state.get("status") == "failed":
+            reason = str(state.get("reason") or "")
+            if reason in {"upgrade_deadline_exceeded", "insufficient_disk_space", "upgrade_blocked_by_reader"}:
+                cooldown = (
+                    _SCHEMA_UPGRADE_READER_BACKOFF_SECONDS
+                    if reason == "upgrade_blocked_by_reader"
+                    else _SCHEMA_UPGRADE_BACKOFF_SECONDS
+                )
+                failed_at: datetime | None = None
+                raw_ts = state.get("failed_at")
+                if isinstance(raw_ts, str):
+                    try:
+                        failed_at = _utc(raw_ts)
+                    except ValueError:
+                        failed_at = None
+                if failed_at is None:
+                    try:
+                        failed_at = datetime.fromtimestamp(extended_path(data_dir / UPGRADE_STATE).stat().st_mtime, UTC)
+                    except OSError:
+                        failed_at = now
+                due = max(now, failed_at + timedelta(seconds=cooldown))
+                return WakePlan(due_at=_stamp(due), reason="schema_upgrade", pending=1)
+        db_path = extended_path(data_dir / "memory.sqlite3")
+        try:
+            if db_path.is_file():
+                pass_budget = float(getattr(config, "pass_seconds", 0) or 0) or None
+                if not upgrade_fits(db_path.stat().st_size, pass_budget):
+                    due = now + timedelta(seconds=_SCHEMA_UPGRADE_BACKOFF_SECONDS)
+                    return WakePlan(due_at=_stamp(due), reason="schema_upgrade", pending=1)
+        except OSError:
+            pass
+    return WakePlan(due_at=_stamp(now), reason="schema_upgrade", pending=1)
 
 
 def _wake_plan(config, now, candidates, pending, blocked, failed) -> WakePlan:

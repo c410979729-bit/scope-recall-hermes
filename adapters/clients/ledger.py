@@ -96,7 +96,9 @@ def _reconcile(
             for end, entry in lines
         ]
         remote = RecordLines(start, lines)
-        hook.record_reader.read(session, audience, {"transcript_path": str(record)}, deadline, remote=remote)
+        hook.record_reader.read(
+            session, audience, {"transcript_path": str(record)}, deadline, remote=remote, local_record_path=record
+        )
         through = remote.through if remote.through is not None else start
         cursor.save(through, directory=page.directory_at(through))
         code = hook.diagnostics.capture_error_detail

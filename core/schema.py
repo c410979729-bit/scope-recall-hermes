@@ -1,13 +1,16 @@
 """Versioned target DDL. Only explicit initialization/maintenance executes this."""
 
+import json
+
 from .adoption_order import SOURCE_ADOPTION_ORDER_INDEX
+from .candidate_lifecycle import MAX_CANDIDATE_EVIDENCE, trigger_terms_for_payload
 from .handoff_schema import STATEMENTS as HANDOFF_STATEMENTS
 from .injection_schema import SEED_STATEMENTS as INJECTION_SEEDS
 from .injection_schema import STATEMENTS as INJECTION_STATEMENTS
 from .injection_schema import install as install_injection_schema
 from .retractions import SAFETY_RETRACTIONS
 
-SCHEMA_VERSION = 1136
+SCHEMA_VERSION = 1138
 #: Schemas a store may carry and be brought forward from, oldest first. Any
 #: other version is unsupported and never touched.
 UPGRADE_CHAIN = tuple(range(1105, SCHEMA_VERSION))
@@ -24,6 +27,42 @@ SOURCE_SESSION_INDEX = (
 CLAIM_PROFILE_INDEX = """CREATE INDEX claim_profile_heads ON claims
     (scope_id,project_id,branch_id,claim_id,current_revision,pinned,importance,kind)
     WHERE kind IN ('preference','constraint') AND read_blocked=0 AND suppressed=0"""
+
+#: Secondary indexes added in schema 1137 to keep worker write-lock queries and deferred-admission
+#: probes off full-table and scope-wide scans.
+PERFORMANCE_INDEXES_1137 = (
+    "CREATE INDEX IF NOT EXISTS work_subject_state ON work_items(subject_ref,state,work_type)",
+    "CREATE INDEX IF NOT EXISTS summary_group_subject ON summary_groups(kind,subject_ref,scope_id)",
+    "CREATE INDEX IF NOT EXISTS source_scope_role_partition "
+    "ON source_events(scope_id,role,project_id,branch_id) WHERE read_blocked=0 AND suppressed=0",
+    "CREATE INDEX IF NOT EXISTS source_deferred_admission "
+    "ON source_events(scope_id,project_id,branch_id,persisted_at) "
+    "WHERE read_blocked=0 AND suppressed=0 "
+    "AND json_extract(extra_json,'$._scope_recall_admission.disposition')='deferred' "
+    "AND json_extract(extra_json,'$._scope_recall_admission.reason')='queue_capacity'",
+    "CREATE INDEX IF NOT EXISTS claim_aliases ON claims(claim_id) WHERE kind='alias'",
+)
+
+#: Secondary indexes added in schema 1138 to keep doctor diagnostics, admission counts,
+#: owner-word checks, and worker queue depth lookups off 10GB+ full-table scans.
+PERFORMANCE_INDEXES_1138 = (
+    "CREATE INDEX IF NOT EXISTS source_persisted_at ON source_events(persisted_at)",
+    "CREATE INDEX IF NOT EXISTS source_admission_disposition "
+    "ON source_events(scope_id,json_extract(extra_json,'$._scope_recall_admission.disposition'),persisted_at) "
+    "WHERE read_blocked=0 AND suppressed=0 "
+    "AND json_extract(extra_json,'$._scope_recall_admission.disposition') IN ('source_only','deferred')",
+    "CREATE INDEX IF NOT EXISTS work_type_state ON work_items(work_type,state)",
+    "CREATE INDEX IF NOT EXISTS source_entry_origin ON source_events(entry_id,origin) WHERE read_blocked=0",
+    "CREATE INDEX IF NOT EXISTS claim_scope_kind "
+    "ON claims(scope_id,kind,claim_id,current_revision) WHERE read_blocked=0 AND suppressed=0",
+)
+
+_TERMINAL_EVIDENCE_CAP = 32
+_EFFECTIVE_ORIGIN_SQL = (
+    "(CASE WHEN s.origin<>'imported' THEN s.origin"
+    " WHEN s.import_provenance_sha256 IS NOT NULL THEN COALESCE(s.source_original_origin,'origin_unknown')"
+    " ELSE 'origin_unknown' END)"
+)
 
 OBJECT_TABLES = {
     "event": ("source_events", "event_id"),
@@ -594,6 +633,7 @@ SUMMARY_STATEMENTS = (
         signature TEXT NOT NULL DEFAULT '', failure TEXT
     ) STRICT""",
     "CREATE INDEX summary_due ON summary_groups(state,last_activity,group_key)",
+    "CREATE INDEX IF NOT EXISTS summary_group_subject ON summary_groups(kind,subject_ref,scope_id)",
     """CREATE TABLE summary_parts (
         group_key TEXT NOT NULL REFERENCES summary_groups(group_key), generation INTEGER NOT NULL,
         ordinal INTEGER NOT NULL, claim_ref TEXT NOT NULL, claim_revision INTEGER NOT NULL,
@@ -700,8 +740,23 @@ STATEMENTS = (
         "CREATE INDEX source_content ON source_events(scope_id,role,content_sha256)",
         # A source version's integer identity, what the lexical postings name it by.
         "CREATE UNIQUE INDEX source_ids ON source_events(source_id)",
+        "CREATE INDEX IF NOT EXISTS source_scope_role_partition "
+        "ON source_events(scope_id,role,project_id,branch_id) WHERE read_blocked=0 AND suppressed=0",
+        "CREATE INDEX IF NOT EXISTS source_deferred_admission "
+        "ON source_events(scope_id,project_id,branch_id,persisted_at) "
+        "WHERE read_blocked=0 AND suppressed=0 "
+        "AND json_extract(extra_json,'$._scope_recall_admission.disposition')='deferred' "
+        "AND json_extract(extra_json,'$._scope_recall_admission.reason')='queue_capacity'",
+        "CREATE INDEX IF NOT EXISTS source_persisted_at ON source_events(persisted_at)",
+        "CREATE INDEX IF NOT EXISTS source_admission_disposition "
+        "ON source_events(scope_id,json_extract(extra_json,'$._scope_recall_admission.disposition'),persisted_at) "
+        "WHERE read_blocked=0 AND suppressed=0 "
+        "AND json_extract(extra_json,'$._scope_recall_admission.disposition') IN ('source_only','deferred')",
+        "CREATE INDEX IF NOT EXISTS source_entry_origin ON source_events(entry_id,origin) WHERE read_blocked=0",
         WORK_ITEMS_STATEMENT,
         "CREATE INDEX work_ready ON work_items(state,available_at,work_id)",
+        "CREATE INDEX IF NOT EXISTS work_subject_state ON work_items(subject_ref,state,work_type)",
+        "CREATE INDEX IF NOT EXISTS work_type_state ON work_items(work_type,state)",
         *LEXICAL_STATEMENTS,
         *CLAIM_LEXICAL_STATEMENTS,
         *CLAIM_SUBJECT_STATEMENTS,
@@ -724,6 +779,9 @@ STATEMENTS = (
             DEFERRABLE INITIALLY DEFERRED
     ) STRICT""",
         "CREATE INDEX claim_scope_subject ON claims(scope_id,subject,predicate,project_id,branch_id)",
+        "CREATE INDEX IF NOT EXISTS claim_aliases ON claims(claim_id) WHERE kind='alias'",
+        "CREATE INDEX IF NOT EXISTS claim_scope_kind "
+        "ON claims(scope_id,kind,claim_id,current_revision) WHERE read_blocked=0 AND suppressed=0",
         """CREATE TABLE claim_versions (
         claim_id TEXT NOT NULL REFERENCES claims(claim_id), revision INTEGER NOT NULL CHECK(revision>=1),
         payload_json TEXT NOT NULL CHECK(length(payload_json)<=131072 AND json_valid(payload_json)),
@@ -1405,3 +1463,97 @@ def upgrade_1135(connection):
     )
     connection.execute("UPDATE instance_meta SET schema_version=1136 WHERE singleton=1")
     connection.execute("PRAGMA user_version=1136")
+
+
+def _rebuild_candidate_trigger_terms(connection) -> None:
+    """Rebuild distinctive trigger terms for live and dormant-revivable candidates."""
+    connection.execute("DELETE FROM candidate_trigger_terms")
+    rows = connection.execute(
+        """SELECT l.candidate_ref,l.candidate_revision,v.payload_json
+        FROM candidate_lifecycle l
+        JOIN claims c ON c.claim_id=l.candidate_ref AND c.current_revision=l.candidate_revision
+        JOIN claim_versions v ON v.claim_id=l.candidate_ref AND v.revision=l.candidate_revision
+        WHERE (
+            l.processing_state IN ('pending_evaluation','waiting_evidence')
+            OR (l.processing_state='archived' AND l.reason='dormant_no_evidence')
+        )
+          AND c.read_blocked=0 AND c.suppressed=0"""
+    ).fetchall()
+    trigger_rows = []
+    for ref, revision, payload_json in rows:
+        try:
+            payload = json.loads(payload_json)
+        except (TypeError, ValueError):
+            continue
+        for term in trigger_terms_for_payload(payload):
+            trigger_rows.append((term, ref, revision))
+    if trigger_rows:
+        connection.executemany(
+            "INSERT OR IGNORE INTO candidate_trigger_terms(term,candidate_ref,candidate_revision) VALUES (?,?,?)",
+            trigger_rows,
+        )
+
+
+def _prune_bloated_candidate_evidence(connection) -> None:
+    """Trim bloated historical candidate_evidence groups without removing any source events or claims.
+
+    Active settling candidates retain up to ``MAX_CANDIDATE_EVIDENCE`` rows prioritized by first-hand
+    origin and newest observation; closed candidates retain up to ``_TERMINAL_EVIDENCE_CAP`` rows.
+    """
+    bloated = connection.execute(
+        """SELECT e.candidate_ref,e.candidate_revision,
+               CASE WHEN l.processing_state IN ('pending_evaluation','waiting_evidence')
+                         OR (l.processing_state='archived' AND l.reason='dormant_no_evidence')
+                    THEN ? ELSE ? END AS cap
+        FROM candidate_evidence e
+        LEFT JOIN candidate_lifecycle l
+          ON l.candidate_ref=e.candidate_ref AND l.candidate_revision=e.candidate_revision
+        GROUP BY e.candidate_ref,e.candidate_revision
+        HAVING count(*) > CASE WHEN l.processing_state IN ('pending_evaluation','waiting_evidence')
+                                    OR (l.processing_state='archived' AND l.reason='dormant_no_evidence')
+                               THEN ? ELSE ? END""",
+        (MAX_CANDIDATE_EVIDENCE, _TERMINAL_EVIDENCE_CAP, MAX_CANDIDATE_EVIDENCE, _TERMINAL_EVIDENCE_CAP),
+    ).fetchall()
+    for ref, revision, cap in bloated:
+        keepers = connection.execute(
+            f"""SELECT e.source_ref,e.source_revision,e.observed_at
+            FROM candidate_evidence e
+            LEFT JOIN source_events s
+              ON s.event_id=e.source_ref AND s.source_revision=e.source_revision
+            WHERE e.candidate_ref=? AND e.candidate_revision=?
+            ORDER BY ({_EFFECTIVE_ORIGIN_SQL}='human_direct') DESC,
+                     (s.event_id IS NOT NULL AND s.read_blocked=0 AND s.suppressed=0) DESC,
+                     e.observed_at DESC,e.source_ref,e.source_revision DESC
+            LIMIT ?""",
+            (ref, revision, int(cap)),
+        ).fetchall()
+        connection.execute(
+            "DELETE FROM candidate_evidence WHERE candidate_ref=? AND candidate_revision=?",
+            (ref, revision),
+        )
+        if keepers:
+            connection.executemany(
+                "INSERT INTO candidate_evidence"
+                "(candidate_ref,candidate_revision,source_ref,source_revision,observed_at)"
+                " VALUES (?,?,?,?,?)",
+                [(ref, revision, row[0], row[1], row[2]) for row in keepers],
+            )
+
+
+def upgrade_1136(connection):
+    """Install worker/recall performance indexes and rebuild distinctive candidate trigger terms."""
+    for statement in PERFORMANCE_INDEXES_1137:
+        connection.execute(statement)
+    _rebuild_candidate_trigger_terms(connection)
+    connection.execute("UPDATE instance_meta SET schema_version=1137 WHERE singleton=1")
+    connection.execute("PRAGMA user_version=1137")
+
+
+def upgrade_1137(connection):
+    """Install diagnostic/queue indexes, trim bloated candidate evidence, and rebuild symmetric trigger terms."""
+    for statement in PERFORMANCE_INDEXES_1138:
+        connection.execute(statement)
+    _prune_bloated_candidate_evidence(connection)
+    _rebuild_candidate_trigger_terms(connection)
+    connection.execute("UPDATE instance_meta SET schema_version=1138 WHERE singleton=1")
+    connection.execute("PRAGMA user_version=1138")

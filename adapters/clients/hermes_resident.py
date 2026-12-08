@@ -215,8 +215,15 @@ def local_hermes_resident_entry(binding: InstanceBinding) -> HermesResidentTarge
 
 
 def shared_resident_entries(binding: InstanceBinding):
-    """Yield hook clients first, followed by local Hermes entries attached to the same shared store."""
-    yield from shared_clients(binding)
+    """Yield local hook clients first, followed by local Hermes entries attached to the same shared store."""
+    for config, attached_at in shared_clients(binding):
+        try:
+            remote_cfg = attachment_path(config.home).with_name(REMOTE_SERVER_CONFIG_FILENAME)
+            if local_attachment_stat(remote_cfg) is not None:
+                continue
+        except (ContractError, OSError, RuntimeError, ValueError):
+            continue
+        yield config, attached_at
     for entry in read_shared_payload(binding.data_directory)["entries"]:
         if entry.get("host") != "hermes":
             continue

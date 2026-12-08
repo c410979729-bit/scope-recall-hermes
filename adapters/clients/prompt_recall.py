@@ -435,11 +435,30 @@ def _local_retry_deadline(deadline: float, remaining: float) -> float:
     return deadline - min(_LOCAL_RETRY_CONFIRM_RESERVE_S, remaining * 0.1)
 
 
+def _is_preempting_server_answer(answered: tuple[dict[str, Any], dict[str, Any]] | None) -> bool:
+    """Whether a background resident answer is already usable so an in-flight local fallback can abort cleanly."""
+    if answered is None:
+        return False
+    _result, fields = answered
+    if not isinstance(fields, dict):
+        return False
+    if fields.get("gate_decided_empty") is True:
+        return True
+    if fields.get("last_reason") in _RESIDENT_REASONS:
+        return False
+    return fields.get("recall_vectors") is True or not server_own_vector_fault(fields.get("recall_vector_gap"))
+
+
 class PromptRecall:
     """A hook's prompt recall; one per handler."""
 
     def __init__(self, hook: CodexHookHandler) -> None:
         self._hook = hook
+        self._fallback_cancel: Callable[[], bool] | None = None
+
+    def _fallback_cancelled(self) -> bool:
+        check = self._fallback_cancel
+        return check is not None and check()
 
     def _ensure_deferred_runtime(self, deadline: float) -> None:
         """Attach once when the deadline still leaves room for a local vector fallback."""
@@ -466,9 +485,17 @@ class PromptRecall:
             return self._used(server)
         return None
 
-    def _fallback(self, call: _OwnCall, deadline: float) -> dict[str, Any]:
+    def _fallback(
+        self,
+        call: _OwnCall,
+        deadline: float,
+        *,
+        cancel_if: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         """Apply the retry cutoff to both recall and its SQLite work."""
         context, prompt, request_id, current_refs, original, gaps, since, session_id = call
+        if cancel_if is not None and cancel_if():
+            return {}
         if deadline < original and self._hook.remaining(deadline) <= 0:
             return {}
         bound = (
@@ -476,10 +503,15 @@ class PromptRecall:
             if deadline < original
             else nullcontext()
         )
-        with bound:
-            return self.own(
-                context, prompt, request_id, current_refs, deadline, gaps, since=since, session_id=session_id
-            )
+        previous = self._fallback_cancel
+        self._fallback_cancel = cancel_if
+        try:
+            with bound:
+                return self.own(
+                    context, prompt, request_id, current_refs, deadline, gaps, since=since, session_id=session_id
+                )
+        finally:
+            self._fallback_cancel = previous
 
     def _choose_after_fallback(
         self, server: tuple[dict[str, Any], dict[str, Any]] | None, own: dict[str, Any], previous_reason: str | None
@@ -605,7 +637,14 @@ class PromptRecall:
         if accepted is not None:
             return accepted
         reason = self._hook.diagnostics.last_reason
-        own = self._fallback(own_call, fallback)
+        cancel_if = (
+            (lambda: answered.is_set() and bool(answers) and _is_preempting_server_answer(answers[0]))
+            if not read
+            else None
+        )
+        own = self._fallback(own_call, fallback, cancel_if=cancel_if)
+        if not read and answered.is_set():
+            server, read = self._taken(answers[0]), True
         own_vectors = self._hook.diagnostics.recall_vectors is True
         own_has_context = _has_context(own)
         ungated = getattr(self._hook.diagnostics, "gatekeeper_backend", None) in {None, "clue_fallback", "off"}
@@ -786,13 +825,76 @@ class PromptRecall:
         """Retry a stale packet with the same host snapshot and the remaining budget."""
         core = self._hook.core
         packet = core.recall_packet(context, request, **options)
+        if self._fallback_cancelled():
+            return None, None
         preparation = core.prepare_recall_render(context, packet)
         current = getattr(core, "recall_packet_current", None)
-        if packet.get("items") and callable(current) and not current(context, packet):
+        if (
+            not self._fallback_cancelled()
+            and packet.get("items")
+            and callable(current)
+            and not current(context, packet)
+        ):
             options["deadline_seconds"] = self._hook.remaining(deadline)
             packet = core.recall_packet(context, request, **options)
+            if self._fallback_cancelled():
+                return None, None
             preparation = core.prepare_recall_render(context, packet)
         return packet, preparation
+
+    def _prepare_own_call(
+        self,
+        context,
+        prompt: str,
+        request_id: str,
+        current_refs: tuple[str, ...],
+        deadline: float,
+        since: str | NativeContextBoundary | None,
+        session_id: str | None,
+    ) -> tuple[RecallRequest, dict[str, Any]] | str | None:
+        """Prepare recall options, returning ``None`` if preempted or ``"deadline_exceeded"`` if time ran out."""
+        if self._fallback_cancelled():
+            return None
+        self._ensure_deferred_runtime(deadline)
+        if self._fallback_cancelled():
+            return None
+        remaining = self._hook.remaining(deadline)
+        self._hook.diagnostics.recall_vectors = None
+        if remaining <= 0:
+            return "deadline_exceeded"
+        request: RecallRequest = {
+            "protocol_version": "1.1",
+            "request_id": request_id[:100],
+            "query": extract_prompt_recall_query(prompt),
+            "mode": "auto",
+            "max_items": 6,
+            "budget_tokens": AUTOMATIC_PACKET_BUDGET_UNITS,
+        }
+        entries = self._host_entries(context, session_id, remaining)
+        if self._fallback_cancelled():
+            return None
+        remaining = self._hook.remaining(deadline)
+        if remaining <= 0:
+            return "deadline_exceeded"
+        options: dict[str, Any] = {"current_source_refs": current_refs, "deadline_seconds": remaining}
+        if entries:
+            options["host_memory_entries"] = entries
+        if since is not None or HOSTS[self._hook.host].record_format in transcript.CONTEXT_SINCE_FORMATS:
+            options["in_context_since"] = since if since is not None else NativeContextBoundary(None, None)
+        populate_recall_context_options(
+            self._hook.core,
+            context,
+            options,
+            current_refs=current_refs,
+            current_prompt=prompt,
+            budget_seconds=remaining,
+            actor_context="primary",
+            current_occurred_at=getattr(self._hook, "_prompt_occurred_at", None),
+        )
+        if self._fallback_cancelled():
+            return None
+        options["deadline_seconds"] = max(0.001, self._hook.remaining(deadline))
+        return request, options
 
     def own(
         self,
@@ -812,53 +914,27 @@ class PromptRecall:
         A full private interval returns the one notice before any recall work; a
         read-only one recalls as usual and appends the notice to the context.
         """
-        if not self._entry_available(context):
+        if self._fallback_cancelled() or not self._entry_available(context):
             return {}
         read_mode = getattr(self._hook.core, "private_mode", None)
         mode = read_mode(context) if callable(read_mode) else None
         notice = notice_for_mode(mode) or ""
         if mode == "full":
             return self._notice(notice)
-        self._ensure_deferred_runtime(deadline)
-        remaining = self._hook.remaining(deadline)
-        self._hook.diagnostics.recall_vectors = None
-        if remaining <= 0:
-            self._hook.note("deadline_exceeded")
+        prepared = self._prepare_own_call(context, prompt, request_id, current_refs, deadline, since, session_id)
+        if prepared is None:
+            return {}
+        if isinstance(prepared, str):
+            self._hook.note(prepared)
             return self._notice(notice) if notice else {}
-        request: RecallRequest = {
-            "protocol_version": "1.1",
-            "request_id": request_id[:100],
-            "query": extract_prompt_recall_query(prompt),
-            "mode": "auto",
-            "max_items": 6,
-            "budget_tokens": AUTOMATIC_PACKET_BUDGET_UNITS,
-        }
-        entries = self._host_entries(context, session_id, remaining)
-        remaining = self._hook.remaining(deadline)
-        if remaining <= 0:
-            self._hook.note("deadline_exceeded")
-            return self._notice(notice) if notice else {}
-        options: dict[str, Any] = {"current_source_refs": current_refs, "deadline_seconds": remaining}
-        if entries:
-            options["host_memory_entries"] = entries
-        if since is not None or HOSTS[self._hook.host].record_format in transcript.CONTEXT_SINCE_FORMATS:
-            options["in_context_since"] = since if since is not None else NativeContextBoundary(None, None)
-        populate_recall_context_options(
-            self._hook.core,
-            context,
-            options,
-            current_refs=current_refs,
-            current_prompt=prompt,
-            budget_seconds=remaining,
-            actor_context="primary",
-            current_occurred_at=getattr(self._hook, "_prompt_occurred_at", None),
-        )
-        options["deadline_seconds"] = max(0.001, self._hook.remaining(deadline))
+        request, options = prepared
         trace: dict = {}
         self._hook.diagnostics.recall_trace = trace
         try:
             with using_vector_trace(trace), using_current_prompt(prompt):
                 packet, preparation = self._packet(context, request, options, deadline)
+            if packet is None or preparation is None or self._fallback_cancelled():
+                return {}
             return self._render_packet(context, packet, preparation, (trace, deadline, notice, gaps))
         except (ContractError, OSError, RuntimeError, sqlite3.Error) as exc:
             code = getattr(exc, "code", None)

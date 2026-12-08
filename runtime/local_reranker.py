@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
@@ -28,6 +28,8 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 from ..core.file_lock import advisory_file_lock
+from ..core.retained_artifacts import is_link_reparse as _is_link_reparse
+from ..core.retained_artifacts import is_macos_system_symlink as _is_macos_system_symlink
 from .process_probe import probe_process
 
 MODEL_ID = "hs-rerank-1"
@@ -53,10 +55,13 @@ _OPTIONAL_DEPS = ("onnxruntime", "tokenizers")
 _LOOPBACK = "127.0.0.1"
 NONCE_HEADER = "X-Scope-Recall-Nonce"
 PROOF_HEADER = "X-Scope-Recall-Proof"
+KEEP_ALIVE_HEADER = "X-Scope-Recall-KeepAlive"
 # Leave time for a resident serving concurrent recalls to schedule the handshake.
 PROOF_SECONDS = 1.5
 RERANK_MAX_SECONDS = 30.0
 _MAX_HELLO_BYTES = 512
+_KEEP_ALIVE_IDLE_SECONDS = 15.0
+_ENDPOINT_CACHE_TTL_SECONDS = 5.0
 _asset_digests: dict[Path, tuple[int, int, str]] = {}
 
 
@@ -69,14 +74,14 @@ class LocalRerankerError(RuntimeError):
 
 
 def _safe_path(path: Path) -> Path:
-    """Refuse links and Windows reparse points, including ancestors of a missing path."""
+    """Refuse links and Windows mount/symlink reparse points, including ancestors of a missing path."""
     path = Path(os.path.abspath(path.expanduser()))
     for part in (*reversed(path.parents), path):
         try:
             info = part.lstat()
         except FileNotFoundError:
             break
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if _is_link_reparse(info) and not (part != path and _is_macos_system_symlink(part)):
             raise LocalRerankerError("local_reranker_unsafe_path")
     return path.resolve()
 
@@ -135,6 +140,24 @@ def local_reranker_status(target_dir: Path, *, expected_sha256: Mapping[str, str
     if any(find_spec(name) is None for name in _OPTIONAL_DEPS):
         return "local_reranker_deps_missing"
     return "ready" if is_model_ready(target_dir, expected_sha256=expected_sha256) else "local_reranker_model_not_ready"
+
+
+def local_reranker_quick_status(target_dir: Path, *, expected_sha256: Mapping[str, str] | None = None) -> str:
+    """Fast read-only readiness probe for CLI diagnostics without re-hashing multi-hundred-MB ONNX files.
+
+    Runtime model loading (``LocalOnnxReranker``) and ``is_model_ready`` still enforce full SHA-256 verification.
+    """
+    if any(find_spec(name) is None for name in _OPTIONAL_DEPS):
+        return "local_reranker_deps_missing"
+    try:
+        pins = _model_pins(expected_sha256)
+        for name in pins:
+            info = _safe_path(target_dir / name).stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                return "local_reranker_model_not_ready"
+    except (OSError, ValueError, LocalRerankerError):
+        return "local_reranker_model_not_ready"
+    return "ready"
 
 
 def _deadline(seconds: float) -> float:
@@ -388,6 +411,7 @@ class _LoadedModel:
     tokenizer: Any
     inputs: tuple[tuple[str, str], ...]
     run_options: Any
+    np: Any = None
 
 
 def _load_model(
@@ -425,7 +449,7 @@ def _load_model(
     if padding is not None and padding.get("length") is not None:
         tokenizer.enable_padding(**{**padding, "length": None})
     inputs = tuple((item.name, item.type) for item in session.get_inputs())
-    return _LoadedModel(session, tokenizer, inputs, ort.RunOptions)
+    return _LoadedModel(session, tokenizer, inputs, ort.RunOptions, import_module("numpy"))
 
 
 def _sigmoid(logit: float) -> float:
@@ -437,7 +461,7 @@ def _sigmoid(logit: float) -> float:
 
 def _score_batch(model: _LoadedModel, query: str, docs: Sequence[str], options: Any, deadline: float) -> list[float]:
     _remaining(deadline)
-    np = import_module("numpy")
+    np = model.np if model.np is not None else import_module("numpy")
     pairs = [(query, document) for document in docs]
     encoded = model.tokenizer.encode_batch(pairs)
     fields = {"input_ids": "ids", "attention_mask": "attention_mask", "token_type_ids": "type_ids"}
@@ -480,6 +504,7 @@ class _ScoreJob:
     future: Future[list[float]]
     run_options: Any = None
     cancelled: bool = False
+    cancel_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class LocalOnnxReranker:
@@ -567,8 +592,13 @@ class LocalOnnxReranker:
             if max_length < model.tokenizer.num_special_tokens_to_add(is_pair=True):
                 raise LocalRerankerError("local_reranker_max_length_too_short")
             model.tokenizer.enable_truncation(max_length=max_length)
-            job.run_options = model.run_options()
-            scores = _score_batches(model, query, docs, job.run_options, deadline)
+            run_options = model.run_options()
+            with job.cancel_lock:
+                if job.cancelled:
+                    run_options.terminate = True
+                    raise TimeoutError("local_reranker_timeout")
+                job.run_options = run_options
+            scores = _score_batches(model, query, docs, run_options, deadline)
             _remaining(deadline)
         except (LocalRerankerError, TimeoutError) as exc:
             job.future.set_exception(exc)
@@ -610,9 +640,10 @@ class LocalOnnxReranker:
             _remaining(deadline)
             return scores
         except TimeoutError:
-            job.cancelled = True
-            if job.run_options is not None:
-                job.run_options.terminate = True
+            with job.cancel_lock:
+                job.cancelled = True
+                if job.run_options is not None:
+                    job.run_options.terminate = True
             raise TimeoutError("local_reranker_timeout") from None
 
 
@@ -636,7 +667,20 @@ class _Endpoint:
 def library_endpoints_dir(data_directory: Path) -> Path:
     """Return the user's resident endpoint directory for ``data_directory`` without upward adapter imports."""
     resolved = Path(data_directory).expanduser().resolve()
-    digest = hashlib.sha256(os.path.normcase(str(resolved)).encode("utf-8")).hexdigest()[:16]
+    anchor = resolved
+    if resolved.name == "data" and (resolved.parent / "codex-installation.json").is_file():
+        anchor = resolved.parent
+    elif resolved.name == "scope-recall" and (resolved / "installation.json").is_file():
+        try:
+            manifest = _read_json(resolved / "installation.json", limit=4 * 1024 * 1024)
+        except (OSError, ValueError, RecursionError, LocalRerankerError):
+            manifest = {}
+        if (
+            manifest.get("schema_version") == "scope-recall.hermes-installation.v3"
+            and manifest.get("installation_kind", "local") == "local"
+        ):
+            anchor = resolved.parent
+    digest = hashlib.sha256(os.path.normcase(str(anchor)).encode("utf-8")).hexdigest()[:16]
     return Path.home() / ".cache" / "scope-recall" / "hook-endpoints" / digest
 
 
@@ -667,17 +711,24 @@ def _read_endpoint(path: Path, *, require_resident: bool = False) -> _Endpoint |
     return _Endpoint(port, token, int(pid))
 
 
-def _find_endpoint(
+def _find_endpoint_record(
     path: Path, *, directory: bool, deadline: float | None = None, exclude_pid: int | None = None
-) -> _Endpoint | None:
+) -> tuple[Path, _Endpoint] | None:
     paths = path.glob("*.json") if directory else (path,)
     for record in paths:
         if deadline is not None:
             _remaining(deadline)
         endpoint = _read_endpoint(record, require_resident=directory)
         if endpoint is not None and endpoint.pid != exclude_pid:
-            return endpoint
+            return record, endpoint
     return None
+
+
+def _find_endpoint(
+    path: Path, *, directory: bool, deadline: float | None = None, exclude_pid: int | None = None
+) -> _Endpoint | None:
+    found = _find_endpoint_record(path, directory=directory, deadline=deadline, exclude_pid=exclude_pid)
+    return found[1] if found is not None else None
 
 
 def _validate_scores(result: object, count: int) -> list[float]:
@@ -769,52 +820,85 @@ class LoopbackRerankClient:
         return self._score_at_endpoint(endpoint, query, documents, deadline)
 
     @staticmethod
-    def _score_at_endpoint(endpoint: _Endpoint, query: str, documents: Sequence[str], deadline: float) -> list[float]:
-        connection = http.client.HTTPConnection(_LOOPBACK, endpoint.port, timeout=_remaining(deadline))
+    def _send_rerank(
+        connection: http.client.HTTPConnection,
+        endpoint: _Endpoint,
+        query: str,
+        documents: Sequence[str],
+        deadline: float,
+    ) -> tuple[list[float], bool]:
+        stream = connection.sock
+        if stream is None:
+            raise LocalRerankerError("local_reranker_endpoint_unproven")
+        remaining = min(RERANK_MAX_SECONDS, _remaining(deadline))
+        body = json.dumps(
+            {"query": query, "documents": list(documents), "remaining": remaining}, ensure_ascii=False
+        ).encode("utf-8")
+        nonce = secrets.token_hex(16)
+        stream.settimeout(_remaining(deadline))
+        connection.request(
+            "POST",
+            "/rerank",
+            body=body,
+            headers={
+                "Content-Type": "application/json",
+                NONCE_HEADER: nonce,
+                PROOF_HEADER: loopback_proof(endpoint.token, "rerank", nonce, hashlib.sha256(body).hexdigest()),
+            },
+        )
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise LocalRerankerError("local_reranker_endpoint_refused")
+            limit = len(documents) * 32 + 512
+            data = response.read(limit + 1)
+            signature = response.getheader(PROOF_HEADER)
+            keep_alive = not response.will_close and response.getheader(KEEP_ALIVE_HEADER) == "1"
+        _remaining(deadline)
+        if signature is not None and not matches_loopback_proof(
+            signature, endpoint.token, "rerank", nonce, hashlib.sha256(data).hexdigest()
+        ):
+            raise LocalRerankerError("local_reranker_invalid_response")
+        scores = json.loads(data) if len(data) <= limit else None
+        return _validate_scores(scores, len(documents)), keep_alive
+
+    @staticmethod
+    def _score_at_endpoint(
+        endpoint: _Endpoint,
+        query: str,
+        documents: Sequence[str],
+        deadline: float,
+        *,
+        reuse_connection: http.client.HTTPConnection | None = None,
+        return_connection: list[http.client.HTTPConnection] | None = None,
+    ) -> list[float]:
+        connection = (
+            reuse_connection
+            if reuse_connection is not None
+            else http.client.HTTPConnection(_LOOPBACK, endpoint.port, timeout=_remaining(deadline))
+        )
         timer = None
-        proven = False
+        proven = reuse_connection is not None
+        keep_open = False
         try:
-            connection.connect()
+            if reuse_connection is None:
+                connection.connect()
             stream = connection.sock
             if stream is None:
                 raise LocalRerankerError("local_reranker_endpoint_unproven")
             timer = threading.Timer(_remaining(deadline), _interrupt_socket, args=(stream,))
             timer.daemon = True
             timer.start()
-            hello = loopback_hello(connection, endpoint.token, _remaining(deadline))
-            if hello != "ok":
-                code = "endpoint_refused" if hello == "busy" else "endpoint_unproven"
-                raise LocalRerankerError(f"local_reranker_{code}")
-            proven = True
-            remaining = min(RERANK_MAX_SECONDS, _remaining(deadline))
-            body = json.dumps(
-                {"query": query, "documents": list(documents), "remaining": remaining}, ensure_ascii=False
-            ).encode("utf-8")
-            nonce = secrets.token_hex(16)
-            stream.settimeout(_remaining(deadline))
-            connection.request(
-                "POST",
-                "/rerank",
-                body=body,
-                headers={
-                    "Content-Type": "application/json",
-                    NONCE_HEADER: nonce,
-                    PROOF_HEADER: loopback_proof(endpoint.token, "rerank", nonce, hashlib.sha256(body).hexdigest()),
-                },
-            )
-            with connection.getresponse() as response:
-                if response.status != 200:
-                    raise LocalRerankerError("local_reranker_endpoint_refused")
-                limit = len(documents) * 32 + 512
-                data = response.read(limit + 1)
-                signature = response.getheader(PROOF_HEADER)
-            _remaining(deadline)
-            if signature is not None and not matches_loopback_proof(
-                signature, endpoint.token, "rerank", nonce, hashlib.sha256(data).hexdigest()
-            ):
-                raise LocalRerankerError("local_reranker_invalid_response")
-            scores = json.loads(data) if len(data) <= limit else None
-            return _validate_scores(scores, len(documents))
+            if not proven:
+                hello = loopback_hello(connection, endpoint.token, _remaining(deadline))
+                if hello != "ok":
+                    code = "endpoint_refused" if hello == "busy" else "endpoint_unproven"
+                    raise LocalRerankerError(f"local_reranker_{code}")
+                proven = True
+            scores, keep_alive = LoopbackRerankClient._send_rerank(connection, endpoint, query, documents, deadline)
+            if keep_alive and return_connection is not None and connection.sock is not None:
+                return_connection.append(connection)
+                keep_open = True
+            return scores
         except TimeoutError:
             if not proven:
                 raise LocalRerankerError("local_reranker_endpoint_unproven") from None
@@ -827,7 +911,8 @@ class LoopbackRerankClient:
         finally:
             if timer is not None:
                 timer.cancel()
-            connection.close()
+            if not keep_open:
+                connection.close()
 
 
 def handle_rerank_payload(payload: dict, *, model_dir: Path | None = None) -> dict:
@@ -892,33 +977,170 @@ def _has_model_files(target_dir: Path) -> bool:
 
 
 class _RuntimeLocalScorer:
-    """Callable scorer that discovers the resident on each request and reports asset availability."""
+    """Callable scorer that discovers the resident dynamically and reuses proven keep-alive sockets."""
 
     def __init__(
         self,
         *,
         endpoints_dir: Path,
         shared_model_dir: Path,
-        owns_in_process: bool,
+        allow_in_process: bool,
     ) -> None:
         self._endpoints_dir = endpoints_dir
         self._shared_model_dir = shared_model_dir
-        self._owns_in_process = owns_in_process
+        self._allow_in_process = allow_in_process
+        self._state_lock = threading.Lock()
+        self._cached_endpoint: tuple[Path, int, int, float, _Endpoint] | None = None
+        self._conn: http.client.HTTPConnection | None = None
+        self._conn_key: tuple[int, str] | None = None
+        self._conn_used = 0.0
+        self._conn_timer: threading.Timer | None = None
+
+    @property
+    def _owns_in_process(self) -> bool:
+        return self._allow_in_process or is_in_process_owner(self._endpoints_dir)
+
+    def _invalidate_endpoint(self) -> None:
+        conn = None
+        with self._state_lock:
+            self._cached_endpoint = None
+            conn, self._conn, self._conn_key = self._conn, None, None
+            if self._conn_timer is not None:
+                self._conn_timer.cancel()
+                self._conn_timer = None
+        if conn is not None:
+            conn.close()
+
+    def close(self) -> None:
+        """Close any cached loopback keep-alive socket held for this scorer."""
+        self._invalidate_endpoint()
+
+    def _take_connection(self, endpoint: _Endpoint) -> http.client.HTTPConnection | None:
+        key = (endpoint.port, endpoint.token)
+        stale: http.client.HTTPConnection | None = None
+        chosen: http.client.HTTPConnection | None = None
+        with self._state_lock:
+            if self._conn is not None:
+                if self._conn_key == key and time.monotonic() - self._conn_used < _KEEP_ALIVE_IDLE_SECONDS:
+                    chosen = self._conn
+                else:
+                    stale = self._conn
+                self._conn = None
+                self._conn_key = None
+        if stale is not None:
+            stale.close()
+        return chosen
+
+    def _store_connection(self, endpoint: _Endpoint, connection: http.client.HTTPConnection) -> None:
+        key = (endpoint.port, endpoint.token)
+        replaced: http.client.HTTPConnection | None = None
+        with self._state_lock:
+            replaced = self._conn
+            self._conn = connection
+            self._conn_key = key
+            self._conn_used = time.monotonic()
+            if self._conn_timer is not None:
+                self._conn_timer.cancel()
+            timer = threading.Timer(_KEEP_ALIVE_IDLE_SECONDS, self._close_idle_connection)
+            timer.daemon = True
+            timer.start()
+            self._conn_timer = timer
+        if replaced is not None and replaced is not connection:
+            replaced.close()
+
+    def _close_idle_connection(self) -> None:
+        stale: http.client.HTTPConnection | None = None
+        with self._state_lock:
+            if self._conn is not None and time.monotonic() - self._conn_used >= _KEEP_ALIVE_IDLE_SECONDS:
+                stale, self._conn, self._conn_key = self._conn, None, None
+                self._conn_timer = None
+        if stale is not None:
+            stale.close()
 
     def _live_resident(self, deadline: float | None = None) -> _Endpoint | None:
+        # Stat-verify positive discoveries so unlinks apply immediately without repeating glob+probe_process.
+        now = time.monotonic()
+        with self._state_lock:
+            cached = self._cached_endpoint
+        if cached is not None:
+            record_path, mtime_ns, size, verified_at, endpoint = cached
+            if now - verified_at < _ENDPOINT_CACHE_TTL_SECONDS:
+                try:
+                    info = record_path.stat()
+                    if info.st_mtime_ns == mtime_ns and info.st_size == size:
+                        return endpoint
+                except OSError:
+                    pass
+            with self._state_lock:
+                if self._cached_endpoint is cached:
+                    self._cached_endpoint = None
         # A resident handles its own queries in-process instead of recursing through its HTTP server.
-        return _find_endpoint(self._endpoints_dir, directory=True, deadline=deadline, exclude_pid=os.getpid())
+        found = _find_endpoint_record(self._endpoints_dir, directory=True, deadline=deadline, exclude_pid=os.getpid())
+        if found is None:
+            return None
+        record_path, endpoint = found
+        try:
+            info = record_path.stat()
+        except OSError:
+            return endpoint
+        with self._state_lock:
+            self._cached_endpoint = (record_path, info.st_mtime_ns, info.st_size, time.monotonic(), endpoint)
+        return endpoint
+
+    def has_local_assets(self) -> bool:
+        """Whether local ONNX model files are provisioned on disk for this store."""
+        return _has_model_files(self._shared_model_dir)
 
     def is_available(self) -> bool:
         """Whether local model files or a live resident endpoint are currently available."""
-        return _has_model_files(self._shared_model_dir) or self._live_resident() is not None
+        if self._live_resident() is not None:
+            return True
+        if not _has_model_files(self._shared_model_dir):
+            return False
+        if self._owns_in_process:
+            return all(find_spec(dep) is not None for dep in _OPTIONAL_DEPS)
+        return True
+
+    def _score_via_resident(
+        self, endpoint: _Endpoint, query: str, documents: Sequence[str], deadline: float
+    ) -> list[float]:
+        pooled = self._take_connection(endpoint)
+        returned: list[http.client.HTTPConnection] = []
+        if pooled is not None:
+            try:
+                scores = LoopbackRerankClient._score_at_endpoint(
+                    endpoint,
+                    query,
+                    documents,
+                    deadline,
+                    reuse_connection=pooled,
+                    return_connection=returned,
+                )
+                if returned:
+                    self._store_connection(endpoint, returned[0])
+                return scores
+            except LocalRerankerError as exc:
+                if exc.code != "local_reranker_invalid_response":
+                    self._invalidate_endpoint()
+                    raise
+                returned.clear()
+        try:
+            scores = LoopbackRerankClient._score_at_endpoint(
+                endpoint, query, documents, deadline, return_connection=returned
+            )
+        except Exception:
+            self._invalidate_endpoint()
+            raise
+        if returned:
+            self._store_connection(endpoint, returned[0])
+        return scores
 
     def __call__(self, query: str, documents: Sequence[str], remaining_seconds: float) -> list[float]:
         deadline = _deadline(remaining_seconds)
         if not documents:
             return []
         if endpoint := self._live_resident(deadline):
-            return LoopbackRerankClient._score_at_endpoint(endpoint, query, documents, deadline)
+            return self._score_via_resident(endpoint, query, documents, deadline)
         if not self._owns_in_process:
             raise LocalRerankerError("local_reranker_endpoint_unavailable")
         return LocalOnnxReranker.instance(self._shared_model_dir).score_pairs(
@@ -929,14 +1151,12 @@ class _RuntimeLocalScorer:
 def make_runtime_local_scorer(data_directory: Path, *, allow_in_process: bool = True):
     """Discover the resident on each request and allow the ONNX owner to fall back to its local session."""
     endpoints_dir = library_endpoints_dir(data_directory)
-    owns_in_process = allow_in_process or is_in_process_owner(endpoints_dir)
     shared_model_dir = resolve_shared_model_dir(data_directory)
     scorer = _RuntimeLocalScorer(
         endpoints_dir=endpoints_dir,
         shared_model_dir=shared_model_dir,
-        owns_in_process=owns_in_process,
+        allow_in_process=allow_in_process,
     )
-    # A consumer can start before either the resident or its assets are present. The resident owns asset validation.
-    if owns_in_process and scorer._live_resident() is None and local_reranker_status(shared_model_dir) != "ready":
-        return None
+    # Retain the scorer dynamically even before the resident or model files are ready so warmup takes effect
+    # without restarting long-lived processes.
     return scorer

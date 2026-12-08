@@ -107,11 +107,48 @@ def normalize_secret_mapping_key(value: Any) -> str:
     )
 
 
+_SAFE_TOKEN_METRICS = frozenset(
+    {
+        "per_token",
+        "max_token",
+        "max_tokens",
+        "input_token",
+        "input_tokens",
+        "output_token",
+        "output_tokens",
+        "prompt_token",
+        "prompt_tokens",
+        "completion_token",
+        "completion_tokens",
+        "total_token",
+        "total_tokens",
+        "context_token",
+        "context_tokens",
+        "cached_token",
+        "cached_tokens",
+        "budget_token",
+        "budget_tokens",
+        "lease_token",
+        "start_token",
+        "session_token",
+        "session_tokens",
+        "injection_token",
+        "injection_tokens",
+        "brief_token",
+        "brief_tokens",
+        "recall_token",
+        "recall_tokens",
+        "estimated_token",
+        "estimated_tokens",
+    }
+)
+
+
 def is_safe_token_metric_key(value: Any) -> bool:
     """Return whether a token-suffixed key is benign telemetry, not a credential."""
 
     normalized = normalize_secret_mapping_key(value)
-    if normalized == "per_token":
+    if normalized in _SAFE_TOKEN_METRICS:
         return True
     suffix = "_per_token"
     if not normalized.endswith(suffix):
@@ -140,18 +177,21 @@ def is_sensitive_mapping_key(value: Any) -> bool:
     return False
 
 
+_SCAN_PATTERNS = (
+    ("api_key_assignment", SECRET_ASSIGNMENT_RE),
+    ("chinese_credential_assignment", CHINESE_ASSIGNMENT_RE),
+    ("camel_credential_assignment", CAMEL_ASSIGNMENT_RE),
+    *COMMON_SECRET_PATTERNS.items(),
+)
+_SHORT_SECRET_SCAN_CHARS = 256
+
+
 def scan_secret_like_text(value: Any) -> tuple[SecretTextMatch, ...]:
     """Return all canonical secret-like matches in one normalized scan view."""
 
     shadow = secret_scan_shadow(value)
     candidates: list[SecretTextMatch] = []
-    patterns = (
-        ("api_key_assignment", SECRET_ASSIGNMENT_RE),
-        ("chinese_credential_assignment", CHINESE_ASSIGNMENT_RE),
-        ("camel_credential_assignment", CAMEL_ASSIGNMENT_RE),
-        *COMMON_SECRET_PATTERNS.items(),
-    )
-    for name, pattern in patterns:
+    for name, pattern in _SCAN_PATTERNS:
         candidates.extend(
             SecretTextMatch(
                 name,
@@ -194,6 +234,19 @@ _ENV_NAME_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 _ENV_NAME_VALUE_RE = re.compile(r"[A-Z][A-Z0-9_]{2,}$")
+_CREDENTIAL_META_LABEL_RE = re.compile(
+    r"credential(?:s)?[_ \-](?:file|path|source|type|storage|store|provider|backend|helper|mode|format)[\s:=]*$",
+    re.IGNORECASE,
+)
+_BENIGN_STATUS_VALUES = frozenset(
+    {"enabled", "disabled", "yes", "no", "on", "off", "true", "false", "required", "optional", "none", "null"}
+)
+_POLICY_SNAKE_VALUE_RE = re.compile(
+    r"^(?:configured|managed|stored|loaded|read|sourced|rotated|expires|expired|issued|refreshed|"
+    r"verified|handled|provided|injected|fetched|kept|saved)_(?:via|in|from|by|at|on|with|after|every|for)_"
+    r"[a-z][a-z_]{1,40}\Z"
+)
+_SK_LEARN_BENIGN_RE = re.compile(r"^sk-learn(?:[-_][a-z]{2,15})+\Z")
 _CJK_START = re.compile(r"[㐀-鿿豈-﫿]")
 #: What a non-empty container stands for after its credential key (``_after_key``): four digits meet the ASCII value
 #: length rule and cannot name a placeholder.
@@ -219,6 +272,26 @@ def _assignment_value_allowed(match: re.Match[str]) -> bool:
     # other values still need secret scanning. The label slice includes separators and quotes, so trim them to match.
     if _ENV_NAME_LABEL_RE.search(label.rstrip(" \t:=”\"'`")) and _ENV_NAME_VALUE_RE.match(
         match["value"].strip().strip("\"'`“”")
+    ):
+        return False
+    cleaned_value = match["value"].strip().strip("\"'`“”").rstrip(",;:.)]}>")
+    if cleaned_value.casefold() in _BENIGN_STATUS_VALUES:
+        return False
+    if _POLICY_SNAKE_VALUE_RE.fullmatch(cleaned_value):
+        return False
+    trimmed_label = label.rstrip(" \t:=”\"'`")
+    if _CREDENTIAL_META_LABEL_RE.search(trimmed_label) and (
+        cleaned_value.casefold() in {"vault", "keyring", "env", "file", "oauth", "oidc", "iam", "adc", "none", "local"}
+        or (
+            re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{1,40}", cleaned_value)
+            and not any(c.isdigit() for c in cleaned_value)
+        )
+        or (
+            re.search(r"(?:file|path|dir|location)$", trimmed_label, re.IGNORECASE)
+            and re.fullmatch(r"(?:[A-Za-z]:)?[A-Za-z0-9_./\\-]{2,120}", cleaned_value)
+            and any(sep in cleaned_value for sep in ("/", "\\", "."))
+            and not cleaned_value.casefold().startswith(("sk-", "ghp_", "gho_", "xox", "aiza"))
+        )
     ):
         return False
     password_label = _PASSWORD_LABEL.search(label) is not None
@@ -265,12 +338,20 @@ def _accepted_matches(pattern: re.Pattern[str], shadow: str) -> Iterator[re.Matc
         if match is None:
             return
         accepted = _assignment_value_allowed(match)
+        if pattern is COMMON_SECRET_PATTERNS.get("openai_key") and _SK_LEARN_BENIGN_RE.fullmatch(match.group(0)):
+            accepted = False
         if pattern is TOKEN_ASSIGNMENT_RE:
             accepted = accepted and not is_safe_token_metric_key(match["key"])
         if accepted:
             yield match
-        # Skip rejected heads so a telemetry key's suffix stays part of that key, but inspect their values.
-        position = max(match.start() + 1, match.end() if accepted else match.start("value"))
+        # Skip rejected heads so a telemetry key's suffix stays part of that key, while scanning any embedded secret.
+        if accepted:
+            next_pos = match.end()
+        elif "value" in pattern.groupindex:
+            next_pos = match.start("value")
+        else:
+            next_pos = match.start() + 3
+        position = max(match.start() + 1, next_pos)
 
 
 def contains_secret_like_text(value: Any) -> bool:
@@ -628,9 +709,26 @@ def structure_contains_secret_like_text(value: Any) -> bool:
     return any(contains_secret_like_text(text) for text in _structure_texts(value))
 
 
+@lru_cache(maxsize=4096)
+def _cached_secret_pattern_names(text: str) -> tuple[str, ...]:
+    """Cache rule names for bounded texts; scan rules are process-static constants."""
+    return tuple(sorted({match.name for match in scan_secret_like_text(text)}))
+
+
 def secret_structure_pattern_names(value: Any) -> tuple[str, ...]:
     """Return canonical rule names for structured content, never values or matched text."""
-    return tuple(sorted({match.name for text in _structure_texts(value) for match in scan_secret_like_text(text)}))
+    seen: set[str] = set()
+    names: set[str] = set()
+    for text in _structure_texts(value):
+        if type(text) is str:
+            if text in seen:
+                continue
+            seen.add(text)
+            if len(text) <= _SHORT_SECRET_SCAN_CHARS:
+                names.update(_cached_secret_pattern_names(text))
+                continue
+        names.update(match.name for match in scan_secret_like_text(text))
+    return tuple(sorted(names))
 
 
 def _structure_texts(value: Any):
@@ -662,16 +760,33 @@ def _runs(text: str, shift: int = 0) -> set[tuple[str, int, int]]:
     return {(match.name, match.start + shift, match.end + shift) for match in scan_secret_like_text(text)}
 
 
+_CUT_AFTER_DELIMITERS = frozenset(",;:|)}]>”\"'，。；：、）】》」』")
+_CUT_BEFORE_DELIMITERS = frozenset("{[(<“\"'（【《「『")
+
+
+def _cut_safe(text: str, position: int, span: int) -> bool:
+    """Whether splitting ``text`` at ``position`` creates no new secret-like runs on either side."""
+    low, high = max(0, position - span), min(len(text), position + span)
+    newline = text.rfind("\n", low, position)
+    start = newline + 1 if newline >= 0 else low
+    newline = text.find("\n", position, high)
+    end = newline if newline >= 0 else high
+    left = _runs(text[start:position])
+    right = _runs(text[position:end], len(secret_scan_shadow(text[start:position])))
+    return (left | right) <= _runs(text[start:end])
+
+
 def cut_between_runs(text: str, cut: int, *, toward: int, reach: int = CUT_REACH) -> int:
     """Where to cut ``text`` near ``cut`` so that neither side holds a secret-like run the uncut text does not.
 
-    The nearest position just after a whitespace character, from ``cut`` toward ``toward`` and at most ``reach``
-    away, where every run either side holds is a run of the uncut text, at the same place.  Cut inside a value the
-    scan exempts only whole, a side would carry its first letters (``credential_env: nu`` of ``null``,
+    The nearest position just after a whitespace character (or, on space-free text such as compact JSON or CJK
+    paragraphs, a structural delimiter boundary), from ``cut`` toward ``toward`` and at most ``reach`` away, where
+    every run either side holds is a run of the uncut text, at the same place.  Cut inside a value the scan exempts
+    only whole, a side would carry its first letters (``credential_env: nu`` of ``null``,
     ``api_key: <your api`` of ``<your api key>``), or the end of a key's name (``token:`` of ``mytoken:``), and read as
     a credential.  The sides and the uncut text are read on the cut's line, at most ``4 * reach`` to each side of it;
     a run that bound cuts into lies on a side and in the uncut text alike, so it neither blocks a cut nor excuses one.
-    ``cut`` itself when no such position is within reach, as on a run of characters with no space in it.
+    ``cut`` itself when no such position is within reach.
     """
 
     span = 4 * reach
@@ -680,15 +795,22 @@ def cut_between_runs(text: str, cut: int, *, toward: int, reach: int = CUT_REACH
     for position in range(cut, stop, step):
         if position <= 0 or position >= len(text):
             return position
-        if not text[position - 1].isspace():
-            continue
-        low, high = max(0, position - span), min(len(text), position + span)
-        newline = text.rfind("\n", low, position)
-        start = newline + 1 if newline >= 0 else low
-        newline = text.find("\n", position, high)
-        end = newline if newline >= 0 else high
-        left = _runs(text[start:position])
-        right = _runs(text[position:end], len(secret_scan_shadow(text[start:position])))
-        if left | right <= _runs(text[start:end]):
+        if text[position - 1].isspace() and _cut_safe(text, position, span):
+            return position
+    for position in range(cut, stop, step):
+        if position <= 0 or position >= len(text):
+            return position
+        if (text[position - 1] in _CUT_AFTER_DELIMITERS or text[position] in _CUT_BEFORE_DELIMITERS) and _cut_safe(
+            text, position, span
+        ):
             return position
     return cut
+
+
+def safe_prefix_cut(text: str, limit: int, *, reach: int = CUT_REACH) -> int:
+    """Keep exact ``limit`` unless slicing there would synthesize a secret-like run."""
+    if limit <= 0 or limit >= len(text):
+        return max(0, min(limit, len(text)))
+    if _cut_safe(text, limit, 4 * reach):
+        return limit
+    return cut_between_runs(text, limit, toward=0, reach=reach)

@@ -6,6 +6,7 @@ import base64
 import json
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from typing import Any
@@ -21,6 +22,7 @@ from .recall_log_writer import read_health
 from .review_policy import health_decided, health_key
 from .secret_patterns import structure_contains_secret_like_text
 from .semantic_proposals import merge_candidates
+from .truth_connection import connect_readonly_sqlite
 from .visibility import allowed
 
 
@@ -35,7 +37,7 @@ def observation(core, deadline):
         return result
     health = read_health(path)
     try:
-        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.05) as conn:
+        with closing(connect_readonly_sqlite(path, timeout=0.05, row_factory=None)) as conn:
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             row = conn.execute("SELECT days,health_since,capacity_loss_at FROM retention WHERE singleton=1").fetchone()
             days = row[0] if row else days

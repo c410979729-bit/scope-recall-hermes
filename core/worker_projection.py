@@ -636,6 +636,41 @@ def _prepare_projection_lane(storage, clock, context, item, started, budget):
         return None, is_summary_job(tx, item), reflection_job(tx, item)
 
 
+#: Sentinels passed as ``model`` to ``process_rebuild_projection`` when consolidation is paused for this pass.
+RATE_LIMITED_MODEL = object()
+PAUSED_MODEL = object()
+
+
+def _projection_sublane_defer(
+    defer_code: str | None, *, capable: bool, reflection: bool, selected_model: object
+) -> str | None:
+    if defer_code is not None:
+        return defer_code
+    if not capable:
+        return "reflection_disabled" if reflection else "summary_disabled"
+    if selected_model is None:
+        return "model_unavailable"
+    if not callable(getattr(selected_model, "judge", None)):
+        return "projection_model_unavailable"
+    return None
+
+
+def _defer_missing_entity_model(
+    storage, clock, context, item, *, started: float, budget: float, error_code: str = "model_unavailable"
+):
+    left = budget_left(started, clock, budget)
+    if left <= 0:
+        return deadline_result(storage, context, item)
+    with storage.write(context, remaining_seconds=left) as tx:
+        now = clock.utc_now()
+        if not tx.work._verify_lease(*item.lease, now=now):
+            return stale_result(tx, item)
+        return work_result(
+            tx.work.defer_without_attempt(*item.lease, now=now, error_code=error_code, seconds=60),
+            error_code=error_code,
+        )
+
+
 def process_rebuild_projection(
     storage,
     clock,
@@ -650,6 +685,10 @@ def process_rebuild_projection(
     """Screen a held source before rebuilding its index or projecting a claim's entities."""
     from .source_scan import process_screening
 
+    defer_code = (
+        "rate_limited" if model is RATE_LIMITED_MODEL else "model_unavailable" if model is PAUSED_MODEL else None
+    )
+    active_model = None if defer_code is not None else model
     screening = (
         hold_for_entry_state(storage, clock, context, item, started=started, budget=budget)
         if _projection_entry_paused(storage, clock, context, item, started, budget)
@@ -671,43 +710,57 @@ def process_rebuild_projection(
     if reflection is not None or summary:
         process = process_reflection if reflection is not None else process_summary
         capable = config is None or (config.reflection_capable if reflection is not None else config.summary_capable)
+        selected_model = active_model if capable else None
+        effective_defer = _projection_sublane_defer(
+            defer_code, capable=capable, reflection=reflection is not None, selected_model=selected_model
+        )
         return process(
             storage,
             clock,
             context,
             item,
-            model=model if capable else None,
+            model=selected_model,
             started=started,
             budget=budget,
+            defer_code=effective_defer,
         )
-    if callable(getattr(model, "judge", None)):
+    if defer_code is not None or callable(getattr(active_model, "judge", None)):
         left = budget_left(started, clock, budget)
         if left <= 0:
             return deadline_result(storage, context, item)
         with storage.read(context, remaining_seconds=left) as tx:
             entity = needs_entity_projection(tx, item)
         if entity:
-            return process_entity_projection(storage, clock, context, item, model=model, started=started, budget=budget)
+            return (
+                _defer_missing_entity_model(
+                    storage, clock, context, item, started=started, budget=budget, error_code=defer_code
+                )
+                if defer_code is not None
+                else process_entity_projection(
+                    storage, clock, context, item, model=active_model, started=started, budget=budget
+                )
+            )
     now = clock.utc_now()
     if budget_left(started, clock, budget) <= 0:
         return deadline_result(storage, context, item)
     with storage.write(context, remaining_seconds=budget_left(started, clock, budget)) as tx:
         if not tx.work._verify_lease(*item.lease, now=now):
-            return stale_result(tx, item)
-        source = tx.source(item.subject_ref, item.subject_revision)
-        if source is not None and sources_paused(tx, (source,)):
-            result = work_result(
-                tx.work.defer_without_attempt(*item.lease, now=now, error_code="entry_paused", seconds=60),
-                error_code="entry_paused",
-            )
-        elif source is not None:
-            tx.sources.index_source(source.ref, source.revision)
-            result = work_result(tx.work.complete(*item.lease, now=now))
-        elif _live_claim(tx, item.subject_ref, item.subject_revision) is None:
-            # Claims are read from their versioned tables; missing ones are obsolete.
-            result = mark_obsolete(tx, item, now)
+            result = stale_result(tx, item)
         else:
-            result = work_result(tx.work.complete(*item.lease, now=now))
+            source = tx.source(item.subject_ref, item.subject_revision)
+            if source is not None and sources_paused(tx, (source,)):
+                result = work_result(
+                    tx.work.defer_without_attempt(*item.lease, now=now, error_code="entry_paused", seconds=60),
+                    error_code="entry_paused",
+                )
+            elif source is not None:
+                tx.sources.index_source(source.ref, source.revision)
+                result = work_result(tx.work.complete(*item.lease, now=now))
+            elif _live_claim(tx, item.subject_ref, item.subject_revision) is None:
+                # Claims are read from their versioned tables; missing ones are obsolete.
+                result = mark_obsolete(tx, item, now)
+            else:
+                result = work_result(tx.work.complete(*item.lease, now=now))
         return result
 
 

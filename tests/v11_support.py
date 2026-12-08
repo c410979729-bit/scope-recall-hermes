@@ -200,6 +200,24 @@ _LEXICAL_PROJECTION_1108 = (
     "CREATE INDEX lexical_source ON lexical_projection(event_id,source_revision)",
 )
 _SCHEMA_STEPS = {
+    1138: {
+        "indexes": (
+            "source_persisted_at",
+            "source_admission_disposition",
+            "work_type_state",
+            "source_entry_origin",
+            "claim_scope_kind",
+        )
+    },
+    1137: {
+        "indexes": (
+            "work_subject_state",
+            "summary_group_subject",
+            "source_scope_role_partition",
+            "source_deferred_admission",
+            "claim_aliases",
+        )
+    },
     1136: {"columns": (("session_brief_injections", "delivery_level"),)},
     1135: {"tables": ("model_revision_receipts",)},
     1134: {

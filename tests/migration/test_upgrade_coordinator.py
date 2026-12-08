@@ -609,8 +609,21 @@ def test_process_death_leaves_original_store_and_retry(tmp_path, journal, phase)
         child.wait(timeout=10)
         child.communicate(timeout=10)
         # Opening a writable pager performs SQLite's hot-journal crash recovery.
-        with closing(connect_truth_database(core.storage.path, mode="rw")) as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 1111
+        # On Windows, TerminateProcess signals process exit slightly before the kernel
+        # releases mapped WAL/SHM sections, briefly raising SQLITE_IOERR_TRUNCATE.
+        for attempt in range(20):
+            try:
+                with closing(connect_truth_database(core.storage.path, mode="rw")) as conn:
+                    assert conn.execute("PRAGMA user_version").fetchone()[0] == 1111
+                break
+            except sqlite3.OperationalError as exc:
+                if (
+                    sys.platform != "win32"
+                    or getattr(exc, "sqlite_errorcode", None) != getattr(sqlite3, "SQLITE_IOERR_TRUNCATE", 1546)
+                    or attempt == 19
+                ):
+                    raise
+                time.sleep(0.025)
         assert _logical_content(core.storage.path) == before
         state = store_upgrade.read_upgrade_state(core.storage.path.parent)
         assert state["status"] == "interrupted" and state["snapshot_verified"] == (phase == "hold"), state

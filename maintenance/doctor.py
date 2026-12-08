@@ -36,6 +36,7 @@ from scope_recall.adapters.runtime_wiring import bindings_match
 from scope_recall.contracts import CLIENT_HOSTS, HOOK_CLIENT_HOSTS, ContractError
 from scope_recall.core.entry_control import account_pin, current_account_pin, local_account_matches
 from scope_recall.core.recall_policy import RecallPolicy, embedding_space_id
+from scope_recall.core.truth_connection import connect_readonly_sqlite
 from scope_recall.host_registry import ENTRY_HOSTS, HOSTS
 from scope_recall.runtime.budget_reservations import reservation_headroom
 from scope_recall.runtime.instance_config import RuntimeInstanceConfig
@@ -289,7 +290,7 @@ def load_binding(host: HostChoice, instance_root: Path):
         config = load_codex_config(path)
         return config.to_binding(), config.data_directory
     try:
-        config = load_shared_client(instance_root, host)
+        config = load_shared_client(instance_root, host, require_capture=False)
         return config.to_binding(), config.data_directory
     except CodexConfigError:
         attachment = read_attachment(instance_root)
@@ -310,7 +311,7 @@ def load_binding(host: HostChoice, instance_root: Path):
             entry_id=str(manifest.entry_id),
         )
         audience = resolve_granted_audience(manifest, scope)
-        if not audience.allowed_scope_ids or (host in HOOK_CLIENT_HOSTS and audience.capture_scope_id is None):
+        if not audience.allowed_scope_ids:
             raise
         if not (manifest.data_directory / "memory.sqlite3").is_file():
             raise
@@ -328,10 +329,9 @@ def _ledger_headroom(ledger_path: Path | None, policy: Any, *, auxiliary=None) -
     try:
         if not Path(ledger_path).is_file():
             return {}
-        uri = f"file:{Path(ledger_path).as_posix()}?mode=ro"
         period = getattr(policy, "period", "lifetime")
         window = budget_window(policy, time.time_ns()) if period == "monthly" else None
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        with closing(connect_readonly_sqlite(Path(ledger_path), timeout=5.0, query_only=False)) as db:
             db.execute("BEGIN")
             prepare_budget_totals(db, policy, readonly=True)
             totals = budget_totals(db, window)
@@ -400,6 +400,7 @@ _NON_ACTIONABLE_GAPS = frozenset(
         "owner_words_from_host_request",
         "owner_words_unchecked",
         "owner_words_with_client_reminder",
+        "storage_diagnostics_partial",
         "summary_partial",
         "vector_threshold_unconfigured",
         "work_failed_terminal_only",
@@ -573,6 +574,18 @@ def _check_binding(report: DoctorReport, instance: Path):
                 "entry_id": attachment.entry_id,
                 "entry_name": attachment.display_name,
             }
+        if report.host in HOOK_CLIENT_HOSTS:
+            try:
+                client = load_shared_client(instance, report.host, require_capture=False)
+            except CodexConfigError:
+                client = None
+            if client is not None and client.audience.capture_scope_id is None:
+                record_check(
+                    report,
+                    "entry_write_access",
+                    "read_only",
+                    "capture and write grants are revoked; read-only MCP tools remain available",
+                )
     return binding, data_directory
 
 
@@ -617,9 +630,11 @@ _LOCAL_ROUTE_PLATFORMS = frozenset({"cli", *LOCAL_PLATFORMS, *CLIENT_HOSTS})
 
 def _local_account_state(pin: object) -> str:
     """Compare a stored local_account_id against the current OS process without exposing either pin."""
+    if pin is None:
+        return "unapproved"
     checked = account_pin(pin)
     if checked is None:
-        return "unapproved"
+        return "malformed"
     try:
         current = current_account_pin()
     except ContractError:
@@ -671,9 +686,21 @@ def _check_local_account(
     try:
         if binding.installation_kind == "shared":
             payload = read_shared_payload(data_directory)
+            corrupt_entries = 0
             for record in payload["entries"]:
-                entry_accounts[record["entry_id"]] = _entry_account_state(
-                    record.get("local_account_id"), record.get("audiences")
+                try:
+                    entry_accounts[record["entry_id"]] = _entry_account_state(
+                        record.get("local_account_id"), record.get("audiences")
+                    )
+                except Exception:  # noqa: BLE001 - one malformed entry does not mask other entries' account state
+                    corrupt_entries += 1
+            if corrupt_entries:
+                report.capability_gaps.append("shared_entry_account_unreadable")
+                record_check(
+                    report,
+                    "shared_entry_accounts",
+                    "corrupted",
+                    f"{corrupt_entries} entry record(s) in shared.json have unreadable account metadata",
                 )
             active_id = report.shared_store.get("entry_id")
             if active_id in entry_accounts and (not remote_forwarded or remote_owner_attested):
@@ -918,7 +945,7 @@ def _probe_timer_python(timer_python: object) -> dict[str, Any]:
     if not (isinstance(timer_python, str) and Path(timer_python).is_absolute() and Path(timer_python).is_file()):
         return {}
     path = Path(timer_python)
-    if path.resolve() == Path(sys.executable).resolve():
+    if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(sys.executable)):
         return package_health.package_probe()
     return probe_python_package(path)
 
@@ -1047,7 +1074,7 @@ def _check_autostart(report: DoctorReport, binding, data_directory: Path) -> flo
         registration = control.get("registration")
         if not control["enabled"]:
             report.autostart_status = "paused"
-        elif registration in {"operator_timer", "systemd_user", "crontab"}:
+        elif registration in {"operator_timer", "systemd_user", "crontab", "launchd"}:
             _check_posix_autostart(report, control, control_file, data_directory, str(registration))
         elif os.name != "nt":
             report.autostart_status = "unsupported_platform"
@@ -1175,12 +1202,12 @@ def _check_local_reranker(report: DoctorReport, data_directory: Path) -> None:
     """Report optional reranker availability without changing the store's health classification."""
     from scope_recall.runtime.local_reranker import (
         LocalRerankerError,
-        local_reranker_status,
+        local_reranker_quick_status,
         resolve_shared_model_dir,
     )
 
     try:
-        status = local_reranker_status(resolve_shared_model_dir(data_directory))
+        status = local_reranker_quick_status(resolve_shared_model_dir(data_directory))
     except LocalRerankerError as exc:
         status = exc.code
     except OSError:
@@ -1245,7 +1272,7 @@ def run_doctor(
     )
     _check_hermes_runtime(report, instance, entry_config, bound_entry_dir)
     _check_vector_dependencies(report, probe, entry_config, bound_entry_dir)
-    check_vector_store(report, entry_config, binding)
+    check_vector_store(report, entry_config or config, binding)
     check_footprint(report, data_directory, config)
     if readable:
         _check_capture_authorization(report, instance, binding)

@@ -15,6 +15,7 @@ from .failure_policy import BUDGET_PAUSE_ERRORS, PROVIDER_RECHECK
 from .failure_retry import validation_feedback
 from .language_resources import prompt_text
 from .resume_compaction import resume_evidence_refs
+from .secret_patterns import safe_prefix_cut
 from .source_qualification import sentence_bounds
 from .summary_parts import queue_summary_part, store_excerpt_claim, unprocessed_ranges, update_progress
 from .summary_storage import schedule_summary_generation, set_summary_state, summary_wait_state
@@ -53,7 +54,8 @@ def summary_messages(sources, *, episode_ref=None):
         total = window.total if window else len(content)
         if total > limit:
             available = max(0, limit - (window.start if window else 0))
-            content = content[:available] + f"（已截断，全文 {total} 字符）"
+            end = safe_prefix_cut(content, available)
+            content = content[:end] + f"（已截断，全文 {total} 字符）"
         records.append(
             dict(
                 ref=source.ref,
@@ -220,8 +222,20 @@ def _outbound_blocked(storage, clock, context, item, sources):
     return private.outbound_blocked(storage, clock, context, sources=sources)
 
 
-def process_summary(storage, clock, context, item, *, model, started, budget):
+def process_summary(storage, clock, context, item, *, model, started, budget, defer_code: str | None = None):
     """Generate one page outside SQLite, then commit only under unchanged sources and work lease."""
+    if defer_code is not None:
+        left = budget_left(started, clock, budget)
+        if left <= 0:
+            return deadline_result(storage, context, item)
+        with storage.write(context, remaining_seconds=left) as tx:
+            now = clock.utc_now()
+            if not tx.work._verify_lease(*item.lease, now=now):
+                return stale_result(tx, item)
+            return work_result(
+                tx.work.defer_without_attempt(*item.lease, now=now, error_code=defer_code, seconds=60),
+                error_code=defer_code,
+            )
     if not callable(getattr(model, "judge", None)):
         return finalize_work(
             storage, clock, context, item, "retry", "model_unavailable", started=started, budget=budget
@@ -261,7 +275,19 @@ def _process_summary_page(storage, clock, context, item, *, model, started, budg
                     request_end,
                     summary_messages(submitted, episode_ref=task),
                 )
-            value = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(raw, str):
+                encoded = raw.strip()
+                if encoded.startswith("```"):
+                    fence_lines = encoded.splitlines()
+                    if (
+                        len(fence_lines) >= 3
+                        and fence_lines[0].strip().lower() in {"```", "```json"}
+                        and fence_lines[-1].strip() == "```"
+                    ):
+                        encoded = "\n".join(fence_lines[1:-1]).strip()
+                value = json.loads(encoded)
+            else:
+                value = raw
             sentences, spans = grounded_sentences(
                 value, submitted, originals=originals, blocked=blocked, display_limits=SUMMARY_SOURCE_LIMITS
             )
@@ -308,6 +334,8 @@ def _reconcile_job(tx, clock, item, group):
 def _summary_error(storage, clock, context, item, exc, *, started, budget):
     """Reconcile source changes before counting an ordinary model or output failure."""
     field = getattr(exc, "field", None)
+    if field == "private_mode":
+        return hold_for_private_mode(storage, clock, context, item, started=started, budget=budget)
     if field == "entry_state:paused":
         return hold_for_entry_state(storage, clock, context, item, started=started, budget=budget)
     code = getattr(exc, "code", None) or "DERIVATION_INVALID"

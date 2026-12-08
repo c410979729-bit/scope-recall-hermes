@@ -666,8 +666,10 @@ def _prepare_state(
         environment=environment,
     )
     try:
+        from ..core.truth_connection import connect_readonly_sqlite
+
         (state_db,) = (directory / "state").glob("state_*.sqlite")
-        with closing(sqlite3.connect(state_db.as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(connect_readonly_sqlite(state_db, row_factory=None)) as db:
             ready = db.execute("SELECT status FROM backfill_state WHERE id=1").fetchone() == ("complete",)
             empty = db.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 0
     except (OSError, ValueError, sqlite3.Error):

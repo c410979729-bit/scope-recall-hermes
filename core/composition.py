@@ -358,6 +358,10 @@ class MemoryCore:
         with self.storage.read(context) as tx:
             return context_fence(tx, context)
 
+    @staticmethod
+    def _fence_paused(fence) -> bool:
+        return any(value[0] == "paused" for value in fence.values())
+
     def _entry_blocked(self, context, fence):
         """Recheck a request against the shared entry-state fence."""
         from .entry_control import entry_changed
@@ -384,12 +388,25 @@ class MemoryCore:
         remaining_seconds: float | None = None,
     ) -> StoredSource | None:
         """Read a scoped source by its host event key while the entry is authorized."""
-        fence = self._entry_fence(context)
-        if self._entry_blocked(context, fence):
-            return None
+        from .entry_control import context_fence, entry_changed
+
         with self.storage.read(context, remaining_seconds=remaining_seconds) as tx:
+            fence = context_fence(tx, context)
+            if entry_changed(tx, fence):
+                return None
             result = tx.sources.source_by_event_key(source_event_key, revision)
-        return None if self._entry_blocked(context, fence) else result
+            if result is None:
+                return None
+            intervals = private.active_intervals(tx, self.clock.utc_now())
+            if intervals and private.source_blocked(intervals, result):
+                return None
+        with self.storage.read(context, remaining_seconds=remaining_seconds) as tx:
+            if entry_changed(tx, fence):
+                return None
+            intervals = private.active_intervals(tx, self.clock.utc_now())
+            if intervals and private.source_blocked(intervals, result):
+                return None
+        return result
 
     def _source_replay_metadata(
         self, context, source_event_key, revision=1, *, remaining_seconds=None
@@ -413,12 +430,25 @@ class MemoryCore:
             )
 
     def source(self, context: TrustedContext, ref: str, revision: int) -> StoredSource | None:
-        fence = self._entry_fence(context)
-        if self._entry_blocked(context, fence):
-            return None
+        from .entry_control import context_fence, entry_changed
+
         with self.storage.read(context) as tx:
+            fence = context_fence(tx, context)
+            if entry_changed(tx, fence):
+                return None
             result = tx.source(ref, revision)
-        return None if self._entry_blocked(context, fence) else result
+            if result is None:
+                return None
+            intervals = private.active_intervals(tx, self.clock.utc_now())
+            if intervals and private.source_blocked(intervals, result):
+                return None
+        with self.storage.read(context) as tx:
+            if entry_changed(tx, fence):
+                return None
+            intervals = private.active_intervals(tx, self.clock.utc_now())
+            if intervals and private.source_blocked(intervals, result):
+                return None
+        return result
 
     def inspect_object(
         self,
@@ -509,15 +539,16 @@ class MemoryCore:
             return state
 
     def _recall_entry(self, search_context):
-        """Share one entry snapshot between private policy and query identity."""
+        """Share one entry snapshot between entry fence, private policy and query identity."""
         from .entity_queries import resolve_query_context
+        from .entry_control import context_fence, entry_changed
 
         context = search_context.trusted_context
         now = utc_timestamp(self.clock.utc_now())
-        policy_context = (
-            context if context.allowed_scope_ids else replace(context, allowed_scope_ids=context.binding.scope_ids)
-        )
-        with self.storage.read(policy_context, remaining_seconds=self.config.write_timeout_seconds) as tx:
+        with self.storage.read(context, remaining_seconds=self.config.write_timeout_seconds) as tx:
+            fence = context_fence(tx, context)
+            if entry_changed(tx, fence):
+                return search_context, fence, "paused", None
             mode, marker = private.recall_state(tx, context, now)
             trace = CURRENT_TRACE.get()
             if trace is not None:
@@ -525,7 +556,40 @@ class MemoryCore:
                 trace.private_marker = marker
             if mode != "full" and context.allowed_scope_ids:
                 search_context = resolve_query_context(tx, search_context, self.clock)
-        return search_context, mode, marker
+        return search_context, fence, mode, marker
+
+    def _recall_release_check(
+        self, context: TrustedContext, fence, private_marker: int | None, *, check_entry: bool
+    ) -> tuple[bool, bool, str | None]:
+        """Check entry-state and private-mode release fences in one read snapshot."""
+        from .entry_control import entry_changed
+
+        if not check_entry or "_recall_private_state" in self.__dict__:
+            if check_entry:
+                try:
+                    if self._entry_blocked(context, fence):
+                        return True, False, None
+                except ContractError as exc:
+                    if exc.code != "DEADLINE_EXCEEDED":
+                        raise
+                    return False, True, None
+            mode = self._recall_private_state(context, after=private_marker)[0]
+            return False, False, mode
+        now = utc_timestamp(self.clock.utc_now())
+        try:
+            with self.storage.read(context, remaining_seconds=self.config.write_timeout_seconds) as tx:
+                if entry_changed(tx, fence):
+                    return True, False, None
+                state = private.recall_state(tx, context, now, after=private_marker)
+                trace = CURRENT_TRACE.get()
+                if trace is not None and trace.enabled and private_marker is not None and state[1] > private_marker:
+                    if private.rules_changed(tx, context, after=private_marker, modes=private.MODES)[0]:
+                        trace.enabled = False
+        except ContractError as exc:
+            if exc.code != "DEADLINE_EXCEEDED":
+                raise
+            return False, True, None
+        return False, False, state[0]
 
     def private_capture_blocked(
         self,
@@ -614,9 +678,20 @@ class MemoryCore:
 
     def _private_read_refusal(self, context: TrustedContext, *, after: int | None = None) -> int:
         """Fence read entry and release, including a full interval closed during the read."""
-        if self._entry_blocked(context, self._entry_fence(context)):
-            raise ContractError("ACCESS_DENIED", "entry_state:paused")
-        mode, marker = self._recall_private_state(context, after=after)
+        if "_recall_private_state" in self.__dict__:
+            if self._entry_blocked(context, self._entry_fence(context)):
+                raise ContractError("ACCESS_DENIED", "entry_state:paused")
+            mode, marker = self._recall_private_state(context, after=after)
+            if mode == "full":
+                raise ContractError("ACCESS_DENIED", "private_mode")
+            return marker
+        from .entry_control import context_fence, entry_changed
+
+        now = utc_timestamp(self.clock.utc_now())
+        with self.storage.read(context, remaining_seconds=self.config.write_timeout_seconds) as tx:
+            if entry_changed(tx, context_fence(tx, context)):
+                raise ContractError("ACCESS_DENIED", "entry_state:paused")
+            mode, marker = private.recall_state(tx, context, now, after=after)
         if mode == "full":
             raise ContractError("ACCESS_DENIED", "private_mode")
         return marker
@@ -753,12 +828,27 @@ class MemoryCore:
     def search_sources(
         self, context: TrustedContext, query: str, *, limit: int = 20, history: bool = False, automatic: bool = False
     ) -> tuple[StoredSource, ...]:
-        fence = self._entry_fence(context)
-        if self._entry_blocked(context, fence):
+        from .entry_control import context_fence, entry_changed
+
+        with self.storage.read(context) as tx:
+            fence = context_fence(tx, context)
+            if entry_changed(tx, fence):
+                return ()
+            result = tx.sources.search_sources(query, limit=limit, history=history, automatic=automatic)
+            if not result:
+                return ()
+            intervals = private.active_intervals(tx, self.clock.utc_now())
+            if intervals:
+                result = private.filter_sources(intervals, result)
+        if not result:
             return ()
         with self.storage.read(context) as tx:
-            result = tx.sources.search_sources(query, limit=limit, history=history, automatic=automatic)
-        return () if self._entry_blocked(context, fence) else result
+            if entry_changed(tx, fence):
+                return ()
+            intervals = private.active_intervals(tx, self.clock.utc_now())
+            if intervals:
+                result = private.filter_sources(intervals, result)
+        return result
 
     def said_in_session(
         self,
@@ -908,28 +998,21 @@ class MemoryCore:
                 actor_context if invocation_context == "primary" and actor_context is not None else invocation_context,
             ),
         )
-        fence = self._entry_fence(context)
-        if self._entry_blocked(context, fence):
+        search_context, fence, mode, private_marker = self._recall_entry(search_context)
+        if mode == "paused":
             return RetrievalResult((), (), None, ("entry_state:paused",), request_id=search_context.request_id)
-        search_context, mode, private_marker = self._recall_entry(search_context)
         if mode == "full":
             return RetrievalResult(
                 (), (), None, ("private_mode:full",), "unknown", "unknown", request_id=search_context.request_id
             )
-        if self._entry_blocked(context, fence):
-            return RetrievalResult((), (), None, ("entry_state:paused",), request_id=search_context.request_id)
         result = self.recall_pipeline.search(search_context)
-        try:
-            blocked = self._entry_blocked(context, fence)
-        except ContractError as exc:
-            if exc.code != "DEADLINE_EXCEEDED":
-                raise
+        blocked, timed_out, final_private = self._recall_release_check(context, fence, private_marker, check_entry=True)
+        if timed_out:
             return RetrievalResult(
                 (), (), None, ("deadline_exceeded_release_fence",), request_id=search_context.request_id
             )
         if blocked:
             return RetrievalResult((), (), None, ("entry_state:paused",), request_id=search_context.request_id)
-        final_private = self._recall_private_state(context, after=private_marker)[0]
         if final_private is not None and (trace := CURRENT_TRACE.get()) is not None:
             trace.enabled = False
         if final_private == "full":
@@ -979,16 +1062,13 @@ class MemoryCore:
                 actor_context if invocation_context == "primary" and actor_context is not None else invocation_context,
             ),
         )
-        fence = self._entry_fence(context)
-        if self._entry_blocked(context, fence):
+        search_context, fence, mode, private_marker = self._recall_entry(search_context)
+        if mode == "paused":
             return self._paused_recall_packet(search_context)
-        search_context, mode, private_marker = self._recall_entry(search_context)
         if mode == "full":
             # Before the vector channel, so a full interval makes no query embedding
             # request and reaches no provider.
             return self._private_recall_packet(search_context)
-        if self._entry_blocked(context, fence):
-            return self._paused_recall_packet(search_context)
         try:
             # A malformed optional host snapshot must not prevent an ordinary recall.
             validate_host_memory_entries(host_memory_entries)
@@ -1019,19 +1099,16 @@ class MemoryCore:
             result,
             self.storage,
         )
-        if packet["items"]:
-            try:
-                blocked = self._entry_blocked(context, fence)
-            except ContractError as exc:
-                if exc.code != "DEADLINE_EXCEEDED":
-                    raise
-                packet = self._paused_recall_packet(search_context)
-                packet["gaps"] = ["deadline_exceeded_release_fence"]
-                return packet
-            if blocked:
-                return self._paused_recall_packet(search_context)
+        blocked, timed_out, final_private = self._recall_release_check(
+            context, fence, private_marker, check_entry=bool(packet["items"])
+        )
+        if timed_out:
+            packet = self._paused_recall_packet(search_context)
+            packet["gaps"] = ["deadline_exceeded_release_fence"]
+            return packet
+        if blocked:
+            return self._paused_recall_packet(search_context)
         validate_payload("recall_packet", dict(packet))
-        final_private = self._recall_private_state(context, after=private_marker)[0]
         if final_private is not None and (trace := CURRENT_TRACE.get()) is not None:
             trace.enabled = False
         if final_private == "full":
@@ -1044,17 +1121,21 @@ class MemoryCore:
                 self._packet_fences.pop(next(iter(self._packet_fences)))
         return packet
 
-    def recall_packet_current(self, context: TrustedContext, packet) -> bool:
-        """Whether a packet still belongs to this entry's unchanged recall authority."""
+    def _packet_fence_if_current(self, context: TrustedContext, packet):
+        from .entry_control import context_fence, entry_changed
+
         with self._packet_fences_lock:
             saved = self._packet_fences.get(id(packet))
-        return bool(
-            saved is not None
-            and saved[0] is packet
-            and saved[1] == context.binding.installation_id
-            and saved[2] == self._entry_fence(context)
-            and not self._entry_blocked(context, saved[2])
-        )
+        if saved is None or saved[0] is not packet or saved[1] != context.binding.installation_id:
+            return None
+        with self.storage.read(context) as tx:
+            if saved[2] != context_fence(tx, context) or entry_changed(tx, saved[2]):
+                return None
+        return saved[2]
+
+    def recall_packet_current(self, context: TrustedContext, packet) -> bool:
+        """Whether a packet still belongs to this entry's unchanged recall authority."""
+        return self._packet_fence_if_current(context, packet) is not None
 
     def release_recall_packet(self, context: TrustedContext, packet, *, original=None):
         """Fence a packet at its final delivery boundary, including after intermediate transformations."""
@@ -1078,13 +1159,13 @@ class MemoryCore:
         from .entry_control import entry_key
         from .recall_packet import RecallRenderPreparation, render_recall_packet_context
 
-        if not self.recall_packet_current(context, packet):
-            return RecallRenderPreparation(None, None, None)
         with self._packet_fences_lock:
             saved = self._packet_fences.get(id(packet))
-        if saved is None:
+        if saved is None or saved[0] is not packet or saved[1] != context.binding.installation_id:
             return RecallRenderPreparation(None, None, None)
         fence = saved[2]
+        if self._fence_paused(fence):
+            return RecallRenderPreparation(None, None, None)
         version = next(iter(fence.values()))[1] if fence else 0
 
         result = render_recall_packet_context(
@@ -1095,9 +1176,37 @@ class MemoryCore:
             entry_id=entry_key(context),
             entry_version=version,
         )
-        if self._entry_blocked(context, fence):
+        if not self.recall_packet_current(context, packet):
             return RecallRenderPreparation(None, None, None)
         return result
+
+    def _release_collection_page(self, context: TrustedContext, entry, marker: int, query, result):
+        """Recheck entry state, caller privacy, and per-item full-private rules in one snapshot."""
+        from .entry_control import entry_changed
+        from .retrieval_storage import CollectionPage, _collection_private_blocked
+
+        now = utc_timestamp(self.clock.utc_now())
+        with self.storage.read(context, remaining_seconds=self.config.write_timeout_seconds) as tx:
+            if entry_changed(tx, entry):
+                return CollectionPage((), None, "unknown", tx.memory_epoch(), ("entry_state:paused",))
+            mode, _marker = private.recall_state(tx, context, now, after=marker)
+            if mode == "full":
+                raise ContractError("ACCESS_DENIED", "private_mode")
+            if not result.items:
+                return result
+            intervals = private.active_intervals(tx, now)
+            if not intervals:
+                return result
+            kept = tuple(
+                item
+                for item in result.items
+                if not _collection_private_blocked(
+                    tx, intervals, CandidateRef(query.object_kind, item.ref, item.revision, "exact_ref", rank=1), item
+                )
+            )
+        if len(kept) == len(result.items):
+            return result
+        return replace(result, items=kept, coverage="partial")
 
     def collection(self, context: TrustedContext, query, *, cursor=None, deadline_seconds: float = 2.0):
         if type(deadline_seconds) not in (int, float) or deadline_seconds <= 0:
@@ -1130,10 +1239,7 @@ class MemoryCore:
             trusted_context=context,
         )
         result = self.recall_pipeline.collection(search_context, query, cursor)
-        if self._entry_blocked(context, entry):
-            return CollectionPage((), None, "unknown", self.memory_epoch(context), ("entry_state:paused",))
-        self._private_read_refusal(context, after=marker)
-        return result
+        return self._release_collection_page(context, entry, marker, query, result)
 
     def revise(
         self, context: TrustedContext, value, *, request_id: str | None = None, remaining_seconds: float | None = None
@@ -1153,21 +1259,45 @@ class MemoryCore:
     def current_claim(
         self, context: TrustedContext, ref: str, *, as_of: str | None = None, known_at: str | None = None
     ):
+        from .entry_control import entry_changed
         from .mutate import current_claim
 
         fence = self._entry_fence(context)
-        if self._entry_blocked(context, fence):
+        if self._fence_paused(fence):
             return None
         result = current_claim(self.storage, self.clock, context, ref, as_of=as_of, known_at=known_at)
-        return None if self._entry_blocked(context, fence) else result
+        if result is None:
+            return None
+        with self.storage.read(context) as tx:
+            if entry_changed(tx, fence):
+                return None
+            intervals = private.active_intervals(tx, self.clock.utc_now())
+            if intervals and private.claim_blocked(tx, intervals, result):
+                return None
+        return result
 
     def claim_history(self, context: TrustedContext, ref: str):
-        fence = self._entry_fence(context)
-        if self._entry_blocked(context, fence):
+        from .entry_control import context_fence, entry_changed
+
+        with self.storage.read(context) as tx:
+            fence = context_fence(tx, context)
+            if entry_changed(tx, fence):
+                return ()
+            result = tx.claims.versions(ref)
+            if not result:
+                return ()
+            intervals = private.active_intervals(tx, self.clock.utc_now())
+            if intervals:
+                result = tuple(version for version in result if not private.claim_blocked(tx, intervals, version))
+        if not result:
             return ()
         with self.storage.read(context) as tx:
-            result = tx.claims.versions(ref)
-        return () if self._entry_blocked(context, fence) else result
+            if entry_changed(tx, fence):
+                return ()
+            intervals = private.active_intervals(tx, self.clock.utc_now())
+            if intervals:
+                result = tuple(version for version in result if not private.claim_blocked(tx, intervals, version))
+        return result
 
     def forget(self, context: TrustedContext, value, *, remaining_seconds: float | None = None):
         from .deletion import forget
@@ -1181,12 +1311,32 @@ class MemoryCore:
         )
 
     def episodes(self, context, *, limit=200):
-        fence = self._entry_fence(context)
-        if self._entry_blocked(context, fence):
+        from .entry_control import context_fence, entry_changed
+        from .visibility import object_private_blocked
+
+        with self.storage.read(context) as tx:
+            fence = context_fence(tx, context)
+            if entry_changed(tx, fence):
+                return ()
+            result = tx.episodes.list(limit=limit)
+            if not result:
+                return ()
+            intervals = private.active_intervals(tx, self.clock.utc_now())
+            if intervals:
+                result = tuple(
+                    episode for episode in result if not object_private_blocked(tx, intervals, "episode", episode)
+                )
+        if not result:
             return ()
         with self.storage.read(context) as tx:
-            result = tx.episodes.list(limit=limit)
-        return () if self._entry_blocked(context, fence) else result
+            if entry_changed(tx, fence):
+                return ()
+            intervals = private.active_intervals(tx, self.clock.utc_now())
+            if intervals:
+                result = tuple(
+                    episode for episode in result if not object_private_blocked(tx, intervals, "episode", episode)
+                )
+        return result
 
     def drain_worker(
         self,

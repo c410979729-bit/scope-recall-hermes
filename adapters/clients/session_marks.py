@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from scope_recall.contracts import ContractError, utc_timestamp
+from scope_recall.core.backup_primitives import atomic_write
 from scope_recall.core.file_lock import advisory_file_lock
 
 from . import transcript
@@ -277,10 +278,7 @@ def _keep(config, session_id: str, kept: dict[str, Any]) -> None:
     """Write a session's turns; one that cannot be written leaves the next Stop to make its own."""
     path = mark_path(config, "turns", session_id)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        pending = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        pending.write_text(json.dumps(kept), encoding="utf-8")
-        os.replace(pending, path)
+        atomic_write(path, json.dumps(kept).encode("utf-8"))
         cutoff = time.time() - _TURNS_SECONDS
         for count, old in enumerate(path.parent.iterdir()):
             if count >= 256:

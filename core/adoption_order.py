@@ -89,7 +89,8 @@ def prior_assistant_contents(conn, owner):
     """Read earlier assistant text using the same frozen positions and revision cutoff."""
     first = first_occurrence(conn, owner.ref)
     return conn.execute(
-        f"""SELECT text.content FROM source_events e JOIN source_events text ON text.event_id=e.event_id
+        f"""SELECT text.content FROM source_events e INDEXED BY source_adoption_order
+        CROSS JOIN source_events text ON text.event_id=e.event_id
         WHERE {_PARTITION} AND {_FIRST} AND {_POSITION}<(?,?)
         AND e.source_revision=1 AND e.origin='assistant_visible' AND e.role='assistant'
         AND text.origin='assistant_visible' AND text.role='assistant'

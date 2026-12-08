@@ -87,8 +87,10 @@ validate_reuse = _ENTRY.validate_reuse
 
 
 def default_home() -> Path:
-    """WorkBuddy's home as WorkBuddy finds it: ``WORKBUDDY_CONFIG_DIR`` when set, else ``~/.workbuddy``."""
-    configured = os.environ.get("WORKBUDDY_CONFIG_DIR", "").strip()
+    """WorkBuddy's home: ``WORKBUDDY_CONFIG_DIR`` or ``CODEBUDDY_CONFIG_DIR``, else ``~/.workbuddy``."""
+    configured = (
+        os.environ.get("WORKBUDDY_CONFIG_DIR", "").strip() or os.environ.get("CODEBUDDY_CONFIG_DIR", "").strip()
+    )
     return Path(configured).expanduser() if configured else Path.home() / ".workbuddy"
 
 

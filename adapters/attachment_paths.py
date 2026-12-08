@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 import re
-import stat
 import sys
 import unicodedata
 from pathlib import Path
 
+from ..core.retained_artifacts import is_link_reparse, is_macos_system_symlink
 from .audiences import HermesIdentityError
 
 _LINUX_REMOTE_FILESYSTEMS = frozenset(
@@ -107,7 +107,7 @@ def local_attachment_stat(path: Path) -> os.stat_result | None:
         # Inspect ancestors first: even lstat on a child would cross its parent's junction.
         for component in (*reversed(path.parents), path):
             info = component.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            if is_link_reparse(info) and not (component != path and is_macos_system_symlink(component)):
                 raise HermesIdentityError("shared entry path contains a link or reparse point")
     except FileNotFoundError:
         return None

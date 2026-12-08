@@ -12,11 +12,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import time
 from pathlib import Path
 
 from scope_recall.contracts import ContractError, InstanceBinding
+from scope_recall.core.backup_primitives import atomic_write
 from scope_recall.core.capture_inbox import context_payload, stored_context
 
 from .boundary import SourceIdentity
@@ -62,15 +62,10 @@ def keep(binding: InstanceBinding, identity: SourceIdentity, capture: RetryCaptu
             "scope_id": capture.scope_id,
             "host_scope": host_scope_payload(capture.host_scope),
         }
-        pending = target.with_name(f"{target.name}.{os.getpid()}.tmp")
         encoded = json.dumps(payload, ensure_ascii=False)
         if len(encoded.encode("utf-8")) > RETRY_EVENT_BYTES + 65536:
             raise ValueError("kept_capture_size")
-        with pending.open("w", encoding="utf-8") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(pending, target)
+        atomic_write(target, encoded.encode("utf-8"))
     except (OSError, TypeError, ValueError, ContractError) as exc:
         _log.warning(
             "scope-recall: a kept capture could not be written to disk (%s): %s", type(exc).__name__, label(identity)
@@ -95,7 +90,9 @@ def _written_at(path: Path) -> float:
         return 0.0
 
 
-def load(binding: InstanceBinding, *, skip, room: int) -> tuple[list[tuple[SourceIdentity, RetryCapture]], bool]:
+def load(
+    binding: InstanceBinding, *, skip, room: int, entry_id: str | None = None
+) -> tuple[list[tuple[SourceIdentity, RetryCapture]], bool]:
     """The kept captures of ``binding`` on disk, oldest first, up to ``room`` of them and none whose key ``skip`` holds;
     and whether more are left there. Files that cannot be read remain on disk and are reported for inspection."""
     try:
@@ -104,13 +101,14 @@ def load(binding: InstanceBinding, *, skip, room: int) -> tuple[list[tuple[Sourc
         return [], False
     loaded: list[tuple[SourceIdentity, RetryCapture]] = []
     for path in files:
-        if len(loaded) >= room:
-            return loaded, True
         try:
             if path.stat().st_size > RETRY_EVENT_BYTES + 65536:
                 raise ValueError("kept_capture_size")
             payload = json.loads(path.read_text(encoding="utf-8"))
             if payload.get("installation_id") != binding.installation_id or payload.get("agent_id") != binding.agent_id:
+                continue
+            if entry_id is not None and (payload.get("context") or {}).get("entry_id") != entry_id:
+                # Shared stores hold kept captures for multiple entries in one folder; never load another entry's files.
                 continue
             if payload["format"] != _FORMAT:
                 raise ValueError("kept_capture_format")
@@ -122,6 +120,8 @@ def load(binding: InstanceBinding, *, skip, room: int) -> tuple[list[tuple[Sourc
                 raise ValueError("kept_capture_filename")
             if identity in skip:
                 continue
+            if len(loaded) >= room:
+                return loaded, True
             capture = RetryCapture(
                 stored_context(binding, payload["context"]),
                 dict(payload["event"]),

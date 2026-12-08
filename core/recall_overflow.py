@@ -23,7 +23,7 @@ from .recall_trace import note_candidate
 from .retrieval import MAX_PACKET_ITEMS, SearchContext
 from .retrieval_hydration import conflicting_record, note_superseded_evidence, readable_sources
 from .summary_validity import CONVERSATION_SUMMARY_REASONS
-from .visibility import allowed
+from .visibility import allowed, object_private_blocked
 
 LABEL = "Other-session matches"
 MAX_ROWS = 12
@@ -76,10 +76,35 @@ def visible_query_object(tx, key):
     return item is not None and not item.suppressed
 
 
+def _unblocked_by_private_mode(tx, candidate, obj, *, now) -> bool:
+    """Enforce active full-private intervals across non-live recall modes (history/as_of/method)."""
+    intervals = tx.remembered(("recall_private", now), lambda: private.active_intervals(tx, now))
+    if not intervals:
+        return True
+    if private.source_blocked(intervals, None):
+        return False
+    roots = query_evidence_roots(tx, candidate, obj)
+    if not roots:
+        return candidate.kind == "event" or not object_private_blocked(tx, intervals, candidate.kind, candidate)
+    missing_source = False
+    for ref, revision in roots:
+        source = tx.source(ref, revision)
+        if source is None:
+            missing_source = True
+            continue
+        if private.source_blocked(intervals, source):
+            return False
+    if missing_source and candidate.kind != "event":
+        return not object_private_blocked(tx, intervals, candidate.kind, candidate)
+    return True
+
+
 def visible_query_pairs(tx, ranked, context, *, now, for_gatekeeper=False):
     """Filter query evidence independently of the optional overflow list and focus."""
     if context.mode not in {"auto", "current"}:
-        return ranked
+        return [
+            (candidate, obj) for candidate, obj in ranked if _unblocked_by_private_mode(tx, candidate, obj, now=now)
+        ]
     visible = []
     policy = replace(context, now=now)
     for candidate, obj in ranked:

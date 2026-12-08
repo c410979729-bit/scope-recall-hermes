@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from scope_recall.core.backup_primitives import atomic_write
 from scope_recall.core.file_lock import advisory_file_lock
 
 MAX_BYTES = 64 * 1024 * 1024
@@ -31,12 +31,7 @@ def sending(config: dict):
 
 
 def _write(path: Path, value: dict) -> None:
-    pending = path.with_suffix(".tmp")
-    with pending.open("wb") as stream:
-        stream.write(encode(value))
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(pending, path)
+    atomic_write(path, encode(value))
 
 
 def _state_path(config: dict) -> Path:

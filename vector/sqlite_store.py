@@ -18,8 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from ..core.deadline import RequestDeadline, current_request_deadline, remaining_seconds, using_request_deadline
+from ..core.truth_connection import _sqlite_uri, _uri_open_fallback_allowed
 from . import VectorStore, VectorStoreCompatibilityError, require_no_text
-from .cache import MappedIndex, space_capabilities
+from .cache import MappedIndex, _io_path, space_capabilities
 from .purge import governed_row_ids, purge_request
 from .search import as_vector, search
 
@@ -98,12 +99,13 @@ class SQLiteVectorStore(VectorStore):
         may disappear when another process's last writer closes; SQLite
         recreates it with the database's mode when needed.
         """
+        io_path = _io_path(path)
         try:
-            info = os.lstat(path)
+            info = os.lstat(io_path)
             if not stat.S_ISREG(info.st_mode):
                 raise VectorStoreCompatibilityError(f"SQLite vector mutable {what} is not a regular file")
             if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
-                descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                descriptor = os.open(io_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
                 try:
                     self._harden_regular_file(descriptor, what)
                 finally:
@@ -125,11 +127,13 @@ class SQLiteVectorStore(VectorStore):
         it can exist; two stores of one process opening the same new file at
         once are not supported, and a worker pass opens one.
         """
-        self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _io_path(self.db_path.parent).mkdir(parents=True, exist_ok=True, mode=0o700)
         if self._check_mutable_file(self.db_path, "storage", missing_ok=True):
             return
         try:
-            descriptor = os.open(self.db_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            descriptor = os.open(
+                _io_path(self.db_path), os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
+            )
         except FileExistsError:
             self._check_mutable_file(self.db_path, "storage")
             return
@@ -161,14 +165,15 @@ class SQLiteVectorStore(VectorStore):
     def open(self) -> None:
         with self._store_locked():
             self.close()
-            self.created_fresh = not self.db_path.exists()
+            self.created_fresh = not _io_path(self.db_path).exists()
             self._prepare_mutable_storage()
             self._harden_mutable_sidecars()
-            self._conn = self._connect(self.db_path)
+            self._conn = self._connect(_io_path(self.db_path))
             self._readonly = False
             try:
                 self._execute("PRAGMA journal_mode=WAL")
                 self._execute("PRAGMA synchronous=NORMAL")
+                self._execute("PRAGMA secure_delete=ON")
                 self._ensure_schema()
                 stored_dimensions = self._get_meta_int("dimensions")
                 stored_table = self._get_meta_text("table_name")
@@ -214,22 +219,35 @@ class SQLiteVectorStore(VectorStore):
         """
         with self._store_locked():
             self.close()
+            io_db = _io_path(self.db_path)
             try:
-                info = os.lstat(self.db_path)
+                info = os.lstat(io_db)
             except FileNotFoundError as exc:
                 raise FileNotFoundError("SQLite vector physical storage is missing") from exc
             if stat.S_ISLNK(info.st_mode):
                 try:
-                    info = os.stat(self.db_path)
+                    info = os.stat(io_db)
                 except FileNotFoundError as exc:
                     raise VectorStoreCompatibilityError("SQLite vector physical storage is not a regular file") from exc
             if not stat.S_ISREG(info.st_mode):
                 raise VectorStoreCompatibilityError("SQLite vector physical storage is not a regular file")
-            self._conn = self._connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True)
+            abs_db = os.path.abspath(os.fspath(self.db_path))
             self._readonly = True
             try:
+                if os.name == "nt" and (len(abs_db) >= 240 or any(character in abs_db for character in "?#%")):
+                    self._conn = self._connect(io_db)
+                    self._execute("PRAGMA query_only=ON")
+                else:
+                    resolved = self.db_path.resolve()
+                    try:
+                        self._conn = self._connect(_sqlite_uri(resolved, "mode=ro"), uri=True)
+                    except sqlite3.OperationalError as exc:
+                        if not (os.name == "nt" and _uri_open_fallback_allowed(exc)):
+                            raise
+                        self._conn = self._connect(_io_path(resolved))
+                        self._execute("PRAGMA query_only=ON")
                 self._validate_existing_identity()
-            except Exception:
+            except BaseException:
                 self.close()
                 raise
 
@@ -258,7 +276,7 @@ class SQLiteVectorStore(VectorStore):
 
     def _require_conn(self) -> sqlite3.Connection:
         if self._conn is None:
-            raise RuntimeError("SQLite vector vector store is not open")
+            raise RuntimeError("SQLite vector store is not open")
         return self._conn
 
     @contextmanager
@@ -267,7 +285,7 @@ class SQLiteVectorStore(VectorStore):
         remaining = remaining_seconds()
         acquired = self._lock.acquire() if remaining is None else self._lock.acquire(timeout=max(0.0, remaining))
         if not acquired:
-            raise TimeoutError("SQLite vector vector store lock timeout")
+            raise TimeoutError("SQLite vector store lock timeout")
         try:
             yield
         finally:
@@ -458,41 +476,66 @@ class SQLiteVectorStore(VectorStore):
             return
         encoded = json.dumps(descriptor, sort_keys=True, separators=(",", ":"))
         with self._store_locked():
-            prior = self._execute("SELECT descriptor FROM embedding_spaces WHERE id=?", (space_id,)).fetchone()
-            if prior and prior[0] != encoded:
-                raise VectorStoreCompatibilityError("embedding space descriptor mismatch")
-            capabilities = json.dumps(space_capabilities(descriptor), sort_keys=True, separators=(",", ":"))
-            self._execute(
-                "INSERT INTO embedding_spaces(id,descriptor,capabilities) VALUES(?,?,?) "
-                "ON CONFLICT(id) DO UPDATE SET capabilities=excluded.capabilities",
-                (space_id, encoded, capabilities),
-            )
-            self._require_conn().commit()
+            conn = self._require_conn()
+            self._execute("BEGIN IMMEDIATE")
+            try:
+                prior = self._execute("SELECT descriptor FROM embedding_spaces WHERE id=?", (space_id,)).fetchone()
+                if prior and prior[0] != encoded:
+                    raise VectorStoreCompatibilityError("embedding space descriptor mismatch")
+                capabilities = json.dumps(space_capabilities(descriptor), sort_keys=True, separators=(",", ":"))
+                self._execute(
+                    "INSERT INTO embedding_spaces(id,descriptor,capabilities) VALUES(?,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET capabilities=excluded.capabilities",
+                    (space_id, encoded, capabilities),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
 
     def maintain_index(self, *, max_rows: int = 512) -> dict[str, Any]:
         """Publish one bounded cache page from committed raw vectors."""
         with self._store_locked():
-            return self._mapped.maintain(self._require_conn(), max_rows)
+            conn = self._require_conn()
+            receipt = self._mapped.maintain(conn, max_rows)
+            if receipt.get("compacted") or receipt.get("collection_pending"):
+                _release_shared_readonly_mappings(self.db_path)
+                if receipt.get("collection_pending"):
+                    receipt["collection_pending"] = self._mapped._collect_post_commit(conn)
+            return receipt
 
     def note_missing_legacy(self, authorization: str | None = None) -> None:
         """Keep an explicit gap when completed truth projections have no surviving vector input."""
         with self._store_locked():
-            self._execute(
-                "INSERT OR IGNORE INTO vector_imports(source,watermark,state,detail) "
-                "VALUES('missing:legacy-vectors',0,'unreadable','FileNotFoundError')"
-            )
-            self._set_meta("missing_input_authorization", authorization or "")
-            self._require_conn().commit()
+            conn = self._require_conn()
+            self._execute("BEGIN IMMEDIATE")
+            try:
+                self._execute(
+                    "INSERT OR IGNORE INTO vector_imports(source,watermark,state,detail) "
+                    "VALUES('missing:legacy-vectors',0,'unreadable','FileNotFoundError')"
+                )
+                self._set_meta("missing_input_authorization", authorization or "")
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
 
     def allow_requested_reembedding(self, authorization: str | None) -> bool:
         """Clear the missing-input hold only for a new explicit re-embedding authorization."""
         with self._store_locked():
-            if not authorization or authorization == self._get_meta_text("missing_input_authorization"):
-                return False
-            cursor = self._execute("DELETE FROM vector_imports WHERE source='missing:legacy-vectors'")
-            self._require_conn().commit()
-            pending = self._execute("SELECT 1 FROM vector_imports WHERE state!='complete' LIMIT 1").fetchone()
-            return bool(cursor.rowcount) and pending is None
+            conn = self._require_conn()
+            self._execute("BEGIN IMMEDIATE")
+            try:
+                if not authorization or authorization == self._get_meta_text("missing_input_authorization"):
+                    conn.rollback()
+                    return False
+                cursor = self._execute("DELETE FROM vector_imports WHERE source='missing:legacy-vectors'")
+                pending = self._execute("SELECT 1 FROM vector_imports WHERE state!='complete' LIMIT 1").fetchone()
+                conn.commit()
+                return bool(cursor.rowcount) and pending is None
+            except BaseException:
+                conn.rollback()
+                raise
 
     def import_legacy_page(self, *, visible, max_rows: int = 512) -> dict[str, Any]:
         """Import one recoverable page without any model or embedding capability."""
@@ -578,6 +621,7 @@ class SQLiteVectorStore(VectorStore):
         )
 
         def rows() -> list[dict[str, Any]]:
+            # Always scan the complete vector inventory so unclassified or mispartitioned rows fail closed.
             found = self._execute("SELECT id, scope_id, source, target FROM vector_records").fetchall()
             return [
                 dict(id=row["id"], scope_id=row["scope_id"], source=row["source"], target=row["target"])
@@ -599,17 +643,32 @@ class SQLiteVectorStore(VectorStore):
                             (partition["physical_scope_id"], member["kind"], member["ref"]),
                         )
                 self._delete_ids(ids)
+                needs_rotation = bool(ids) or self._mapped.has_uncompacted_deletes(conn)
+                rotated = needs_rotation and self._mapped.invalidate_for_purge(conn)
+                collect_pending = rotated or (
+                    conn.execute("SELECT 1 FROM vector_meta WHERE key='cache_collect_pending' AND value='1'").fetchone()
+                    is not None
+                )
                 done = governed_row_ids(rows(), **select) == []
                 conn.commit()
-                return done
             except BaseException:
                 conn.rollback()
                 raise
+            if collect_pending:
+                _release_shared_readonly_mappings(self.db_path)
+                self._mapped.collect_after_purge(conn)
+            return done
 
     def _delete_ids(self, ids: Iterable[str]) -> None:
+        has_expected = (
+            self._execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_import_expected'").fetchone()
+            is not None
+        )
         for key in ids:
             self._execute("INSERT OR IGNORE INTO vector_tombstones VALUES(?)", (key,))
             self._execute("DELETE FROM vector_records WHERE id=?", (key,))
+            if has_expected:
+                self._execute("DELETE FROM vector_import_expected WHERE id=?", (key,))
 
     def delete_by_ids(self, ids: list[str]) -> None:
         """Remove raw rows and persist fences before another import can republish them."""
@@ -672,7 +731,189 @@ class SQLiteVectorStore(VectorStore):
             return int(self._execute("SELECT COUNT(*) FROM vector_records").fetchone()[0])
 
 
+class _SharedReadonlyEntry:
+    """Process-shared read-only vector store and active handle reference count."""
+
+    __slots__ = ("key", "store", "refcount", "closed")
+
+    def __init__(self, key: tuple[str, str, int, str], store: SQLiteVectorStore) -> None:
+        self.key = key
+        self.store = store
+        self.refcount = 1
+        self.closed = False
+
+
+_SHARED_RO_LOCK = threading.Lock()
+_SHARED_RO_POOL: dict[tuple[str, str, int, str], _SharedReadonlyEntry] = {}
+
+
+def _release_shared_readonly_mappings(db_path: Path) -> None:
+    """Close mapped cache handles held by in-process shared read-only stores so purge can unlink on Windows."""
+    try:
+        normalized = os.path.normcase(str(db_path.resolve()))
+    except OSError:
+        normalized = os.path.normcase(os.path.abspath(os.fspath(db_path)))
+    with _SHARED_RO_LOCK:
+        stores = [entry.store for key, entry in _SHARED_RO_POOL.items() if key[0] == normalized and not entry.closed]
+    for store in stores:
+        try:
+            with store._store_locked():
+                store._mapped.close()
+        except TimeoutError:
+            continue
+
+
+class SharedReadonlySQLiteVectorStore(VectorStore):
+    """Refcounted read-only handle sharing one SQLiteVectorStore and MappedIndex per process."""
+
+    backend = "sqlite"
+    _readonly = True
+    _is_shared_readonly = True
+
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        table_name: str,
+        dimensions: int,
+        metric: str = "cosine",
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        super().__init__(db_path, table_name=table_name, dimensions=dimensions, metric=metric)
+        self._clock = clock
+        self._entry: _SharedReadonlyEntry | None = None
+        self.created_fresh = False
+
+    def _pool_key(self) -> tuple[str, str, int, str]:
+        try:
+            normalized = str(self.db_path.resolve())
+        except OSError:
+            normalized = os.path.abspath(os.fspath(self.db_path))
+        return (os.path.normcase(normalized), self.table_name, self.dimensions, self.metric)
+
+    @property
+    def requires_reopen(self) -> bool:
+        entry = self._entry
+        return entry is None or entry.closed or entry.store.requires_reopen
+
+    def is_available(self) -> bool:
+        return True
+
+    def open(self) -> None:
+        raise RuntimeError("shared read-only vector store cannot be opened read-write")
+
+    def _release_entry(self, target: _SharedReadonlyEntry | None = None) -> None:
+        to_close: SQLiteVectorStore | None = None
+        with _SHARED_RO_LOCK:
+            entry = self._entry
+            if entry is None or (target is not None and entry is not target):
+                return
+            self._entry = None
+            entry.refcount -= 1
+            if entry.refcount <= 0:
+                entry.closed = True
+                if _SHARED_RO_POOL.get(entry.key) is entry:
+                    del _SHARED_RO_POOL[entry.key]
+                to_close = entry.store
+        if to_close is not None:
+            to_close.close()
+
+    def open_existing(self) -> None:
+        acquired_new = False
+        with _SHARED_RO_LOCK:
+            entry = self._entry
+            if entry is None or entry.closed:
+                key = self._pool_key()
+                entry = _SHARED_RO_POOL.get(key)
+                if entry is None or entry.closed:
+                    store = SQLiteVectorStore(
+                        self.db_path,
+                        table_name=self.table_name,
+                        dimensions=self.dimensions,
+                        metric=self.metric,
+                        clock=self._clock,
+                    )
+                    entry = _SharedReadonlyEntry(key, store)
+                    _SHARED_RO_POOL[key] = entry
+                else:
+                    entry.refcount += 1
+                self._entry = entry
+                acquired_new = True
+        try:
+            with entry.store._store_locked():
+                with _SHARED_RO_LOCK:
+                    if entry.closed or self._entry is not entry:
+                        raise RuntimeError("SQLite vector store is not open")
+                if entry.store.requires_reopen:
+                    entry.store.open_existing()
+                close_closed_store = False
+                with _SHARED_RO_LOCK:
+                    if entry.closed:
+                        close_closed_store = True
+                    elif self._entry is not entry:
+                        raise RuntimeError("SQLite vector store is not open")
+                if close_closed_store:
+                    entry.store.close()
+                    raise RuntimeError("SQLite vector store is not open")
+        except BaseException:
+            if acquired_new:
+                self._release_entry(entry)
+            raise
+
+    def close(self) -> None:
+        self._release_entry()
+
+    def _delegate(self) -> SQLiteVectorStore:
+        entry = self._entry
+        if entry is None or entry.closed:
+            raise RuntimeError("SQLite vector store is not open")
+        return entry.store
+
+    def contains_id(self, memory_id: str) -> bool:
+        return self._delegate().contains_id(memory_id)
+
+    def _refuse_write(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("shared read-only vector store does not allow writes")
+
+    def upsert_records(self, rows: Iterable[dict[str, Any]]) -> None:
+        raise RuntimeError("shared read-only vector store does not allow writes")
+
+    def delete_by_ids(self, memory_ids: Iterable[str]) -> int:
+        raise RuntimeError("shared read-only vector store does not allow writes")
+
+    fenced_upsert_records = _refuse_write
+    purge_governed_members = _refuse_write
+    maintain_index = _refuse_write
+    import_legacy_page = _refuse_write
+    note_missing_legacy = _refuse_write
+    allow_requested_reembedding = _refuse_write
+
+    def register_space(self, space_id: str, descriptor: dict) -> None:
+        return None
+
+    def search(self, vector: list[float], *, scope_id: str, limit: int) -> list[dict[str, Any]]:
+        return self._delegate().search(vector, scope_id=scope_id, limit=limit)
+
+    def search_scopes(self, vector: list[float], *, scope_ids, limit: int) -> list[dict[str, Any]]:
+        return self._delegate().search_scopes(vector, scope_ids=scope_ids, limit=limit)
+
+    def list_ids(self) -> list[str]:
+        return self._delegate().list_ids()
+
+    def list_records(self) -> dict[str, dict[str, Any]]:
+        return self._delegate().list_records()
+
+    def count_rows(self) -> int:
+        return self._delegate().count_rows()
+
+    def __getattr__(self, name: str) -> Any:
+        entry = self._entry
+        if entry is None:
+            raise AttributeError(name)
+        return getattr(entry.store, name)
+
+
 # The compatibility import names use the same raw store, never a second storage implementation.
 SQLiteBruteForceVectorStore = SQLiteVectorStore
 
-__all__ = ["SQLiteVectorStore", "SQLiteBruteForceVectorStore"]
+__all__ = ["SQLiteVectorStore", "SQLiteBruteForceVectorStore", "SharedReadonlySQLiteVectorStore"]

@@ -50,14 +50,15 @@ def _usage(tx, context):
     return row[0] if row and row[1] >= briefing.compaction_cutoff(tx, context) else 0
 
 
-def _search(clock, context):
+def _search(clock, context, *, remaining_seconds: float | None = 5.0):
+    budget = 5.0 if remaining_seconds is None else max(0.0, float(remaining_seconds))
     return SearchContext(
         "session delivery",
         "auto",
         None,
         (),
         SearchLimits(),
-        clock.monotonic() + 5,
+        clock.monotonic() + budget,
         utc_timestamp(clock.utc_now()),
         context,
     )
@@ -504,7 +505,10 @@ def prepare(core, context, text, *, brief=None, entry_fence=None, request_id=Non
             )
             if generation is not None:
                 brief["_generation"] = generation
-        search = _search(core.clock, context)
+        search_budget = (
+            None if remaining_seconds is None else max(0.0, remaining_seconds - (core.clock.monotonic() - started))
+        )
+        search = _search(core.clock, context, remaining_seconds=search_budget)
         used = _usage(tx, context)
         brief["_entry_fence"] = context_fence(tx, context) if entry_fence is None else entry_fence
         paused = briefing.entry_invalid(tx, context, brief["_entry_fence"])
@@ -571,7 +575,11 @@ def _valid(tx, clock, context, brief, *, deadline=None):
     if not briefing.validate_prepared(tx, clock, context, brief, deadline=deadline):
         return False
     injection = brief["_injection"]
-    search = _search(clock, context)
+    search = _search(
+        clock,
+        context,
+        remaining_seconds=None if deadline is None else max(0.0, deadline - clock.monotonic()),
+    )
     mode, _marker = private.recall_state(tx, context, search.now, after=brief["_privacy_marker"])
     if mode == "full":
         notices = (
@@ -663,7 +671,7 @@ def confirm(storage, clock, context, brief, *, entry_fence, remaining_seconds=No
         brief["_confirmation_failure"] = delivery_failure_reason(exc)
         return "brief_safety_unconfirmed"
     rem = None if remaining_seconds is None else remaining_seconds - (clock.monotonic() - started)
-    left = 0.03 if rem is None else min(0.18, max(0.03, rem * 0.12), rem)
+    left = 0.25 if rem is None else min(0.45, max(0.15, rem * 0.40), rem)
     if left <= 0:
         brief["_confirmation_failure"] = "deadline_exceeded"
         return "brief_safety_unconfirmed"

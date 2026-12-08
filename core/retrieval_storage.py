@@ -22,7 +22,8 @@ from typing import cast
 from ..contracts import (
     ContractError,
 )
-from . import lexical_index, lineage
+from . import lexical_index, lineage, private
+from .claim_storage import parse_source_ref
 from .claims import canonical_time, select_effective, select_proposal
 from .delete_storage import canonical, retraction_after
 from .episodes import source_origin
@@ -58,7 +59,7 @@ from .retrieval import (
 )
 from .retrieval_hydration import RetrievalHydration, recall_echo, source_key
 from .summary_storage import summarized_rows
-from .visibility import OBJECT_KINDS
+from .visibility import OBJECT_KINDS, object_private_blocked
 
 _EXACT_REF = re.compile(r"(?:event|claim|episode|artifact|reference)-[A-Za-z0-9._/-]+@\d+")
 #: High-frequency terms have low discriminative value and long posting lists.  Terms matching at least this share
@@ -87,6 +88,24 @@ _NEWER_SOURCE = (
     "SELECT 1 FROM source_events newer WHERE newer.source_group_key=e.source_group_key "
     "AND newer.source_revision>e.source_revision"
 )
+
+
+def _collection_private_blocked(tx, intervals, candidate: CandidateRef, obj: RetrievedObject) -> bool:
+    """Whether any active full-private interval covers this hydrated collection candidate."""
+    if not intervals:
+        return False
+    if private.source_blocked(intervals, None):
+        return True
+    if candidate.kind == "event":
+        source = tx.source(candidate.ref, candidate.revision)
+        return source is None or private.source_blocked(intervals, source)
+    if object_private_blocked(tx, intervals, candidate.kind, candidate):
+        return True
+    for ref in obj.evidence_refs:
+        source = tx.source(*parse_source_ref(ref))
+        if source is not None and private.source_blocked(intervals, source):
+            return True
+    return False
 
 
 def scope_digest(context) -> str:
@@ -1227,7 +1246,7 @@ class RetrievalStorage(RetrievalHydration):
             tx._check()
             .execute(
                 f"""SELECT e.event_id,e.source_revision,e.content,e.recorded_at
-                FROM source_events e JOIN work_items w
+                FROM work_items w CROSS JOIN source_events e
                 ON w.subject_ref=e.event_id AND w.subject_revision=e.source_revision
                 WHERE +w.work_type='consolidate' AND w.state IN ('pending','leased')
                   AND e.session_id=?{entry_filter} AND +e.scope_id IN ({_marks(scopes)})
@@ -1717,6 +1736,7 @@ class RetrievalStorage(RetrievalHydration):
         cut_short = False
         scan_budget = min(256, max(query.page_size + 1, query.page_size * 4))
         scanned = 0
+        intervals = tx.remembered(("recall_private", context.now), lambda: private.active_intervals(tx, context.now))
         while len(hydrated) < query.page_size and scanned < scan_budget:
             if self._remaining(context) <= 0:
                 cut_short = True
@@ -1733,7 +1753,7 @@ class RetrievalStorage(RetrievalHydration):
                     break
                 last = candidate
                 obj = self.hydrate(tx, candidate, context)
-                if obj is None:
+                if obj is None or (intervals and _collection_private_blocked(tx, intervals, candidate, obj)):
                     dropped = True
                 else:
                     hydrated.append(obj)

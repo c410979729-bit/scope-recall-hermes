@@ -686,3 +686,38 @@ def test_sidecar_refusal_warns_never_to_delete_wal_and_cli_surfaces_snapshot_dia
         assert "SQLite WAL and shared memory are incomplete; retry the preview" in preview_err
     finally:
         wal.unlink(missing_ok=True)
+
+
+def test_compact_store_and_snapshot_preserve_closed_wal_on_special_char_paths(tmp_path):
+    from scope_recall.contracts import InstanceBinding
+    from scope_recall.core import CoreConfig, MemoryCore
+    from scope_recall.core.schema import SCHEMA_VERSION
+    from scope_recall.maintenance.compact_store import compact_store
+    from scope_recall.maintenance.store_snapshot import read_store_snapshot
+
+    for label in ("dir#1", "dir%20a"):
+        data_dir = tmp_path / label / "data"
+        data_dir.mkdir(parents=True)
+        binding = InstanceBinding("TEST-agent", "TEST-install", data_dir, frozenset({"TEST-scope"}), True)
+        core = MemoryCore(CoreConfig(binding))
+        core.initialize()
+        db_file = core.storage.path
+        with closing(sqlite3.connect(db_file)) as ck:
+            ck.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm"):
+            assert not Path(str(db_file) + suffix).exists()
+
+        with read_store_snapshot(db_file) as snap:
+            assert snap.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        for suffix in ("-wal", "-shm"):
+            assert not Path(str(db_file) + suffix).exists()
+
+        preview = compact_store(db_file)
+        assert preview["status"] == "dry_run"
+        for suffix in ("-wal", "-shm"):
+            assert not Path(str(db_file) + suffix).exists()
+
+        out_db = tmp_path / f"compacted_{label.replace('#', '_').replace('%', '_')}.sqlite3"
+        applied = compact_store(db_file, output=out_db)
+        assert applied["status"] == "compacted"
+        assert out_db.is_file()

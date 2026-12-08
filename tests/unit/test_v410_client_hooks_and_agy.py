@@ -1337,7 +1337,8 @@ def test_hook_endpoint_rerank_prebody_auth_size_timeout_proof_and_slots(tmp_path
         valid_body, {local_endpoint._NONCE: nonce, local_endpoint._PROOF: req_proof}
     )
     assert st_ok == 200
-    assert 0 < sock_ok.timeouts[-1] <= local_endpoint.RERANK_READ_TIMEOUT_SECONDS
+    assert any(t is not None and 0 < t <= local_endpoint.RERANK_READ_TIMEOUT_SECONDS for t in sock_ok.timeouts)
+    assert sock_ok.timeouts[-1] == local_endpoint._Handler.timeout
     expected_resp_proof = local_endpoint._proof(res_ep.token, "rerank", nonce, hashlib.sha256(raw_ok).hexdigest())
     assert hmac.compare_digest(hdrs_ok[local_endpoint._PROOF.lower()], expected_resp_proof)
 

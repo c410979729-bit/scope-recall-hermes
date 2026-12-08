@@ -204,6 +204,10 @@ SUITES = {
         "tests/unit/test_v410_root_architecture.py",
         "tests/unit/test_v410_unified_pipeline.py",
         "tests/unit/test_recall_precision_and_coverage.py",
+        "tests/unit/test_recall_hardening_fixes.py",
+        "tests/unit/test_storage_adapter_hardening.py",
+        "tests/unit/test_hardening_regressions.py",
+        "tests/unit/test_storage_and_runtime_hardening.py",
     ],
     "contract": [
         "tests/contract/test_revision_receipts.py",

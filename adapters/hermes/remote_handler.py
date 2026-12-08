@@ -140,6 +140,7 @@ def bound_adapter(home: Path, payload: dict, *, replay: bool = True):
     core = MemoryCore(CoreConfig(manifest.to_binding()))
     clock = EventClock()
     adapter = StoredHermesAdapter(core=core, clock=clock)
+    adapter._disable_query_warm = True
     binding = payload["binding"]
     try:
         adapter.initialize(binding["session_id"], hermes_home=str(home), **binding_values(binding))

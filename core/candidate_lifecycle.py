@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from ..contracts import ContractError, verified_human_principal_ref
+from .events import lexical_terms
 
 if TYPE_CHECKING:
     from .source_records import StoredSource
@@ -21,8 +22,377 @@ RULE_VERSION = "r1-candidate-v1"
 SOURCE_MATCH_LIMIT = 16
 PROCESS_BATCH_LIMIT = 8
 DORMANCY_DAYS = 30
+MAX_CANDIDATE_EVIDENCE = 256
+MAX_NON_FIRST_HAND_EVIDENCE = 64
 #: The words a proposal names its own speaker with.
 SELF_SUBJECTS = frozenset({"user", "current_user", "用户", "我"})
+#: Pronouns and generic role subjects that match nearly every conversation and must not be indexed alone.
+_SELF_TRIGGER_SUBJECTS = frozenset(
+    {
+        *SELF_SUBJECTS,
+        "you",
+        "your",
+        "assistant",
+        "agent",
+        "system",
+        "owner",
+        "你",
+        "您",
+        "他",
+        "她",
+        "它",
+        "自己",
+        "助手",
+    }
+)
+#: High-frequency bilingual function words that cause cross-topic candidate fan-out in ``candidate_trigger_terms``.
+_TRIGGER_STOPWORDS = frozenset(
+    {
+        "about",
+        "after",
+        "again",
+        "against",
+        "all",
+        "also",
+        "always",
+        "an",
+        "and",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "because",
+        "been",
+        "before",
+        "being",
+        "between",
+        "both",
+        "but",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "doing",
+        "done",
+        "each",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "having",
+        "he",
+        "her",
+        "here",
+        "hers",
+        "him",
+        "his",
+        "how",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "just",
+        "keep",
+        "like",
+        "make",
+        "many",
+        "may",
+        "me",
+        "might",
+        "more",
+        "most",
+        "must",
+        "my",
+        "need",
+        "never",
+        "no",
+        "nor",
+        "not",
+        "now",
+        "of",
+        "off",
+        "on",
+        "once",
+        "one",
+        "only",
+        "or",
+        "other",
+        "our",
+        "ours",
+        "out",
+        "over",
+        "own",
+        "same",
+        "she",
+        "should",
+        "so",
+        "some",
+        "still",
+        "such",
+        "than",
+        "that",
+        "the",
+        "their",
+        "theirs",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "through",
+        "to",
+        "too",
+        "under",
+        "until",
+        "up",
+        "us",
+        "very",
+        "want",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "while",
+        "who",
+        "whom",
+        "why",
+        "will",
+        "with",
+        "without",
+        "would",
+        "you",
+        "your",
+        "yours",
+        "current_user",
+        "一个",
+        "一些",
+        "一下",
+        "一直",
+        "一般",
+        "一起",
+        "一样",
+        "不同",
+        "不是",
+        "不能",
+        "不要",
+        "不会",
+        "不可",
+        "可以",
+        "可能",
+        "如果",
+        "因为",
+        "所以",
+        "但是",
+        "然而",
+        "然后",
+        "或者",
+        "以及",
+        "并且",
+        "而且",
+        "已经",
+        "正在",
+        "需要",
+        "应该",
+        "必须",
+        "应当",
+        "没有",
+        "这个",
+        "那个",
+        "这些",
+        "那些",
+        "这样",
+        "那样",
+        "什么",
+        "怎么",
+        "如何",
+        "为什么",
+        "任何",
+        "所有",
+        "全部",
+        "自己",
+        "用户",
+        "通过",
+        "进行",
+        "使用",
+        "时候",
+        "地方",
+        "东西",
+        "事情",
+        "他们",
+        "她们",
+        "它们",
+        "我们",
+        "你们",
+    }
+)
+#: Single-character function words and pronouns that match nearly every sentence; distinctive
+#: single-character entities (e.g. ``c``, ``r``, ``茶``, ``锁``) stay eligible on both sides.
+_SINGLE_CHAR_STOPWORDS = frozenset(
+    {
+        "a",
+        "i",
+        "的",
+        "了",
+        "着",
+        "过",
+        "是",
+        "在",
+        "有",
+        "和",
+        "与",
+        "及",
+        "或",
+        "但",
+        "而",
+        "也",
+        "就",
+        "都",
+        "还",
+        "再",
+        "才",
+        "很",
+        "太",
+        "更",
+        "最",
+        "把",
+        "被",
+        "给",
+        "让",
+        "向",
+        "往",
+        "从",
+        "对",
+        "为",
+        "于",
+        "之",
+        "其",
+        "不",
+        "没",
+        "无",
+        "别",
+        "我",
+        "你",
+        "您",
+        "他",
+        "她",
+        "它",
+        "这",
+        "那",
+        "哪",
+        "谁",
+        "啥",
+        "么",
+        "个",
+        "些",
+        "吗",
+        "呢",
+        "吧",
+        "啊",
+        "呀",
+        "嘛",
+        "哦",
+        "嗯",
+        "到",
+        "去",
+        "来",
+        "说",
+        "看",
+        "要",
+        "会",
+        "能",
+        "可",
+        "得",
+        "地",
+        "完",
+        "后",
+        "前",
+        "里",
+        "中",
+        "上",
+        "下",
+    }
+)
+#: High-frequency Chinese stopword phrases stripped before CJK 2-gram sliding so boundary fragments
+#: (such as ``到任``/``何事``/``情都``/``不需`` from ``遇到任何事情都不需要``) are never indexed.
+_CJK_STOP_PHRASE_RE = re.compile(
+    "|".join(
+        sorted(
+            (
+                "为什么",
+                "不需要",
+                "都可以",
+                "的时候",
+                "的情况下",
+                "任何事情",
+                "一个",
+                "一些",
+                "一下",
+                "一直",
+                "一般",
+                "一起",
+                "一样",
+                "不是",
+                "不能",
+                "不要",
+                "不会",
+                "不可",
+                "可以",
+                "可能",
+                "如果",
+                "因为",
+                "所以",
+                "但是",
+                "然而",
+                "然后",
+                "或者",
+                "以及",
+                "并且",
+                "而且",
+                "已经",
+                "正在",
+                "需要",
+                "应该",
+                "必须",
+                "应当",
+                "没有",
+                "这个",
+                "那个",
+                "这些",
+                "那些",
+                "这样",
+                "那样",
+                "什么",
+                "怎么",
+                "如何",
+                "任何",
+                "所有",
+                "全部",
+                "自己",
+                "时候",
+                "事情",
+                "东西",
+                "他们",
+                "她们",
+                "它们",
+                "我们",
+                "你们",
+            ),
+            key=len,
+            reverse=True,
+        )
+    )
+)
 #: Everything a name may be written with that does not change which name it is.
 _NOT_NAME = re.compile(r"[\s\"'`*_（）()【】\[\]「」“”‘’]+")
 #: Words that make a name its opposite or narrow it to a condition or a time: 不吃辣 is not 吃辣, nonprod is not prod,
@@ -290,11 +660,69 @@ def candidate_identity_restored(
     return {**proposal, "subject": subject}
 
 
+def filter_trigger_terms(terms: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Drop high-frequency function words and function singletons symmetrically on index and query sides."""
+    kept: list[str] = []
+    for term in terms:
+        lowered = term.casefold()
+        if lowered in _TRIGGER_STOPWORDS or lowered in _SINGLE_CHAR_STOPWORDS:
+            continue
+        if len(term) == 1 and (term.isdigit() or lowered in _SELF_TRIGGER_SUBJECTS):
+            continue
+        kept.append(term)
+    return tuple(kept)
+
+
+def extract_trigger_terms(text: str) -> tuple[str, ...]:
+    """Extract distinctive candidate trigger terms symmetrically without CJK stop-phrase boundary leaks."""
+    if not text:
+        return ()
+    stripped = _CJK_STOP_PHRASE_RE.sub(" ", text)
+    raw = lexical_terms(stripped)
+    filtered = filter_trigger_terms(raw)
+    if filtered:
+        return filtered
+    fallback_raw = lexical_terms(text)
+    fallback = tuple(
+        term
+        for term in fallback_raw
+        if term.casefold() not in _SELF_TRIGGER_SUBJECTS and term.casefold() not in _SINGLE_CHAR_STOPWORDS
+    )
+    return fallback
+
+
+def trigger_terms_for_payload(payload: object) -> tuple[str, ...]:
+    """Select distinctive lexical trigger terms for a candidate claim payload."""
+    if not isinstance(payload, dict):
+        return ()
+    subject = str(payload.get("subject") or "").strip()
+    conditions = payload.get("conditions")
+    parts = [
+        *([] if subject.casefold() in _SELF_TRIGGER_SUBJECTS else [subject]),
+        str(payload.get("predicate") or ""),
+        str(payload.get("value_text") or ""),
+        " ".join(str(item) for item in conditions) if isinstance(conditions, list) else "",
+    ]
+    joined = " ".join(part for part in parts if part)
+    terms = extract_trigger_terms(joined)
+    if terms:
+        return terms[:64]
+    raw = lexical_terms(joined)
+    fallback = tuple(
+        term
+        for term in raw
+        if term.casefold() not in _SELF_TRIGGER_SUBJECTS and term.casefold() not in {"a", "the", "is", "的"}
+    )
+    return fallback[:64]
+
+
 __all__ = [
     "RULE_VERSION",
     "SOURCE_MATCH_LIMIT",
     "PROCESS_BATCH_LIMIT",
     "DORMANCY_DAYS",
+    "MAX_CANDIDATE_EVIDENCE",
+    "MAX_NON_FIRST_HAND_EVIDENCE",
     "CandidateSnapshot",
     "CandidateRegistration",
     "CandidateSourceTrigger",
@@ -305,5 +733,8 @@ __all__ = [
     "candidate_identity_restored",
     "candidate_name_matches",
     "candidate_subject_matches",
+    "extract_trigger_terms",
+    "filter_trigger_terms",
+    "trigger_terms_for_payload",
     "verified_human_principal_refs",
 ]

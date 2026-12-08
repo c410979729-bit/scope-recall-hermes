@@ -617,6 +617,7 @@ def _offending_field(error, *, indexed: bool = False) -> str:
     return str(error.validator or "schema")
 
 
+@cache
 def _schema_validator(name: str) -> Draft202012Validator:
     if name not in _SCHEMAS:
         raise ContractError("INPUT_INVALID", "schema_name")

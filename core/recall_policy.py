@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from ..contracts import ContractError
+from .capture_filters import strip_attachment_placeholders, unwrap_codex_question_reply
 from .embedding_budget import bounded_embedding_text, kept_length
 from .endpoint_policy import endpoint_url_shape_ok
 from .events import CJK_RUN, lexical_terms, query_terms, version_suffixes
@@ -76,16 +77,77 @@ _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{1,239}")
 _HARD_IDENTIFIER = re.compile(
     r"(?<![A-Za-z0-9_])(?:[A-Za-z]{1,24}\d[A-Za-z0-9._/-]*|\d+[A-Za-z][A-Za-z0-9._/-]*)(?![A-Za-z0-9_])"
 )
+_MEASUREMENT_TOKEN = re.compile(
+    r"^\d+(?:\.\d+)?(?:ms|us|ns|sec|secs|s|min|mins|hr|hrs|h|day|days|wk|wks|"
+    r"kb|mb|gb|tb|pb|kib|mib|gib|tib|hz|khz|mhz|ghz|px|rem|em|pt|vw|vh|am|pm|st|nd|rd|th)$",
+    re.I,
+)
+_GENERIC_ATTACHMENT_FILENAME = re.compile(
+    r"^(?:clipboard[_-]?screenshot|screen[_-]?shot(?:[_-]\d[\w.-]*)?|"
+    r"pasted[_-]?image(?:[_-]\d*)?|image(?:[_-]\d+)?|snipaste(?:[_-]\d[\w.-]*)?)\."
+    r"(?:png|jpe?g|webp|gif|bmp)$",
+    re.I,
+)
+_GENERIC_ACTION_TOPICS = frozenset(
+    {
+        "改好",
+        "修好",
+        "重跑",
+        "重试",
+        "重启",
+        "回滚",
+        "撤回",
+        "提交",
+        "推送",
+        "合并",
+        "发版",
+        "翻译",
+        "总结",
+        "润色",
+        "改写",
+        "解释",
+        "启动服务",
+        "重启服务",
+        "停止服务",
+        "关闭服务",
+        "停掉服务",
+        "下载完",
+        "安装完",
+        "编译完",
+        "构建完",
+        "打包完",
+        "上传完",
+        "拉取完",
+        "同步完",
+        "部署完",
+        "复制完",
+        "解压完",
+        "导出完",
+        "导入完",
+        "更新完",
+        "生成完",
+        "跑完",
+        "测完",
+        "改完",
+        "修完",
+    }
+)
+
+
+def _clean_identifier_source(text: str) -> str:
+    unwrapped = unwrap_codex_question_reply(text)
+    source = text if unwrapped is None else unwrapped
+    source = strip_attachment_placeholders(source)
+    return _HTTP_LINK.sub(" ", source) if "://" in source else source
 
 
 def code_identifiers(text: str) -> frozenset[str]:
     """Return explicit structural file, symbol, path, or alphanumeric identifiers in ``text``."""
     found: set[str] = set()
-    cleaned = _HTTP_LINK.sub(" ", text) if "://" in text else text
-    normalized = unicodedata.normalize("NFKC", cleaned)
+    normalized = unicodedata.normalize("NFKC", _clean_identifier_source(text))
     for match in _IDENTIFIER.finditer(normalized):
         token = match.group().strip("._/-")
-        if len(token) < 2:
+        if len(token) < 2 or _GENERIC_ATTACHMENT_FILENAME.fullmatch(token):
             continue
         has_sep = any(ch in "._/-" for ch in token)
         has_alpha = any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in token)
@@ -99,11 +161,10 @@ def code_identifiers(text: str) -> frozenset[str]:
 def compound_code_identifiers(text: str) -> frozenset[str]:
     """Return compound symbol/path/file identifiers excluding PascalCase proper nouns and short tokens."""
     found: set[str] = set()
-    cleaned = _HTTP_LINK.sub(" ", text) if "://" in text else text
-    normalized = unicodedata.normalize("NFKC", cleaned)
+    normalized = unicodedata.normalize("NFKC", _clean_identifier_source(text))
     for match in _IDENTIFIER.finditer(normalized):
         token = match.group().strip("._/-")
-        if len(token) < 6:
+        if len(token) < 6 or _GENERIC_ATTACHMENT_FILENAME.fullmatch(token):
             continue
         has_sep = any(ch in "._/-" for ch in token)
         camel_case = "a" <= token[0] <= "z" and any("A" <= ch <= "Z" for ch in token[1:])
@@ -913,9 +974,15 @@ def compact_topic_terms(question: str) -> tuple[str, ...]:
     A connected run of two to five characters can name an entity with overlapping
     bigrams. Longer or multi-clause requests still need rare-anchor evidence.
     """
-    label = _asked_text(question).strip(" \t\r\n,，:：;；、").rstrip("了吧吗呢嘛呀。！!？?").strip(" \t\r\n,，:：;；、")
-    if 2 <= len(label) <= 5 and CJK_RUN.fullmatch(label) and not _DEICTIC_CHARS.intersection(label):
-        return asked_terms(question)
+    cleaned = strip_attachment_placeholders(question)
+    label = _asked_text(cleaned).strip(" \t\r\n,，:：;；、").rstrip("了吧吗呢嘛呀。！!？?").strip(" \t\r\n,，:：;；、")
+    if (
+        2 <= len(label) <= 5
+        and CJK_RUN.fullmatch(label)
+        and not _DEICTIC_CHARS.intersection(label)
+        and label not in _GENERIC_ACTION_TOPICS
+    ):
+        return asked_terms(cleaned)
     return ()
 
 
@@ -1400,8 +1467,14 @@ def synonym_expansions(query: str) -> dict[str, str]:
 
 def hard_identifiers(text: str) -> frozenset[str]:
     # A release is also identified by its version suffix: "rc28" for 3.1.0rc28.
-    matches = frozenset(match.group(0).casefold() for match in _HARD_IDENTIFIER.finditer(text))
-    return matches | version_suffixes(text)
+    unwrapped = unwrap_codex_question_reply(text)
+    source = strip_attachment_placeholders(text if unwrapped is None else unwrapped)
+    matches = frozenset(
+        token
+        for match in _HARD_IDENTIFIER.finditer(source)
+        if not _MEASUREMENT_TOKEN.fullmatch(token := match.group(0).casefold())
+    )
+    return matches | version_suffixes(source)
 
 
 def _written_forms(text: str) -> frozenset[str]:

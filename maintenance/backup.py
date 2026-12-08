@@ -6,7 +6,7 @@ Delegates canonical implementation of backup primitives to core.backup_primitive
 from __future__ import annotations
 
 import os
-import uuid
+import secrets
 from pathlib import Path
 
 from scope_recall.core.backup_primitives import (
@@ -22,6 +22,7 @@ from scope_recall.core.backup_primitives import (
     sqlite_busy,
 )
 from scope_recall.core.file_access import preserve_file_access
+from scope_recall.core.retained_artifacts import extended_path
 
 __all__ = [
     "BackupError",
@@ -45,9 +46,11 @@ def adjacent_backup(path: Path) -> Path:
     Exclusive creation inherits the parent ACL on Windows, then preserves any
     narrower source DACL before writing. POSIX backups are private from their first byte.
     """
-    backup = path.with_name(path.name + ".scope-recall-" + uuid.uuid4().hex + ".bak")
-    with path.open("rb") as source:
-        descriptor = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    backup = path.with_name(path.name + ".scope-recall-" + secrets.token_hex(4) + ".bak")
+    io_path = extended_path(path)
+    io_backup = extended_path(backup)
+    with io_path.open("rb") as source:
+        descriptor = os.open(io_backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(descriptor, "wb") as target:
                 preserve_file_access(path, backup)
@@ -55,7 +58,7 @@ def adjacent_backup(path: Path) -> Path:
                 target.flush()
                 os.fsync(target.fileno())
         except BaseException:
-            backup.unlink()
+            io_backup.unlink(missing_ok=True)
             raise
     return backup
 

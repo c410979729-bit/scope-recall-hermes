@@ -19,6 +19,7 @@ from typing import Any
 
 from ..core.deadline import remaining_seconds
 from ..core.failure_policy import CAPABILITY_RECHECK
+from ..core.truth_connection import connect_readonly_sqlite
 from . import VectorStoreCompatibilityError
 
 
@@ -37,7 +38,11 @@ def _is_nonreparse(path: Path, *, want_dir: bool) -> bool:
         info = path.lstat()
     except OSError:
         return False
-    if stat.S_ISLNK(info.st_mode) or (int(getattr(info, "st_file_attributes", 0)) & 0x400):
+    tag = int(getattr(info, "st_reparse_tag", 0))
+    if stat.S_ISLNK(info.st_mode) or tag in {
+        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+        getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    }:
         return False
     return stat.S_ISDIR(info.st_mode) if want_dir else stat.S_ISREG(info.st_mode)
 
@@ -74,7 +79,7 @@ def _space_has_pending_lance_import(space_dir: Path) -> bool:
         if not _is_nonreparse(db_path, want_dir=False):
             return True
         expected = _lance_source_key(lance_dir)
-        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as conn:
+        with closing(connect_readonly_sqlite(db_path, timeout=1.0, row_factory=None)) as conn:
             has_table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_imports'"
             ).fetchone()
@@ -141,8 +146,7 @@ def _read_expired() -> int:
 
 
 def _sqlite_page(path: Path, offset: int, limit: int, dimensions: int, table: str) -> tuple[list[dict], str]:
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=_read_timeout())) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(connect_readonly_sqlite(path, timeout=_read_timeout(), row_factory=sqlite3.Row)) as conn:
         conn.set_progress_handler(_read_expired, 1000)
         meta = dict(conn.execute("SELECT key,value FROM vector_meta"))
         if int(meta.get("dimensions", 0)) != dimensions or meta.get("table_name") != table:
@@ -250,12 +254,25 @@ def import_page(store, *, visible: Callable[[dict], bool], max_rows: int = 512) 
             store._execute("BEGIN IMMEDIATE")
             return _commit_page(store, name, offset, phase, detail, rows, fingerprint, visible)
         except Exception as exc:  # noqa: BLE001 - import failures retain their input and durable cursor.
-            conn.rollback()
-            conn.execute(
-                "UPDATE vector_imports SET last_error=?,retry_after=? WHERE source=?",
-                (type(exc).__name__, time.time() + CAPABILITY_RECHECK.delay(), name),
-            )
-            conn.commit()
+            if conn.in_transaction:
+                conn.rollback()
+            try:
+                store._execute("BEGIN IMMEDIATE")
+                if phase == "verify" and isinstance(exc, VectorStoreCompatibilityError):
+                    store._execute("DELETE FROM vector_import_expected WHERE source=?", (name,))
+                    store._execute(
+                        "UPDATE vector_imports SET watermark=0,state='copy',last_error=?,retry_after=? WHERE source=?",
+                        (type(exc).__name__, time.time() + CAPABILITY_RECHECK.delay(), name),
+                    )
+                else:
+                    store._execute(
+                        "UPDATE vector_imports SET last_error=?,retry_after=? WHERE source=?",
+                        (type(exc).__name__, time.time() + CAPABILITY_RECHECK.delay(), name),
+                    )
+                conn.commit()
+            except sqlite3.Error:
+                if conn.in_transaction:
+                    conn.rollback()
             return {"outcome": "unreadable", "error": type(exc).__name__, "rows": 0}
 
 
@@ -313,7 +330,15 @@ def _verify_inventory(store, name):
         conn.execute("DELETE FROM vector_records WHERE id=? AND seq=?", (row[0], row[1]))
     missing = conn.execute(
         "SELECT 1 FROM vector_import_expected e LEFT JOIN vector_records r ON r.id=e.id "
-        "WHERE e.source=? AND (r.id IS NULL OR "
+        "WHERE e.source=? "
+        "AND NOT EXISTS (SELECT 1 FROM vector_tombstones t WHERE t.id=e.id) "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM purge_fences f "
+        "  WHERE f.scope_id=json_extract(e.identity,'$[0]') "
+        "    AND f.kind=json_extract(e.identity,'$[1]') "
+        "    AND f.ref=json_extract(e.identity,'$[2]')"
+        ") "
+        "AND (r.id IS NULL OR "
         "json_array(r.scope_id,json_extract(r.target,'$.object_kind'),"
         "json_extract(r.target,'$.object_ref'),json_extract(r.target,'$.object_revision'),"
         "json_extract(r.target,'$.embedding_space')) != e.identity) LIMIT 1",

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from scope_recall.contracts import ContractError
@@ -102,6 +103,7 @@ class RecordReader:
         remote: RecordLines | None = None,
         closed_reply: tuple[str, str] | None = None,
         reply_line: tuple[str, str] | None = None,
+        local_record_path: Path | None = None,
     ) -> None:
         """Record what the session record shows was said since the last read (see ``transcript``).
 
@@ -147,7 +149,8 @@ class RecordReader:
                 )
                 return
         page = lines if isinstance(lines, transcript.RecordPage) else None
-        lines = _codex_named_lines(record if self._hook.host == "codex" and remote is None else None, lines)
+        codex_source = record if remote is None else local_record_path
+        lines = _codex_named_lines(codex_source if self._hook.host == "codex" else None, lines)
         if self._hook.host in {"claude-code", "minimax-code"}:
             # Read here or sent by a client on another machine, of any version: the record keeps host-injected
             # reminders and notices in a person's message, and they are not the person's.
@@ -375,7 +378,15 @@ def _codex_named_lines(record, lines):
     try:
         if record.stat().st_size > transcript.READ_BYTES:
             raise ValueError("record exceeds native binding allowance")
-        openers = transcript.codex_openers(json.loads(line) for line in record.read_text(encoding="utf-8").splitlines())
+        parsed_rows = []
+        for raw_line in record.read_text(encoding="utf-8-sig").splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                parsed_rows.append(json.loads(raw_line))
+            except ValueError:
+                continue
+        openers = transcript.codex_openers(parsed_rows)
     except (OSError, ValueError, TypeError):
         return [(end, replace(entry, native_occurrence=False) if entry is not None else None) for end, entry in lines]
     return [

@@ -7,6 +7,8 @@ import os
 from ctypes import wintypes
 from pathlib import Path
 
+from .retained_artifacts import extended_path
+
 
 def preserve_file_access(source: Path, target: Path, *, protect_acl: bool = False) -> None:
     """Keep the source owner and DACL on Windows; restrict POSIX copies to their owner.
@@ -48,9 +50,11 @@ def preserve_file_access(source: Path, target: Path, *, protect_acl: bool = Fals
     api.EqualSid.restype = wintypes.BOOL
     kernel.LocalFree.argtypes = [pointer]
     kernel.LocalFree.restype = pointer
+    source_text = str(extended_path(source))
+    target_text = str(extended_path(target))
     owner, acl, descriptor = pointer(), pointer(), pointer()
     status = api.GetNamedSecurityInfoW(
-        ctypes.create_unicode_buffer(str(source)),
+        ctypes.create_unicode_buffer(source_text),
         1,
         5,
         ctypes.byref(owner),
@@ -67,7 +71,7 @@ def preserve_file_access(source: Path, target: Path, *, protect_acl: bool = Fals
             """Compare actual SIDs; an already matching owner needs no WRITE_OWNER permission."""
             target_owner, target_descriptor = pointer(), pointer()
             result = api.GetNamedSecurityInfoW(
-                ctypes.create_unicode_buffer(str(target)),
+                ctypes.create_unicode_buffer(target_text),
                 1,
                 1,
                 ctypes.byref(target_owner),
@@ -90,7 +94,7 @@ def preserve_file_access(source: Path, target: Path, *, protect_acl: bool = Fals
         inheritance = 0x80000000 if protect_acl or control.value & 0x1000 else 0x20000000
         flags = 4 if same_owner() else 5
         status = api.SetNamedSecurityInfoW(
-            ctypes.create_unicode_buffer(str(target)),
+            ctypes.create_unicode_buffer(target_text),
             1,
             flags | inheritance,
             owner if flags & 1 else None,
@@ -100,7 +104,7 @@ def preserve_file_access(source: Path, target: Path, *, protect_acl: bool = Fals
         )
         if status == 5 and flags & 1 and same_owner():
             status = api.SetNamedSecurityInfoW(
-                ctypes.create_unicode_buffer(str(target)), 1, 4 | inheritance, None, None, acl, None
+                ctypes.create_unicode_buffer(target_text), 1, 4 | inheritance, None, None, acl, None
             )
         if status:
             raise ctypes.WinError(status)

@@ -16,6 +16,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .file_lock import advisory_file_lock
+from .retained_artifacts import extended_path, is_link_reparse, is_macos_system_symlink
+from .truth_connection import connect_readonly_sqlite
 
 LOG_POLICY_BOUNDS = {"retention_days": (1, 365), "max_bytes": (131072, 2**30), "queue_size": (1, 4096)}
 
@@ -53,12 +55,17 @@ class RecallLogStore:
         self.active_connection = None
 
     def _check_path(self):
-        if any(p.is_symlink() or getattr(p, "is_junction", lambda: False)() for p in (self.path, *self.path.parents)):
-            raise OSError("recall log path is linked")
+        for part in (self.path, *self.path.parents):
+            try:
+                info = extended_path(part).lstat()
+            except FileNotFoundError:
+                continue
+            if is_link_reparse(info) and not (part != self.path and is_macos_system_symlink(part)):
+                raise OSError("recall log path is linked")
 
     def _open(self):
         self._check_path()
-        conn = sqlite3.connect(self.path, timeout=0, isolation_level=None)
+        conn = sqlite3.connect(extended_path(self.path), timeout=0, isolation_level=None)
         try:
             if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 1:
                 conn.execute("PRAGMA auto_vacuum=FULL")
@@ -245,7 +252,7 @@ class RecallLogStore:
         now=None,
     ):
         """Read one bounded newest-first page; absent or uninitialized logs are empty."""
-        if not self.path.exists():
+        if not extended_path(self.path).exists():
             return []
         clauses, values = [], []
         for name, value in (
@@ -263,7 +270,7 @@ class RecallLogStore:
         if before is not None:
             clauses.append("sequence<?")
             values.append(before)
-        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as conn:
+        with closing(connect_readonly_sqlite(self.path, timeout=0.05, row_factory=None)) as conn:
             # The initial schema is committed atomically with the first write.
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
                 return []

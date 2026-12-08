@@ -26,7 +26,7 @@ from scope_recall.runtime.worker_entry import credential_environment, run_worker
 from .doctor import load_binding
 from .install_common import HostChoice
 from .install_hermes import profile_identity
-from .shared import attach, fresh_installation, init_shared
+from .shared import _is_agent_scope_recall_dir, attach, fresh_installation, init_shared
 
 MARKER = "amber-orchid"
 STATEMENT = "The synthetic bluebird project marker is amber-orchid."
@@ -203,7 +203,7 @@ def _readback(config: RuntimeInstanceConfig, read_host) -> dict:
     for _ in range(HOST_READ_ATTEMPTS):
         try:
             answer = read_host()
-        except (ContractError, TruthWriterBusyError, OSError, sqlite3.Error) as exc:
+        except (ContractError, TruthWriterBusyError, OSError, sqlite3.Error, ValueError) as exc:
             failure = _probe_error(exc, "cross_session_recall")
             reasons.append(failure["reason"])
             return dict(failure, method="host_adapter", host_attempts=len(reasons), host_reasons=reasons)
@@ -263,7 +263,7 @@ def _readback(config: RuntimeInstanceConfig, read_host) -> dict:
                 check="cross_session_recall",
                 reason="readback_unconfirmed" if waiting else "marker_not_recalled",
             )
-    except (ContractError, TruthWriterBusyError, OSError, sqlite3.Error) as exc:
+    except (ContractError, TruthWriterBusyError, OSError, sqlite3.Error, ValueError) as exc:
         return dict(detail, **_probe_error(exc, "cross_session_recall"))
 
 
@@ -310,9 +310,9 @@ def verify_memory(parent: Path, host: HostChoice, source: dict, *, env_file: str
     probe_parent = parent.parent
     # Named profiles sit inside another home; disposable stores must be outside every host home.
     for ancestor in parent.parents:
-        if (ancestor / "scope-recall").is_dir() or (ancestor / "codex-installation.json").is_file():
+        if _is_agent_scope_recall_dir(ancestor / "scope-recall") or (ancestor / "codex-installation.json").is_file():
             probe_parent = ancestor.parent
-    root = probe_parent / ("setup-check-" + uuid.uuid4().hex)
+    root = probe_parent / ("setup-check-" + uuid.uuid4().hex[:8])
     root.mkdir(parents=True)
     result: dict = {}
     stage = "probe_store"
@@ -401,7 +401,7 @@ def verify_memory(parent: Path, host: HostChoice, source: dict, *, env_file: str
                 isolation="independent synthetic store; no test messages enter the selected memory store",
             )
             return result
-    except (ContractError, TruthWriterBusyError, OSError, sqlite3.Error) as exc:
+    except (ContractError, TruthWriterBusyError, OSError, sqlite3.Error, ValueError) as exc:
         result.update(
             capture=False, cross_session_recall=False, models_verified=False, readback=_probe_error(exc, stage)
         )

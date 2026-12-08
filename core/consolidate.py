@@ -517,7 +517,7 @@ def accept_consolidation(
             from .session_brief import rebuild_scope
 
             rebuild_scope(tx, scope_id, now)
-        epoch = tx.status().memory_epoch
+        epoch = tx.memory_epoch()
     return MutationReceipt(tuple(items), epoch)
 
 

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 import time
 from collections import Counter
 from dataclasses import dataclass
 from functools import partial
+from typing import Any
 
 from ..contracts import ContractError, TrustedContext
 from . import private
@@ -45,6 +47,8 @@ from .worker_outcomes import (
     provider_prepare_budget,
 )
 from .worker_projection import (
+    PAUSED_MODEL,
+    RATE_LIMITED_MODEL,
     EmbedGroupFailure,
     EmbedPort,
     PurgePort,
@@ -239,13 +243,27 @@ def _resume_admission(
     if left <= 0:
         return
     page = min(config.candidate_batch_limit, config.max_items)
-    with storage.write(context, remaining_seconds=min(1.0, left)) as tx:
-        tx.candidates.backfill(now=clock.utc_now(), limit=page)
-        tx.candidates.retire_unresolved_backlog(now=clock.utc_now())
-        tx.candidates.prune_unreachable_triggers(now=clock.utc_now())
-        tx.candidates.archive_dormant(now=clock.utc_now(), limit=page)
-        if not candidate_available:
-            tx.candidates.mark_capability_unavailable()
+    sweep_steps = [
+        lambda tx: tx.candidates.backfill(now=clock.utc_now(), limit=page),
+        lambda tx: tx.candidates.retire_unresolved_backlog(now=clock.utc_now()),
+        lambda tx: tx.candidates.prune_unreachable_triggers(now=clock.utc_now()),
+        lambda tx: tx.candidates.archive_dormant(now=clock.utc_now(), limit=page),
+    ]
+    if not candidate_available:
+        sweep_steps.append(lambda tx: tx.candidates.mark_capability_unavailable())
+    for step_index, step in enumerate(sweep_steps):
+        left = budget_left(started, clock, budget)
+        if left <= 0:
+            break
+        step_started = clock.monotonic()
+        with storage.write(context, remaining_seconds=min(1.0, left)) as tx:
+            step(tx)
+        if (
+            step_index + 1 < len(sweep_steps)
+            and clock.monotonic() - step_started >= 0.03
+            and budget_left(started, clock, budget) > PAGE_TURN_SECONDS
+        ):
+            time.sleep(PAGE_TURN_SECONDS)
 
 
 def _queued_work_types(storage, clock, context, started: float, budget: float, kinds: list[str]) -> tuple[str, ...]:
@@ -393,13 +411,28 @@ def _recover_failed_work(
         return 0, None
     if "evaluate_candidate" in allowed:
         # Which settled candidates to queue is read before the write: finding them walks every candidate still
-        # settling, and under the writer lease that was 7.6 s of each pass on a large shared store.
-        with storage.read(context, remaining_seconds=left) as tx:
-            if tx.work.pending_depth("evaluate_candidate") < CANDIDATE_QUEUE_CEILING:
-                page = min(config.candidate_batch_limit, config.max_items)
-                settled = tx.candidates.settled_to_schedule(now=clock.utc_now(), limit=page)
-                sweep = "complete" if len(settled) < page else "partial"
-            stale = tx.candidates.stale_pending(now=clock.utc_now(), limit=STALE_PENDING_PAGE)
+        # settling, so bound the read query with a fraction of the pass budget to guarantee pending work is never
+        # starved on large stores.
+        sweep_budget = min(left, max(2.0, min(15.0, budget * 0.25)))
+        sweep_deadline = time.monotonic() + sweep_budget
+        try:
+            with storage.read(context, remaining_seconds=sweep_budget) as tx:
+                conn = tx._check()
+                conn.set_progress_handler(lambda: int(time.monotonic() > sweep_deadline), 10_000)
+                try:
+                    if tx.work.pending_depth("evaluate_candidate") < CANDIDATE_QUEUE_CEILING:
+                        page = min(config.candidate_batch_limit, config.max_items)
+                        settled = tx.candidates.settled_to_schedule(now=clock.utc_now(), limit=page)
+                        sweep = "complete" if len(settled) < page else "partial"
+                    stale = tx.candidates.stale_pending(now=clock.utc_now(), limit=STALE_PENDING_PAGE)
+                finally:
+                    conn.set_progress_handler(None, 0)
+        except sqlite3.OperationalError as exc:
+            if "interrupted" not in str(exc).lower():
+                raise
+            settled = ()
+            stale = ()
+            sweep = None
     left = budget_left(started, clock, budget)
     if left <= 0:
         return 0, (None if settled else sweep)
@@ -575,18 +608,25 @@ def _finish_embedding_failure(storage, clock, context, group, failure, started, 
     return recorded
 
 
+_PROJECTION_SUBLANE_REFUSALS = frozenset({"summary_disabled", "reflection_disabled", "projection_model_unavailable"})
+
+
 def _port_refused(disposition: str, error_code) -> bool:
     """Whether an allowance or capability refusal ends this port's current pass."""
+    if error_code in _PROJECTION_SUBLANE_REFUSALS:
+        return False
     return disposition == "deferred" and (
         failure_category(error_code) == "capability" or error_code == "pass_call_limit"
     )
 
 
-def _paused_types(work_type, error_code):
+def _paused_types(work_type, error_code, *, has_evaluator: bool = True):
     """A spent pass allowance resumes next pass without a provider capability hold."""
     if error_code == "pass_call_limit":
         return ()
-    return {"rebuild_projection": ("rebuild_projection", "consolidate")}.get(work_type, (work_type,))
+    if work_type in {"consolidate", "rebuild_projection", "evaluate_candidate"}:
+        return ("consolidate", "evaluate_candidate") if has_evaluator else ("consolidate",)
+    return (work_type,)
 
 
 def _rate_limited(error_code) -> bool:
@@ -630,48 +670,176 @@ def _refresh_briefs(storage, clock, context, started, budget):
         dirty = dirty_scopes(tx, scopes, clock.utc_now())
     if not dirty:
         return
-    for offset in range(0, len(dirty), 16):
+    for offset in range(0, len(dirty), 4):
         left = budget_left(started, clock, budget)
         if left <= 0:
             break
-        batch = dirty[offset : offset + 16]
+        batch = dirty[offset : offset + 4]
         batch_started = clock.monotonic()
         with storage.write(context, remaining_seconds=left) as tx:
             now = clock.utc_now()
             for scope_id in batch:
                 rebuild_scope(tx, scope_id, now)
         if (
-            offset + 16 < len(dirty)
-            and clock.monotonic() - batch_started >= 0.05
+            offset + 4 < len(dirty)
+            and clock.monotonic() - batch_started >= 0.03
             and budget_left(started, clock, budget) > PAGE_TURN_SECONDS
         ):
             time.sleep(PAGE_TURN_SECONDS)
 
 
-def _claim_idle(storage, clock, context, config, allowed, fresh_lane, started, budget):
+def _claim_idle(storage, clock, context, state: _DrainState, fresh_lane: bool):
     """Return a claim and its monotonic start, after obtaining the writer lock."""
-    left = budget_left(started, clock, budget)
+    left = budget_left(state.started, clock, state.budget)
     if left <= 0:
         return (), clock.monotonic()
     with storage.write(context, remaining_seconds=left) as tx:
         lease_started = clock.monotonic()
         claim = partial(
             tx.work.claim_next,
-            config.owner_id,
+            state.config.owner_id,
             clock.utc_now(),
-            lease_seconds=config.lease_seconds,
+            lease_seconds=state.config.lease_seconds,
             limit=1,
-            allowed_work_types=allowed,
+            allowed_work_types=state.allowed,
             fresh_lane=fresh_lane,
+            skip_projections=state.skip_projections,
         )
         from .reflection_conflicts import advance_conflicts
 
         advance_conflicts(tx)
         items = claim()
-        if not items and config.reflection_capable and "consolidate" in allowed:
+        if (
+            not items
+            and state.config.reflection_capable
+            and "reflection" not in state.skip_projections
+            and "consolidate" in state.allowed
+        ):
             if queue_reflections(tx, now=clock.utc_now(), enabled=True):
                 items = claim()
         return items, lease_started
+
+
+@dataclass
+class _DrainState:
+    """Mutable progress carried across claimed groups inside one worker drain pass."""
+
+    config: WorkerConfig
+    started: float
+    budget: float
+    allowed: frozenset[str]
+    candidate_ceiling: int
+    receipts: list[WorkerItemReceipt]
+    dispositions: Counter[str]
+    claimed_types: Counter[str]
+    paused: list[str]
+    skip_projections: frozenset[str] = frozenset()
+
+
+def _run_claimed_group(
+    storage: SQLiteStorage,
+    clock,
+    context: TrustedContext,
+    state: _DrainState,
+    group,
+    *,
+    lease_end: float,
+    processors: dict[str, Any],
+    embed: EmbedPort | None,
+) -> tuple[Any, str, str | None]:
+    """Execute one claimed work item (or batched embed group) and record its receipts."""
+    item = group[0]
+    prepared_group, published_group, recorded = {}, {}, {}
+    if item.work_type == "embed" and embed is not None:
+        # Embedding is one request per source; batching ready sources keeps rebuilds bounded.
+        group = _claim_embed_members(
+            storage,
+            clock,
+            context,
+            state.config,
+            item,
+            remaining_items=state.config.max_items - len(state.receipts),
+            started=state.started,
+            budget=state.budget,
+        )
+        group, prepared_group, published_group, recorded, stopped = _embed_group(
+            storage, clock, context, group, embed, state.started, lease_end
+        )
+        if stopped:
+            state.allowed = state.allowed - {"embed"}
+    disposition, error_code = "skipped", None
+    for member in group:
+        if member.work_id not in recorded:
+            continue
+        state.claimed_types[member.work_type] += 1
+        disposition, error_code, item_state = recorded[member.work_id]
+        state.dispositions[disposition] += 1
+        state.receipts.append(WorkerItemReceipt(member.work_id, member.work_type, disposition, item_state, error_code))
+        item = member
+    # Remaining members stay bounded by the lease they were claimed with so stale work is not paid for.
+    rest = [member for member in group if member.work_id not in recorded]
+    for index, member in enumerate(rest):
+        member_budget = lease_end if member.work_type == "rebuild_projection" else state.budget
+        if member.work_type == "embed":
+            floor = _group_request_floor(state.budget, state.config.lease_seconds)
+            if budget_left(state.started, clock, lease_end) <= floor:
+                _release_group(storage, clock, context, rest[index:], "lease_ending", state.started, state.budget)
+                if budget_left(state.started, clock, state.budget) <= floor:
+                    state.allowed = state.allowed - {"embed"}
+                break
+            member_budget = lease_end
+        state.claimed_types[member.work_type] += 1
+        run = (
+            partial(process_embed, embed=embed, prepared_group=prepared_group, published_group=published_group)
+            if member.work_type == "embed"
+            else processors[member.work_type]
+        )
+        outcome = _run_member(storage, clock, context, member, run=run, started=state.started, budget=member_budget)
+        disposition, error_code, item_state = outcome
+        state.dispositions[disposition] += 1
+        state.receipts.append(
+            WorkerItemReceipt(
+                member.work_id, member.work_type, disposition, item_state, error_code, getattr(outcome, "detail", None)
+            )
+        )
+        item = member
+        if (
+            _port_refused(disposition, error_code)
+            or _rate_limited(error_code)
+            or budget_left(state.started, clock, state.budget) <= 0
+        ):
+            _release_group(storage, clock, context, rest[index + 1 :], error_code, state.started, state.budget)
+            break
+    return item, disposition, error_code
+
+
+def _update_lane_allowance(
+    storage: SQLiteStorage,
+    clock,
+    context: TrustedContext,
+    state: _DrainState,
+    item,
+    disposition: str,
+    error_code: str | None,
+    *,
+    has_evaluator: bool = True,
+) -> frozenset[str]:
+    """Stand down refused or candidate-capped work types for the rest of this pass."""
+    allowed = state.allowed
+    if _port_refused(disposition, error_code):
+        if item.work_type != "rebuild_projection":
+            allowed = allowed - {item.work_type}
+        if item.work_type in {"consolidate", "rebuild_projection", "evaluate_candidate"}:
+            allowed = allowed - {"consolidate", "evaluate_candidate"}
+        state.paused.extend(_paused_types(item.work_type, error_code, has_evaluator=has_evaluator))
+    if "evaluate_candidate" in allowed and state.claimed_types["evaluate_candidate"] >= state.candidate_ceiling:
+        if state.candidate_ceiling < state.config.max_items and not _other_work_ready(
+            storage, clock, context, state.started, state.budget, allowed - {"evaluate_candidate"}
+        ):
+            state.candidate_ceiling = state.config.max_items
+        else:
+            allowed = allowed - {"evaluate_candidate"}
+    return allowed
 
 
 def drain_worker(
@@ -700,172 +868,100 @@ def drain_worker(
     recovered, sweep = _recover_failed_work(
         storage, clock, context, config, allowed, started, budget, entity_model=consolidation
     )
-    processors = {
+    consolidation_paused = "consolidate" not in allowed
+    consolidation_rate_limited = False
+    has_judge = callable(getattr(consolidation, "judge", None))
+    skipped_projections = frozenset(
+        name
+        for name, enabled in (("summary", config.summary_capable), ("reflection", config.reflection_capable))
+        if not enabled or not has_judge or consolidation_paused
+    ) | (frozenset({"entity"}) if consolidation_paused and consolidation is not None else frozenset())
+    processors: dict[str, Any] = {
         "embed": partial(process_embed, embed=embed),
         "evaluate_candidate": partial(process_candidate_evaluation, evaluator=candidate),
-        "rebuild_projection": partial(
-            process_rebuild_projection,
-            model=consolidation if "consolidate" in allowed else None,
-            config=config,
-        ),
         "purge": partial(process_purge, purge=purge),
     }
-    receipts: list[WorkerItemReceipt] = []
-    dispositions: Counter[str] = Counter()
-    claimed_types: Counter[str] = Counter()
-    # Every optional port is one bounded model or embedding request.  Its work
-    # is claimed only while the pass still covers that request and the margin
-    # to record the verdict; purge and rebuild_projection are local work and
-    # may use the tail of the pass.
     reserves = _request_reserves(config, ports)
-    paused: list[str] = []
-    candidate_ceiling = min(config.candidate_batch_limit, config.max_items)
-    while len(receipts) < config.max_items and budget_left(started, clock, budget) > 0:
+    state = _DrainState(
+        config=config,
+        started=started,
+        budget=budget,
+        allowed=allowed,
+        candidate_ceiling=min(config.candidate_batch_limit, config.max_items),
+        receipts=[],
+        dispositions=Counter(),
+        claimed_types=Counter(),
+        paused=[],
+        skip_projections=skipped_projections,
+    )
+    while len(state.receipts) < config.max_items and budget_left(started, clock, budget) > 0:
         left = budget_left(started, clock, budget)
         allowed = allowed - {work_type for work_type, reserve in reserves.items() if left < reserve}
-        # Every second claim prefers fresh conversation over the backlog.  The
-        # first claim of a pass stays FIFO, so the lane holds at most half of
-        # any pass, a one-claim pass included, and the oldest work keeps moving
-        # however busy the chat is.  A default runtime pass (120 s, 45 s
-        # requests) fits two model requests, so each such pass reaches the lane.
-        group, lease_started = _claim_idle(
-            storage, clock, context, config, allowed, len(receipts) % 2 == 1, started, budget
-        )
+        state.allowed = allowed
+        group, lease_started = _claim_idle(storage, clock, context, state, len(state.receipts) % 2 == 1)
         if not group:
             break
-        item = group[0]
-        prepared_group, published_group, recorded = {}, {}, {}
-        # A valid positive lease keeps a request window even when shorter than the ordinary finalize margin.
-        lease_end = min(
-            budget,
-            lease_started - started + config.lease_seconds,
+        lease_end = min(budget, lease_started - started + config.lease_seconds)
+        processors["consolidate"] = partial(process_consolidate, model=consolidation, ordinary_budget=lease_end)
+        projection_model = (
+            None
+            if consolidation is None
+            else RATE_LIMITED_MODEL
+            if consolidation_rate_limited
+            else PAUSED_MODEL
+            if consolidation_paused
+            else consolidation
         )
-        processors["consolidate"] = partial(
-            process_consolidate,
-            model=consolidation,
-            ordinary_budget=lease_end,
+        processors["rebuild_projection"] = partial(
+            process_rebuild_projection,
+            model=projection_model,
+            config=config,
         )
-        if item.work_type == "embed" and embed is not None:
-            # Embedding is one request per source; asking for the pass's other
-            # ready sources in the same one is the difference between a rebuild
-            # measured in hours and one measured in days.  The extra items are
-            # leased exactly as this one was and are processed right here, so
-            # none is left leased on a pass that ends early.
-            group = _claim_embed_members(
-                storage,
-                clock,
-                context,
-                config,
-                item,
-                remaining_items=config.max_items - len(receipts),
-                started=started,
-                budget=budget,
-            )
-            group, prepared_group, published_group, recorded, stopped = _embed_group(
-                storage,
-                clock,
-                context,
-                group,
-                embed,
-                started,
-                lease_end,
-            )
-            allowed = allowed - ({"embed"} if stopped else set())
-        disposition, error_code = "skipped", None
-        for member in group:
-            if member.work_id not in recorded:
-                continue
-            claimed_types[member.work_type] += 1
-            disposition, error_code, state = recorded[member.work_id]
-            dispositions[disposition] += 1
-            receipts.append(WorkerItemReceipt(member.work_id, member.work_type, disposition, state, error_code))
-            item = member
-        # A member that still has to ask for itself is bounded by the lease it was
-        # claimed with, not only by the pass: asked after the lease ran out, its
-        # vector would be paid for and dropped as stale.
-        rest = [member for member in group if member.work_id not in recorded]
-        for index, member in enumerate(rest):
-            member_budget = lease_end if member.work_type == "rebuild_projection" else budget
-            if member.work_type == "embed":
-                if budget_left(started, clock, lease_end) <= _group_request_floor(budget, config.lease_seconds):
-                    _release_group(storage, clock, context, rest[index:], "lease_ending", started, budget)
-                    if budget_left(started, clock, budget) <= _group_request_floor(budget, config.lease_seconds):
-                        allowed = allowed - {"embed"}
-                    break
-                member_budget = lease_end
-            claimed_types[member.work_type] += 1
-            run = (
-                partial(
-                    process_embed,
-                    embed=embed,
-                    prepared_group=prepared_group,
-                    published_group=published_group,
-                )
-                if member.work_type == "embed"
-                else processors[member.work_type]
-            )
-            outcome = _run_member(storage, clock, context, member, run=run, started=started, budget=member_budget)
-            disposition, error_code, state = outcome
-            dispositions[disposition] += 1
-            receipts.append(
-                WorkerItemReceipt(
-                    member.work_id, member.work_type, disposition, state, error_code, getattr(outcome, "detail", None)
-                )
-            )
-            item = member
-            refused = _port_refused(disposition, error_code) or _rate_limited(error_code)
-            if refused or budget_left(started, clock, budget) <= 0:
-                # The rest of this group was leased for a request that is not
-                # going to be made. Hand it back unspent rather than holding it
-                # until the lease expires.
-                _release_group(storage, clock, context, rest[index + 1 :], error_code, started, budget)
-                break
-        # Standing a work type down for the rest of the pass.  The per-item
-        # backoff still decides when each item returns; this only decides how
-        # many of one type are tried in one pass.
-        if _port_refused(disposition, error_code):
-            # The port refused before any attempt (budget, credentials) and
-            # would refuse the next item the same way.  A long source that
-            # checkpointed a page is deferred too, but without a refusal code:
-            # it is pending again and says nothing about the port.
-            allowed = allowed - {item.work_type}
-            # Reported like a missing port, so the supervisor sleeps the type
-            # instead of starting the next pass at once for the next item:
-            # without an embedding credential, a store would otherwise park one
-            # waiting item every few seconds.
-            paused.extend(_paused_types(item.work_type, error_code))
+        item, disposition, error_code = _run_claimed_group(
+            storage, clock, context, state, group, lease_end=lease_end, processors=processors, embed=embed
+        )
+        allowed = state.allowed
         if _rate_limited(error_code):
-            # A provider that just answered 429 will answer 429 to the next item
-            # too.  Each item backing off on its own is no backoff at all.
-            allowed = allowed - {item.work_type}
-        if "evaluate_candidate" in allowed and claimed_types["evaluate_candidate"] >= candidate_ceiling:
-            # The batch limit is there so a busy candidate queue never holds
-            # captured conversation back.  With nothing else ready there is
-            # nothing to hold back, and standing down anyway would let a
-            # backlog outlive the passes meant to drain it: evaluating eight a
-            # pass while the schedulers queue up to sixteen grows the queue by
-            # eight a pass with no new conversation at all.
-            if candidate_ceiling < config.max_items and not _other_work_ready(
-                storage, clock, context, started, budget, allowed - {"evaluate_candidate"}
-            ):
-                candidate_ceiling = config.max_items
-            else:
-                allowed = allowed - {"evaluate_candidate"}
+            if item.work_type != "rebuild_projection":
+                allowed = allowed - {item.work_type}
+            if item.work_type in {"consolidate", "rebuild_projection", "evaluate_candidate"}:
+                consolidation_paused = True
+                consolidation_rate_limited = True
+                allowed = allowed - {"consolidate", "evaluate_candidate"}
+                state.skip_projections = state.skip_projections | {"summary", "reflection", "entity"}
+            state.allowed = allowed
+        allowed = _update_lane_allowance(
+            storage,
+            clock,
+            context,
+            state,
+            item,
+            disposition,
+            error_code,
+            has_evaluator=candidate is not None,
+        )
+        if "consolidate" in state.paused or (
+            _port_refused(disposition, error_code)
+            and item.work_type in {"consolidate", "rebuild_projection", "evaluate_candidate"}
+        ):
+            consolidation_paused = True
+            state.skip_projections = state.skip_projections | {"summary", "reflection", "entity"}
+        state.allowed = allowed
         if budget_left(started, clock, budget) <= 0:
             break
     return WorkerReceipt(
-        processed=len(receipts),
-        completed=dispositions["completed"],
-        failed=dispositions["failed"],
-        retried=dispositions["retry"],
-        skipped=dispositions["skipped"],
-        stale=dispositions["stale"],
-        obsolete=dispositions["obsolete"],
-        idle=not receipts,
-        items=tuple(receipts),
-        deferred=dispositions["deferred"],
+        processed=len(state.receipts),
+        completed=state.dispositions["completed"],
+        failed=state.dispositions["failed"],
+        retried=state.dispositions["retry"],
+        skipped=state.dispositions["skipped"],
+        stale=state.dispositions["stale"],
+        obsolete=state.dispositions["obsolete"],
+        idle=not state.receipts,
+        items=tuple(state.receipts),
+        deferred=state.dispositions["deferred"],
         recovered=recovered,
-        unavailable_work_types=tuple(dict.fromkeys((*unavailable, *paused))),
+        unavailable_work_types=tuple(dict.fromkeys((*unavailable, *state.paused))),
         settle_swept=sweep == "complete",
         settle_partial=sweep == "partial",
     )

@@ -218,6 +218,8 @@ class SessionBinding:
 
     def _warm_query_if_idle(self) -> None:
         """Start at most one background query warm-up after an idle interval."""
+        if getattr(self._adapter, "_disable_query_warm", False):
+            return
         host_runtime = self._adapter._host_runtime
         if host_runtime is None:
             return

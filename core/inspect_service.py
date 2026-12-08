@@ -5,11 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..contracts import ContractError, TrustedContext
-from . import lineage
+from . import lineage, private
 from .injection_guard import notice
 from .review_policy import REVIEW_REASONS
 from .storage import SQLiteStorage
-from .visibility import ObjectRef, release_objects
+from .visibility import ObjectRef, object_private_blocked, release_objects
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,22 @@ def _resolve(tx, ref, revision):
     raise ContractError("SOURCE_MISSING", "ref")
 
 
+def _held_source_private(tx, intervals, ref: str, revision: int) -> bool:
+    if not intervals:
+        return False
+    if private.source_blocked(intervals, None):
+        return True
+    row = (
+        tx._check()
+        .execute(
+            "SELECT session_id,project_root,extra_json FROM source_events WHERE event_id=? AND source_revision=?",
+            (ref, revision),
+        )
+        .fetchone()
+    )
+    return row is not None and private.source_blocked(intervals, row)
+
+
 def inspect_object(
     storage: SQLiteStorage,
     clock,
@@ -64,10 +80,15 @@ def inspect_object(
         raise ContractError("INPUT_INVALID", "limit")
     with storage.read(context) as tx:
         status = tx.status()
+        intervals = () if owner_authority is not None else private.active_intervals(tx, clock.utc_now())
         held = notice(tx, ref, revision)
         if held is not None:
+            if _held_source_private(tx, intervals, ref, held["revision"]):
+                raise ContractError("SOURCE_MISSING", "ref")
             return InspectedObject("event", ref, held["revision"], held, status.memory_epoch, (held["state"],))
         kind, value = _resolve(tx, ref, revision)
+        if intervals and object_private_blocked(tx, intervals, kind, value):
+            raise ContractError("SOURCE_MISSING", "ref")
         actual_revision = int(value.revision)
         if kind == "claim" and getattr(value, "reason", None) in REVIEW_REASONS and owner_authority is None:
             return InspectedObject(kind, ref, actual_revision, None, status.memory_epoch, ("owner_review_required",))

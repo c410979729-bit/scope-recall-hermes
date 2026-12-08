@@ -32,7 +32,7 @@ from scope_recall.core.storage import SQLiteStorage
 from scope_recall.core.store_upgrade import read_upgrade_state
 from scope_recall.core.truth_connection import connect_truth_database
 from scope_recall.core.writer_lease import TruthWriterBusyError, TruthWriterLease
-from scope_recall.host_registry import ENTRY_HOSTS, INSTALL_HOSTS, LOCAL_STORE_HOSTS
+from scope_recall.host_registry import ENTRY_HOSTS, INSTALL_HOSTS
 
 from .backup import BackupError, sqlite_busy
 from .candidate_flow import summarize as summarize_candidate_flow
@@ -573,11 +573,13 @@ def _tables_not_in_schema(database: Path) -> dict[str, int]:
     import sqlite3
     from contextlib import closing
 
+    from scope_recall.core.truth_connection import connect_readonly_sqlite
+
     with closing(sqlite3.connect(":memory:")) as scratch:
         for statement in STATEMENTS:
             scratch.execute(statement)
         known = {row[0] for row in scratch.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as db:
+    with closing(connect_readonly_sqlite(database, row_factory=None)) as db:
         names = [
             row[0]
             for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -589,7 +591,7 @@ def _tables_not_in_schema(database: Path) -> dict[str, int]:
 
 
 def _add_upgrade_store_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--host", required=True, choices=LOCAL_STORE_HOSTS)
+    parser.add_argument("--host", required=True, choices=ENTRY_HOSTS)
     parser.add_argument("--instance-root", required=True)
     parser.add_argument("--backup-dir", help="snapshot directory; defaults to upgrade-snapshots beside the store")
     parser.add_argument(
@@ -823,12 +825,13 @@ def _candidate_flow(args: argparse.Namespace) -> int:
         raise
     except (CodexConfigError, HermesIdentityError, OSError, ValueError) as exc:
         raise InstallError(f"candidate-flow binding unavailable ({type(exc).__name__})") from exc
+    from scope_recall.core.truth_connection import connect_readonly_sqlite
+
     db_path = data_directory / "memory.sqlite3"
     if not db_path.is_file():
         raise InstallError("store database not found")
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
     try:
-        with closing(sqlite3.connect(uri, uri=True)) as connection:
+        with closing(connect_readonly_sqlite(db_path, row_factory=None)) as connection:
             _emit(summarize_candidate_flow(connection, window_hours=args.hours))
     except (sqlite3.Error, ValueError, OverflowError) as exc:
         raise InstallError(f"candidate-flow failed ({type(exc).__name__})") from exc

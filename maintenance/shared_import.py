@@ -49,7 +49,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
-from urllib.request import pathname2url
 
 from scope_recall.adapters.hermes.shared_entries import read_shared_payload
 from scope_recall.contracts import InstanceBinding, TrustedContext
@@ -61,7 +60,7 @@ from scope_recall.core.schema import SCHEMA_VERSION
 from scope_recall.core.source_records import restart_body_scan_maintenance
 from scope_recall.core.storage import Transaction
 from scope_recall.core.summary_validity import CONVERSATION_SUMMARY_REASONS
-from scope_recall.core.truth_connection import connect_truth_database
+from scope_recall.core.truth_connection import connect_readonly_sqlite, connect_truth_database
 from scope_recall.core.writer_lease import TruthWriterBusyError
 from scope_recall.runtime.running_code import live_records
 from scope_recall.runtime.vector_retention import OMITTED_TOOL_OUTPUT, REPEATED_TOOL_OUTPUT
@@ -167,8 +166,7 @@ def _copy(
 
 
 def _open_source(database: Path, home: str) -> sqlite3.Connection:
-    src = sqlite3.connect(f"file:{pathname2url(str(database))}?mode=ro", uri=True)
-    src.row_factory = sqlite3.Row
+    src = connect_readonly_sqlite(database, row_factory=sqlite3.Row)
     version = src.execute("PRAGMA user_version").fetchone()[0]
     meta = src.execute("SELECT * FROM instance_meta WHERE singleton=1").fetchone()
     if version not in SOURCE_SCHEMAS or meta is None or meta["schema_version"] != version:

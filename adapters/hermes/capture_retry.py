@@ -60,6 +60,36 @@ _RETRY_GIVE_UP_S = HERMES_MEMORY_SECONDS
 _RETRY_EVERY_S = HERMES_REPLAY.delay()
 
 
+class _RetryWake(threading.Event):
+    """Event distinguishing explicit immediate wakes from internal cadence reschedules."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._guard = threading.Lock()
+        self._explicit = False
+
+    def set(self) -> None:
+        with self._guard:
+            self._explicit = True
+            super().set()
+
+    def reschedule(self) -> None:
+        with self._guard:
+            super().set()
+
+    def clear(self) -> None:
+        with self._guard:
+            self._explicit = False
+            super().clear()
+
+    def consume(self) -> bool:
+        with self._guard:
+            explicit = self._explicit
+            self._explicit = False
+            super().clear()
+            return explicit
+
+
 class CaptureRetry:
     """The adapter's retry buffer and the thread that writes it again; one per adapter."""
 
@@ -69,10 +99,10 @@ class CaptureRetry:
         #: The retry thread (``_run``), running while the buffer holds anything; None otherwise.  Started and
         #: cleared under the adapter's ``_lock``.
         self.thread: threading.Thread | None = None
-        #: Set under ``_lock`` while one pass writes the buffer; concurrent passes leave its captures alone.
-        self.retrying = False
-        #: Set by ``shutdown`` to end the retry thread's wait at once.
-        self.wake = threading.Event()
+        #: Active pass count under ``_lock`` so overlapping forced shutdown passes cannot clear a running pass's flag.
+        self._active_passes = 0
+        #: Set by ``shutdown`` or explicit retry requests to wake immediately; ``reschedule()`` shortens sleep only.
+        self.wake: _RetryWake = _RetryWake()
         #: Buffered captures a pass is writing without ``_lock``: a shutdown's pass, which may overlap it, skips them.
         self.in_flight: set[SourceIdentity] = set()
         #: Captures that have a file on disk (``kept_captures``), with the binding it is kept under: taken from disk,
@@ -86,6 +116,14 @@ class CaptureRetry:
         #: What the last capture a pass wrote took: the next is reckoned by it (``fits``), and so is a shutdown's read
         #: of what the inbox holds.
         self.last_took = 0.0
+
+    @property
+    def retrying(self) -> bool:
+        return self._active_passes > 0
+
+    @retrying.setter
+    def retrying(self, value: bool) -> None:
+        self._active_passes = 1 if value else 0
 
     def write_observed(self, *, deadline: float | None = None) -> None:
         """Retry only previously observed DTOs with their original identities.
@@ -143,12 +181,14 @@ class CaptureRetry:
         deadline = pass_deadline if deadline is None else min(deadline, pass_deadline)
         with self._adapter._lock:
             if self.more_on_disk and len(self.captures) < RETRY_CAPACITY:
-                self.load_kept()
-            if time.monotonic() >= deadline or not self.captures or (self.retrying and not force):
+                self.load_kept(wake=False)
+            if time.monotonic() >= deadline or not self.captures or (self._active_passes > 0 and not force):
+                if self._adapter._initialized and self.captures and (self.thread is None or not self.thread.is_alive()):
+                    self.start()
                 return
             identity = self._adapter._require_identity()
             pending_items = tuple(self.captures.items())
-            self.retrying = True
+            self._active_passes += 1
         try:
             began = time.monotonic()
             guard = self._adapter._writer.capture_guard(
@@ -161,7 +201,9 @@ class CaptureRetry:
                 self._pass(identity, pending_items, deadline=deadline, release=release, force=force)
         finally:
             with self._adapter._lock:
-                self.retrying = False
+                self._active_passes = max(0, self._active_passes - 1)
+                if self._adapter._initialized and self.captures and (self.thread is None or not self.thread.is_alive()):
+                    self.start()
         return guard
 
     def _pass(
@@ -352,7 +394,7 @@ class CaptureRetry:
         if binding is not None:
             kept_captures.forget(binding, key)
 
-    def load_kept(self) -> None:
+    def load_kept(self, *, wake: bool = True) -> None:
         """Take into the buffer what this installation keeps on disk (``kept_captures``), as far as it has room: what
         an earlier process could not store, or what this one kept there for want of room.  The caller holds
         ``_lock``."""
@@ -371,19 +413,29 @@ class CaptureRetry:
             self.disk_retry_at = None
         room = RETRY_CAPACITY - len(self.captures)
         loaded, self.more_on_disk = kept_captures.load(
-            identity.binding, skip=set(self.captures) | self.given_up, room=room
+            identity.binding,
+            skip=set(self.captures) | self.given_up,
+            room=room,
+            entry_id=identity.entry_id,
         )
         for key, capture in loaded:
             self.captures[key] = capture
             self.on_disk[key] = identity.binding
         if loaded:
             _log.info("scope-recall: %d kept capture(s) read from disk, to be written", len(loaded))
-            self.start()
-            self.wake.set()
+            if wake:
+                self.start()
+                self.wake.set()
 
     def start(self) -> None:
-        """Start the retry thread when none runs; the caller holds ``_lock``."""
-        if self.thread is not None:
+        """Start the retry thread when none runs; wake a sleeping thread to shorten disk cooldown."""
+        if self.thread is not None and self.thread.is_alive():
+            if self.captures:
+                reschedule = getattr(self.wake, "reschedule", None)
+                if callable(reschedule):
+                    reschedule()
+                else:
+                    self.wake.set()
             return
         self.wake.clear()
         thread = threading.Thread(target=self._run, name="scope-recall-capture-retry", daemon=True)
@@ -394,12 +446,22 @@ class CaptureRetry:
         """Write the buffer again every ``_RETRY_EVERY_S``, off any hook's time, until it is empty or the adapter is
         shut down: Hermes runs no ``sync_turn`` after a turn it injected, interrupted or got no reply for."""
         while True:
-            if self.wake.wait(_RETRY_EVERY_S):
-                self.wake.clear()
+            with self._adapter._lock:
+                if not self.captures and self.disk_retry_at is not None:
+                    wait_seconds = max(0.1, self.disk_retry_at - time.monotonic())
+                else:
+                    wait_seconds = _RETRY_EVERY_S
+            if self.wake.wait(wait_seconds):
+                consume = getattr(self.wake, "consume", None)
+                explicit = bool(consume()) if callable(consume) else (self.wake.clear(), True)[1]
+                if not explicit:
+                    with self._adapter._lock:
+                        if self._adapter._initialized and self.captures:
+                            continue
             with self._adapter._lock:
                 disk_due = self.disk_retry_at is not None and time.monotonic() >= self.disk_retry_at
                 if self._adapter._initialized and (self.more_on_disk or disk_due) and not self.captures:
-                    self.load_kept()
+                    self.load_kept(wake=False)
                 if not self._adapter._initialized or not (self.captures or self.given_up):
                     self.thread = None
                     return

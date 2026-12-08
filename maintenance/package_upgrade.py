@@ -18,8 +18,10 @@ import sys
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from scope_recall.core.file_lock import advisory_file_lock
+from scope_recall.core.retained_artifacts import extended_path, is_link_reparse
 
 from .backup import atomic_json as _write_receipt
 from .backup import safe_path, sha256
@@ -81,7 +83,7 @@ def _external_uv(value: str | Path) -> Path:
     """
     path = Path(value).expanduser()
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+    if not stat.S_ISREG(info.st_mode) or is_link_reparse(info):
         raise PackageUpgradeError("uv_must_be_external_executable")
     return safe_path(path.resolve(strict=True), must_exist=True, error_type=PackageUpgradeError)
 
@@ -149,6 +151,38 @@ def _delete_access(paths):
             close(handle)
 
 
+def _read_wheel_target_version(wheel: Path) -> str:
+    """Validate that a local wheel is hermes-scope-recall and return its version string."""
+    with zipfile.ZipFile(wheel) as archive:
+        names = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
+        if len(names) != 1:
+            raise PackageUpgradeError("wheel_distribution_ambiguous")
+        from email.parser import BytesParser
+
+        metadata = BytesParser().parsebytes(archive.read(names[0]))
+        if metadata["Name"] != "hermes-scope-recall" or not metadata["Version"]:
+            raise PackageUpgradeError("wrong_wheel_distribution")
+        return metadata["Version"]
+
+
+def _backup_installed_files(files: list[Path], prefix: Path, backup: Path) -> list[dict[str, str]]:
+    """Copy and hash-verify every installed package file into ``backup/files``."""
+    backup.mkdir(parents=True, exist_ok=False)
+    records = []
+    for path in files:
+        relative = path.relative_to(prefix)
+        destination = backup / "files" / relative
+        io_src = extended_path(path)
+        io_dst = extended_path(destination)
+        io_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(io_src, io_dst)
+        digest = sha256(io_src)
+        if sha256(io_dst) != digest:
+            raise PackageUpgradeError("backup_verification_failed")
+        records.append(dict(path=relative.as_posix(), sha256=digest))
+    return records
+
+
 def replace_package(python, wheel, backup, *, source_quiesced=False, uv=None) -> dict:
     """Replace one installed distribution, leaving host activation to the agent.
 
@@ -176,16 +210,7 @@ def replace_package(python, wheel, backup, *, source_quiesced=False, uv=None) ->
     helper = uv
     if not helper:
         raise PackageUpgradeError("uv_required_no_pip_bootstrap")
-    with zipfile.ZipFile(wheel) as archive:
-        names = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
-        if len(names) != 1:
-            raise PackageUpgradeError("wheel_distribution_ambiguous")
-        from email.parser import BytesParser
-
-        metadata = BytesParser().parsebytes(archive.read(names[0]))
-        if metadata["Name"] != "hermes-scope-recall" or not metadata["Version"]:
-            raise PackageUpgradeError("wrong_wheel_distribution")
-        target_version = metadata["Version"]
+    target_version = _read_wheel_target_version(wheel)
     helper = _external_uv(helper)
     current = _installed(python)
     prefix = safe_path(current["prefix"], must_exist=True, error_type=PackageUpgradeError)
@@ -206,18 +231,8 @@ def replace_package(python, wheel, backup, *, source_quiesced=False, uv=None) ->
             pass
         # Close DELETE probes before Python file reads (which do not share
         # DELETE). Hosts/restarters must remain stopped across this boundary.
-        backup.mkdir(parents=True, exist_ok=False)
-        records = []
-        for path in files:
-            relative = path.relative_to(prefix)
-            destination = backup / "files" / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, destination)
-            digest = sha256(path)
-            if sha256(destination) != digest:
-                raise PackageUpgradeError("backup_verification_failed")
-            records.append(dict(path=relative.as_posix(), sha256=digest))
-        value = dict(
+        records = _backup_installed_files(files, prefix, backup)
+        value: dict[str, Any] = dict(
             state="backed_up",
             previous_version=current["version"],
             target_version=target_version,
@@ -252,6 +267,7 @@ def replace_package(python, wheel, backup, *, source_quiesced=False, uv=None) ->
                 ],
                 capture_output=True,
                 timeout=180,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             value["installer_exit"] = done.returncode
             if done.returncode:

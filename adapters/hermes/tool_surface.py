@@ -283,9 +283,12 @@ def _interpret_resident_answer(
     if last_reason in {"deadline_exceeded", "recall_exception", "recall_incomplete", "no_audience"}:
         return None
     host_runtime = getattr(adapter, "_host_runtime", None)
-    has_vectors = bool(getattr(host_runtime, "configured", False)) and (
-        getattr(getattr(host_runtime, "runtime", None), "vector", None) is not None
-    )
+    runtime_obj = getattr(host_runtime, "runtime", None)
+    if runtime_obj is not None and hasattr(runtime_obj, "query_vectors_available"):
+        vectors_enabled = bool(runtime_obj.query_vectors_available)
+    else:
+        vectors_enabled = getattr(getattr(runtime_obj, "config", None), "vector", None) is not None
+    has_vectors = bool(getattr(host_runtime, "configured", False)) and vectors_enabled
     if (
         fields.get("recall_vectors") is not True
         and has_vectors

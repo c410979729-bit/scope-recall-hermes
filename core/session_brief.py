@@ -93,8 +93,30 @@ def _brief_window(conn, kind, select, order, params, *, prepared):
     return _brief_items(kind, rows)
 
 
-def _manifest_items(conn, scope_ids, now, context=None):
-    """Select scope-wide cache inputs or bounded project windows over prepared scopes."""
+def _brief_window_by_scope(conn, kind, select, order, params) -> dict[str, list[dict]]:
+    """Rank uncached manifest candidates across multiple scopes in one partitioned query."""
+    limit = _BRIEF_LIMITS[kind]
+    rank = ",r.importance,r.pinned" if kind != "task" else ""
+    rows = conn.execute(
+        f"""WITH ranked AS (
+            SELECT candidates.*,row_number() OVER (PARTITION BY scope_id ORDER BY {order}) AS position
+            FROM ({select}) candidates
+        )
+        SELECT r.scope_id,r.ref,r.revision,r.stamp{rank}
+        FROM ranked r WHERE r.position<=?
+        ORDER BY r.scope_id,r.position""",
+        (*params, limit),
+    )
+    grouped: dict[str, list[dict]] = {}
+    for scope_id, ref, revision, stamp, *item_rank in rows:
+        grouped.setdefault(scope_id, []).append(
+            {"kind": kind, "ref": ref, "revision": revision, "time": stamp, "rank": item_rank}
+        )
+    return grouped
+
+
+def _manifest_window_specs(scope_ids, now, context=None):
+    """Build per-kind candidate window queries shared by single-scope and batch manifest reads."""
     scopes = "SELECT value FROM json_each(?)"
     prepared = context is not None
     if prepared:
@@ -102,17 +124,6 @@ def _manifest_items(conn, scope_ids, now, context=None):
     scopes_json = json.dumps(scope_ids)
     task_where, task_params = ("1", ()) if context is None else task_project_filter(context)
     claim_where, claim_params = ("1", ()) if context is None else claim_project_filter(context)
-    tasks = _brief_window(
-        conn,
-        "task",
-        "SELECT e.scope_id,e.episode_id AS ref,e.current_revision AS revision,v.recorded_at AS stamp FROM episodes e "
-        "JOIN episode_versions v ON v.episode_id=e.episode_id AND v.revision=e.current_revision "
-        f"WHERE e.scope_id IN ({scopes}) AND e.anchor_kind='task' AND e.read_blocked=0 AND e.suppressed=0 "
-        f"AND v.state IN ('open','interrupted') AND v.resume_json IS NOT NULL AND {task_where}",
-        "stamp DESC,ref",
-        (scopes_json, *task_params),
-        prepared=prepared,
-    )
     claim_select = (
         "SELECT c.scope_id,c.claim_id AS ref,c.current_revision AS revision,"
         "coalesce(v.valid_from,v.recorded_from) AS stamp,c.importance,c.pinned FROM claims c"
@@ -123,39 +134,71 @@ def _manifest_items(conn, scope_ids, now, context=None):
     )
     cutoff = (datetime.fromisoformat(utc_timestamp(now)) - timedelta(days=14)).isoformat()
     unconditional = "(c.pinned=1 OR coalesce(json_array_length(v.payload_json,'$.conditions'),0)=0)"
-    decisions = _brief_window(
-        conn,
-        "decision",
-        f"{claim_select}{claim_heads} AND c.kind='decision' AND (c.importance>=4 OR c.pinned=1) "
-        f"AND {unconditional} AND stamp>=? AND {claim_where}",
-        _CLAIM_ORDER,
-        (scopes_json, cutoff, *claim_params),
-        prepared=prepared,
-    )
     owner = profile_owner(context) if prepared else None
     preference_where, preference_params = ("1", ()) if context is None else profile_subject_filter(context)
     preference_heads = claim_heads.replace(scopes, "SELECT value FROM json_each(?)") if owner else claim_heads
-    preferences = _brief_window(
-        conn,
-        "preference",
-        f"{claim_select} INDEXED BY claim_profile_heads {preference_heads} "
-        f"AND c.kind IN ('preference','constraint') AND ((c.subject=? AND (v.valid_from IS NULL OR v.valid_from<=?) "
-        f"AND (v.valid_to IS NULL OR v.valid_to>?)) OR (c.subject IS NOT ? AND (c.importance>=4 OR c.pinned=1))) "
-        f"AND {unconditional} AND {preference_where}",
-        _CLAIM_ORDER,
-        (scopes_json, owner, now, now, owner, *preference_params),
-        prepared=prepared,
+    specs = (
+        (
+            "task",
+            "SELECT e.scope_id,e.episode_id AS ref,e.current_revision AS revision,v.recorded_at AS stamp "
+            "FROM episodes e "
+            "JOIN episode_versions v ON v.episode_id=e.episode_id AND v.revision=e.current_revision "
+            f"WHERE e.scope_id IN ({scopes}) AND e.anchor_kind='task' AND e.read_blocked=0 AND e.suppressed=0 "
+            f"AND v.state IN ('open','interrupted') AND v.resume_json IS NOT NULL AND {task_where}",
+            "stamp DESC,ref",
+            (scopes_json, *task_params),
+        ),
+        (
+            "decision",
+            f"{claim_select}{claim_heads} AND c.kind='decision' AND (c.importance>=4 OR c.pinned=1) "
+            f"AND {unconditional} AND stamp>=? AND {claim_where}",
+            _CLAIM_ORDER,
+            (scopes_json, cutoff, *claim_params),
+        ),
+        (
+            "preference",
+            f"{claim_select} INDEXED BY claim_profile_heads {preference_heads} "
+            f"AND c.kind IN ('preference','constraint') "
+            f"AND ((c.subject=? AND (v.valid_from IS NULL OR julianday(v.valid_from)<=julianday(?)) "
+            f"AND (v.valid_to IS NULL OR julianday(v.valid_to)>julianday(?))) "
+            f"OR (c.subject IS NOT ? AND (c.importance>=4 OR c.pinned=1))) "
+            f"AND {unconditional} AND {preference_where}",
+            _CLAIM_ORDER,
+            (scopes_json, owner, now, now, owner, *preference_params),
+        ),
     )
-    return [*tasks, *decisions, *preferences]
+    return specs, prepared
 
 
-def _scope_manifest(conn, scope_id: str, now: str) -> tuple[str, str]:
-    """Compute ``(signature, encoded_items)`` for one scope without mutating storage."""
-    items = _manifest_items(conn, (scope_id,), now)
+def _manifest_items(conn, scope_ids, now, context=None):
+    """Select scope-wide cache inputs or bounded project windows over prepared scopes."""
+    specs, prepared = _manifest_window_specs(scope_ids, now, context)
+    items: list[dict] = []
+    for kind, select, order, params in specs:
+        items.extend(_brief_window(conn, kind, select, order, params, prepared=prepared))
+    return items
+
+
+def _manifest_items_by_scope(conn, scope_ids, now) -> dict[str, list[dict]]:
+    """Select uncached manifest items for many scopes in three partitioned queries."""
+    specs, _prepared = _manifest_window_specs(scope_ids, now)
+    grouped: dict[str, list[dict]] = {}
+    for kind, select, order, params in specs:
+        for scope_id, items in _brief_window_by_scope(conn, kind, select, order, params).items():
+            grouped.setdefault(scope_id, []).extend(items)
+    return grouped
+
+
+def _manifest_signature(conn, items: list[dict]) -> tuple[str, str]:
     encoded = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     dependencies = json.dumps(_dependencies(conn, items), ensure_ascii=False, separators=(",", ":"))
     signature = hashlib.sha256((encoded + dependencies).encode("utf-8")).hexdigest()
     return signature, encoded
+
+
+def _scope_manifest(conn, scope_id: str, now: str) -> tuple[str, str]:
+    """Compute ``(signature, encoded_items)`` for one scope without mutating storage."""
+    return _manifest_signature(conn, _manifest_items(conn, (scope_id,), now))
 
 
 def dirty_scopes(tx, scope_ids: list[str] | tuple[str, ...], now: str) -> tuple[str, ...]:
@@ -179,13 +222,12 @@ def dirty_scopes(tx, scope_ids: list[str] | tuple[str, ...], now: str) -> tuple[
             (scopes_json,),
         ).fetchall()
     )
+    check_scopes = list(dict.fromkeys(scope_id for scope_id in scope_ids if scope_id not in expired))
+    by_scope = _manifest_items_by_scope(conn, check_scopes, now) if check_scopes else {}
+    signatures = {scope_id: _manifest_signature(conn, by_scope.get(scope_id, []))[0] for scope_id in check_scopes}
     dirty: list[str] = []
     for scope_id in scope_ids:
-        if scope_id in expired:
-            dirty.append(scope_id)
-            continue
-        signature, _encoded = _scope_manifest(conn, scope_id, now)
-        if existing.get(scope_id) != signature:
+        if scope_id in expired or existing.get(scope_id) != signatures.get(scope_id):
             dirty.append(scope_id)
     return tuple(dirty)
 
@@ -909,7 +951,7 @@ def confirm(storage, clock, context, brief: dict, *, entry_fence, remaining_seco
     left = None if remaining_seconds is None else remaining_seconds - (clock.monotonic() - started)
     if left is not None and left <= 0:
         return "brief_safety_unconfirmed"
-    wait = min(0.03, left) if left is not None else 0.03
+    wait = min(0.12, max(0.05, left * 0.2), left) if left is not None else 0.12
     entered = validated = False
     try:
         with storage.write(context, remaining_seconds=wait) as tx:

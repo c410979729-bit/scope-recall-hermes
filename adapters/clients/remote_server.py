@@ -25,9 +25,9 @@ if __name__ == "__main__":
     configure_numeric_threads()
 
 import argparse
-import atexit
 import hashlib
 import hmac
+import inspect
 import ipaddress
 import json
 import logging
@@ -36,17 +36,18 @@ import os
 import re
 import threading
 import time
+import weakref
 import zlib
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from pathlib import Path
 from typing import Any
 
 from ..._version import __version__
 from ...contracts import ContractError, utc_timestamp
+from ...core.backup_primitives import atomic_write
 from ...core.private import calibrated_event_time, parse_recording_command
 from ...core.retrieval import NativeContextBoundary
 from ...host_registry import HOSTS, REMOTE_HOSTS, REMOTE_SPOOL_HOSTS
@@ -222,9 +223,7 @@ def write_server_config(
         body["owner_attested"] = True
     if roots:
         body["project_roots"] = list(roots)
-    pending = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
-    pending.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
-    os.replace(pending, path)
+    atomic_write(path, (json.dumps(body, indent=2) + "\n").encode("utf-8"))
     return path
 
 
@@ -477,7 +476,12 @@ def private_check(config: RemoteServerConfig, body: dict[str, Any]) -> dict[str,
         raise RemoteServerError("private check needs a session_id")
     if not isinstance(times, list) or len(times) > 64:
         raise RemoteServerError("private check times must be a bounded list")
-    client = load_shared_client(config.home, config.host, owner_attested=bool(getattr(config, "owner_attested", False)))
+    client = load_shared_client(
+        config.home,
+        config.host,
+        owner_attested=bool(getattr(config, "owner_attested", False)),
+        require_capture=False,
+    )
     audience = resolve_runtime_audience(client, project)
     resolved_project, project_identity = resolve_remote_project(
         project,
@@ -619,6 +623,14 @@ def handle_request(
     else:
         body, refused, private_rules = _checked_body(config, {**body, "payload": payload})
     payload = body["payload"]
+    if refused == "defer":
+        return dict(
+            result={"private_rules": private_rules} if config.host == "dsh" else {},
+            through=None,
+            retry=True,
+            reason="private_mode",
+            private_rules=private_rules,
+        )
     if refused:
         record = RecordLines.from_dsh(payload) if config.host == "dsh" else record_from_wire(body.get("record"))
         return dict(
@@ -736,12 +748,14 @@ def _checked_body(config, body):
         state["private_rules"] = answer.get("private_rules", False)
     state["event_decisions"] = decisions
     state["full_event_decisions"] = full_decisions
-    filtered, state = eligible_body(body, state, config.host)
+    event_name = body["payload"].get("hook_event_name")
+    historical = body.get("fresh_observation") is not True
+    filtered, state = eligible_body(body, state, config.host, historical=historical)
+    if state.get("mode") == "full" and not (state["capture_blocked"] or state["recall_blocked"]):
+        return filtered, "defer", state["private_rules"]
     if HOSTS[config.host].remote_hook_wire == "antigravity":
-        return filtered, _private_drop(state, body["payload"].get("hook_event_name")), state["private_rules"]
-    refused = state["recall_blocked"] or (
-        state["capture_blocked"] and body["payload"].get("hook_event_name") != "UserPromptSubmit"
-    )
+        return filtered, _private_drop(state, event_name), state["private_rules"]
+    refused = state["recall_blocked"] or (state["capture_blocked"] and event_name != "UserPromptSubmit")
     return filtered, refused, state["private_rules"]
 
 
@@ -763,18 +777,75 @@ def _hook_body(config: RemoteServerConfig, encoding: str | None, raw: bytes) -> 
     return json.loads(raw.decode("utf-8"))
 
 
-def _kept_recaller(config: RemoteServerConfig) -> KeptRecaller:
+def _kept_recaller(config: RemoteServerConfig, *, env_reloader: _EnvReloader | None = None) -> KeptRecaller:
     def build_kept() -> CodexHookHandler:
         return CodexHookHandler.from_home(str(config.home), config.host, remote_paths=True)
 
+    watched = [config.home / "scope-recall" / RUNTIME_CONFIG_FILENAME, config_path(config.home)]
     return KeptRecaller(
         build_kept,
-        stamp=lambda: file_stamp(
-            config.home / "scope-recall" / RUNTIME_CONFIG_FILENAME,
-            config_path(config.home),
-            *entry_files(config.home),
+        stamp=lambda: (
+            file_stamp(*watched, *entry_files(config.home)),
+            env_reloader.version if env_reloader is not None else 0,
         ),
     )
+
+
+class _EnvReloader:
+    """Reload allowed credentials from ``--env-file`` when the env or runtime config changes on disk."""
+
+    def __init__(self, runtime_path: Path, env_file: Path | None) -> None:
+        self._runtime_path = runtime_path
+        self._env_file = env_file
+        self._lock = threading.Lock()
+        self._seen: tuple | None = None
+        self._loaded: dict[str, str] = {}
+        self._version = 0
+        if env_file is not None:
+            self.refresh()
+
+    @property
+    def version(self) -> int:
+        return self._version
+
+    def refresh(self) -> None:
+        if self._env_file is None:
+            return
+        with self._lock:
+            stamp = file_stamp(self._env_file, self._runtime_path)
+            if stamp == self._seen:
+                return
+            try:
+                loaded = dict(host_process_credential_environment(self._runtime_path, self._env_file))
+            except Exception as exc:  # noqa: BLE001 - keep prior loaded credentials if file is mid-save
+                _log.warning("env_file reload failed (%s); keeping prior credentials", type(exc).__name__)
+                return
+            self._seen = stamp
+            for name in set(self._loaded) - set(loaded):
+                os.environ.pop(name, None)
+            os.environ.update(loaded)
+            self._loaded = loaded
+            self._version += 1
+
+
+def _build_remote_mcp_server(client: SharedClientConfig) -> Any:
+    """Create the remote MCP facade with a subject resolver that tracks hot-reloaded bindings."""
+    from .mcp_server import build_server
+
+    mcp_server = build_server(client, workspace=None, remote=True)
+
+    def _live_remote_subjects(principal_ref: str | None) -> tuple[str, ...]:
+        live_cfg = mcp_server.config
+        assert isinstance(live_cfg, SharedClientConfig)
+        return owner_subjects(
+            live_cfg.to_binding(),
+            live_cfg.entry_id,
+            principal_ref,
+            current=capture_owner_principal(live_cfg).to_payload(),
+        )
+
+    mcp_server.context = replace(mcp_server.context, subject_resolver=_live_remote_subjects)
+    return mcp_server
 
 
 def build_app(
@@ -784,6 +855,7 @@ def build_app(
     hook_handler=None,
     private_handler=None,
     tools_server=None,
+    env_file: Path | None = None,
 ):
     """The entry's MCP tools at ``/mcp``, its hook at ``/hook``, both behind the token."""
     from mcp.server.transport_security import TransportSecuritySettings
@@ -792,26 +864,23 @@ def build_app(
     from starlette.responses import JSONResponse
     from starlette.routing import Route
 
-    from .mcp_server import build_server
-
     client = load_server_entry(config.home, config.host, owner_attested=bool(getattr(config, "owner_attested", False)))
     host_name = f"[{config.listen}]" if ":" in config.listen else config.listen
+    env_reloader = _EnvReloader(config.home / "scope-recall" / RUNTIME_CONFIG_FILENAME, env_file)
+    owned_resources: list[Any] = []
     if tools_server is None:
         assert isinstance(client, SharedClientConfig)
-        mcp_server = build_server(client, workspace=None)
-        mcp_server.context = replace(
-            mcp_server.context,
-            subject_resolver=partial(
-                owner_subjects,
-                client.to_binding(),
-                client.entry_id,
-                current=capture_owner_principal(client).to_payload(),
-            ),
-        )
+        mcp_server = _build_remote_mcp_server(client)
+        owned_resources.append(mcp_server)
         tools_server = mcp_server.server
-    kept = _kept_recaller(config)
-    atexit.register(kept.close)
-    if warm and HOSTS[config.host].integration == "hook":
+    kept = _kept_recaller(config, env_reloader=env_reloader)
+    owned_resources.append(kept)
+    if (
+        warm
+        and HOSTS[config.host].integration == "hook"
+        and isinstance(client, SharedClientConfig)
+        and client.audience.capture_scope_id is not None
+    ):
         kept.warm()
     app = tools_server.streamable_http_app(
         streamable_http_path="/mcp",
@@ -920,7 +989,9 @@ def build_app(
     app.router.routes.append(Route("/hook", hook, methods=["POST"]))
     app.router.routes.append(Route("/private/check", private_state, methods=["POST"]))
     app.router.routes.append(Route("/health", health, methods=["GET"]))
-    return _TokenGate(app, config.token_sha256)
+    gate = _TokenGate(app, config.token_sha256, env_reloader=env_reloader)
+    gate._finalizers = tuple(weakref.finalize(gate, resource.close) for resource in owned_resources)
+    return gate
 
 
 #: How much of a refused request is read before the 401 goes out.
@@ -941,13 +1012,25 @@ async def _drain(receive) -> None:
 
 
 class _TokenGate:
-    """Every HTTP request carries the entry's token or gets 401; lifespan events pass."""
+    """Every HTTP request carries the entry's token or gets 401; lifespan events pass and close owned resources."""
 
-    def __init__(self, app, token_sha256: str) -> None:
+    def __init__(self, app, token_sha256: str, *, env_reloader: _EnvReloader | None = None) -> None:
         self.app = app
         self.token_sha256 = token_sha256
+        self.env_reloader = env_reloader
+        self._finalizers: tuple[weakref.finalize, ...] = ()
+
+    def close(self) -> None:
+        for finalizer in self._finalizers:
+            finalizer()
 
     async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "lifespan":
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                self.close()
+            return
         if scope["type"] == "http":
             headers = dict(scope.get("headers") or ())
             if not token_matches(headers.get(b"authorization"), self.token_sha256):
@@ -958,6 +1041,8 @@ class _TokenGate:
                 await _drain(receive)
                 await JSONResponse({"error": "unauthorized"}, status_code=401)(scope, receive, send)
                 return
+            if self.env_reloader is not None:
+                self.env_reloader.refresh()
         await self.app(scope, receive, send)
 
 
@@ -987,8 +1072,10 @@ def serve(config: RemoteServerConfig, *, env_file: Path | None = None, app_facto
         "serving the %s entry at %s on %s:%d (%s)", config.host, config.home, config.listen, config.port, __version__
     )
     # log_config=None keeps uvicorn's own errors in the file above instead of a console there is none of.
+    accepts_env_file = "env_file" in inspect.signature(app_factory).parameters
+    app = app_factory(config, warm=True, env_file=env_file) if accepts_env_file else app_factory(config, warm=True)
     uvicorn.run(
-        app_factory(config, warm=True),
+        app,
         host=config.listen,
         port=config.port,
         log_level="warning",

@@ -10,13 +10,14 @@ from typing import BinaryIO
 
 from .delete_storage import canonical
 from .deletion_mirror_validation import decode_mirror_record
+from .retained_artifacts import is_link_reparse
 
 
 def validate_mutable_file(stream: BinaryIO) -> None:
     """Bind mutation to an opened regular file with exactly one filesystem name."""
     opened = os.fstat(stream.fileno())
     current = os.lstat(stream.name)
-    if not stat.S_ISREG(current.st_mode) or getattr(current, "st_file_attributes", 0) & 0x400:
+    if not stat.S_ISREG(current.st_mode) or is_link_reparse(current):
         raise ValueError("mutable mirror files cannot use links or reparse points")
     if opened.st_nlink != 1 or current.st_nlink != 1:
         raise ValueError("mutable mirror files cannot have multiple hard links")

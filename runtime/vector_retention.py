@@ -27,6 +27,7 @@ BATCH_LIMIT = 2000
 #: With no backlog a pass runs this often.  The candidate scan reads the source
 #: table once (0.2 s for 170,000 sources), so hourly costs nothing noticeable.
 PASS_INTERVAL = timedelta(hours=1)
+FAILED_RETRY_INTERVAL = timedelta(minutes=5)
 STATE_FILENAME = "retention-state.json"
 STATE_SCHEMA = "scope-recall.vector-retention.v1"
 
@@ -47,7 +48,8 @@ def expire_if_due(
         return None
     moment = now or datetime.now(timezone.utc)
     storage_dir = Path(vector.storage_dir)
-    if not pass_due(read_state(storage_dir), days, now=moment):
+    prior_state = read_state(storage_dir)
+    if not pass_due(prior_state, days, now=moment):
         return None
     cutoff = (moment - timedelta(days=days)).isoformat()
     started = time.monotonic()
@@ -63,7 +65,12 @@ def expire_if_due(
             remaining_seconds=available_seconds,
         )
     except Exception as exc:  # noqa: BLE001 - see docstring; upkeep never fails a drain.
-        receipt.update(outcome="failed", error=type(exc).__name__, expired=0, backlog=False)
+        receipt.update(
+            outcome="failed",
+            error=type(exc).__name__,
+            expired=0,
+            backlog=bool(prior_state.get("backlog")),
+        )
     else:
         expired = sum(by_reason.values())
         receipt.update(
@@ -78,12 +85,23 @@ def expire_if_due(
     return receipt
 
 
-def pass_due(state: dict[str, Any], days: int, *, now: datetime) -> bool:
-    """A pass is due at once after a backlog or a changed window, else hourly."""
-    if state.get("retention_days") != days or state.get("backlog"):
-        return True
+def next_due_at(state: dict[str, Any], days: int, *, now: datetime) -> datetime:
+    """Next retention pass time: immediately on backlog or changed window, 5 min after failure, else hourly."""
+    if state.get("retention_days") != days:
+        return now
     last = parse_time(state.get("finished_at"))
-    return last is None or now - last >= PASS_INTERVAL
+    if last is None:
+        return now
+    if state.get("outcome") == "failed":
+        return max(now, last + FAILED_RETRY_INTERVAL)
+    if state.get("backlog"):
+        return now
+    return max(now, last + PASS_INTERVAL)
+
+
+def pass_due(state: dict[str, Any], days: int, *, now: datetime) -> bool:
+    """A pass is due at once after a backlog or a changed window, after short backoff on failure, else hourly."""
+    return next_due_at(state, days, now=now) <= now
 
 
 #: A tool output the capture filter withheld, in this release's form and the
@@ -91,10 +109,13 @@ def pass_due(state: dict[str, Any], days: int, *, now: datetime) -> bool:
 #: Both conditions are read against ``source_events e``; ``maintenance/shared_import.py``
 #: uses them too, so an import never queues an embedding this pass would expire at once.
 OMITTED_TOOL_OUTPUT = WITHHELD_TOOL_OUTPUT_SQL
-#: An earlier, still readable tool output in the same scope with the same content.
+#: An earlier, still readable and non-expired tool output in the same scope with the same content.
 REPEATED_TOOL_OUTPUT = """EXISTS (SELECT 1 FROM source_events f WHERE f.scope_id=e.scope_id AND f.role='tool'
     AND f.content_sha256=e.content_sha256 AND f.read_blocked=0
     AND COALESCE(json_extract(f.extra_json,'$._scope_recall_admission.disposition'),'')!='source_only'
+    AND NOT EXISTS (
+        SELECT 1 FROM expired_vectors x WHERE x.source_ref=f.event_id AND x.source_revision=f.source_revision
+    )
     AND (f.persisted_at<e.persisted_at OR (f.persisted_at=e.persisted_at AND f.event_id<e.event_id)))"""
 
 
@@ -127,20 +148,57 @@ def expire_tool_vectors(
     scopes = sorted(context.allowed_scope_ids)
     marks = ",".join("?" for _ in scopes)
     with storage.read(context, remaining_seconds=remaining_seconds) as tx:
+        # Filter already-expired and unembedded rows BEFORE duplicate-hash detection, and precompute the
+        # single earliest non-expired copy per (scope_id, content_sha256) so duplicate tool bursts run in
+        # O(N log N) instead of O(N^2) correlated scans.
         rows = (
             tx._check()
             .execute(
-                f"""SELECT e.event_id,e.source_revision,
-                   CASE WHEN {OMITTED_TOOL_OUTPUT} THEN 'omitted' WHEN e.persisted_at<? THEN 'window' ELSE 'repeat' END AS reason
-            FROM source_events e
-            WHERE e.role='tool' AND e.scope_id IN ({marks})
-              AND (({OMITTED_TOOL_OUTPUT}) OR e.persisted_at<? OR {REPEATED_TOOL_OUTPUT})
-              AND EXISTS (SELECT 1 FROM work_items w WHERE w.work_type='embed' AND w.subject_ref=e.event_id
-                          AND w.subject_revision=e.source_revision AND w.state='done')
-              AND NOT EXISTS (SELECT 1 FROM expired_vectors x WHERE x.source_ref=e.event_id
-                              AND x.source_revision=e.source_revision)
-            ORDER BY e.persisted_at,e.event_id LIMIT ?""",
-                (cutoff, *scopes, cutoff, limit),
+                f"""WITH live_tool AS MATERIALIZED (
+                    SELECT e.event_id,e.source_revision,e.scope_id,e.content_sha256,e.persisted_at,e.content,
+                           e.read_blocked,e.suppressed,e.extra_json,
+                           EXISTS (
+                               SELECT 1 FROM work_items w WHERE w.work_type='embed'
+                                 AND w.subject_ref=e.event_id AND w.subject_revision=e.source_revision
+                                 AND w.state='done'
+                           ) AS embedded
+                    FROM source_events e
+                    WHERE e.role='tool' AND e.scope_id IN ({marks})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM expired_vectors x
+                          WHERE x.source_ref=e.event_id AND x.source_revision=e.source_revision
+                      )
+                ),
+                earliest_live AS MATERIALIZED (
+                    SELECT e.scope_id,e.content_sha256,MIN(e.persisted_at || char(0) || e.event_id) AS first_key
+                    FROM live_tool e
+                    WHERE e.embedded=1
+                      AND e.persisted_at>=?
+                      AND NOT ({OMITTED_TOOL_OUTPUT})
+                      AND e.read_blocked=0
+                      AND e.suppressed=0
+                      AND NOT EXISTS (
+                          SELECT 1 FROM object_blocks b
+                          WHERE b.object_kind='event' AND b.object_ref=e.event_id
+                            AND (b.read_blocked=1 OR b.suppressed=1)
+                      )
+                      AND COALESCE(json_extract(e.extra_json,'$._scope_recall_admission.disposition'),'')!='source_only'
+                    GROUP BY e.scope_id,e.content_sha256
+                )
+                SELECT e.event_id,e.source_revision,
+                   CASE WHEN {OMITTED_TOOL_OUTPUT} THEN 'omitted'
+                        WHEN e.persisted_at<? THEN 'window' ELSE 'repeat' END AS reason
+                FROM live_tool e
+                LEFT JOIN earliest_live el
+                  ON el.scope_id=e.scope_id AND el.content_sha256=e.content_sha256
+                WHERE e.embedded=1
+                  AND (
+                      ({OMITTED_TOOL_OUTPUT})
+                      OR e.persisted_at<?
+                      OR (el.first_key IS NOT NULL AND el.first_key < (e.persisted_at || char(0) || e.event_id))
+                  )
+                ORDER BY e.persisted_at,e.event_id LIMIT ?""",
+                (*scopes, cutoff, cutoff, cutoff, limit),
             )
             .fetchall()
         )

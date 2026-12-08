@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shlex
 import shutil
 import sys
@@ -147,15 +146,29 @@ def plugin_files(config: dict[str, Any], plugin_dir: Path) -> dict[Path, str]:
             plugin_dir / "skills" / "scope-recall-memory" / "SKILL.md": skill,
         }
     cmd = plugin_dir / "hooks" / "scope-recall-hook.cmd"
+    cmd_text = str(cmd.resolve())
+    if any(char in cmd_text for char in '"\r\n\x00%'):
+        raise RemoteClientError(f"Codex Windows hook launcher path contains unsupported characters: {cmd_text!r}")
+    cmd_windows = f'"{cmd_text}"' if any(char in cmd_text for char in " \t&|<>^(),;=") else cmd_text
+    for part in argv:
+        if any(char in part for char in '"\r\n\x00'):
+            raise RemoteClientError(f"Codex Windows hook path contains unsupported characters: {part!r}")
     windows = (
-        "@echo off\r\nchcp 65001 >nul\r\n" + " ".join(f'"{part}"' for part in argv) + "\r\nexit /b %ERRORLEVEL%\r\n"
+        "@echo off\r\nchcp 65001 >nul\r\n"
+        + " ".join('"' + part.replace("%", "%%") + '"' for part in argv)
+        + "\r\nexit /b %ERRORLEVEL%\r\n"
     )
     hooks = {
         "hooks": {
             event: [
                 {
                     "hooks": [
-                        {"type": "command", "command": shlex.join(argv), "commandWindows": str(cmd), "timeout": timeout}
+                        {
+                            "type": "command",
+                            "command": shlex.join(argv),
+                            "commandWindows": cmd_windows,
+                            "timeout": timeout,
+                        }
                     ]
                 }
             ]
@@ -177,12 +190,13 @@ def plugin_files(config: dict[str, Any], plugin_dir: Path) -> dict[Path, str]:
                     "category": "Productivity",
                     "capabilities": [],
                     "developerName": author,
+                    "defaultPrompt": "Help me use Scope Recall.",
                 },
             }
         ),
         plugin_dir / "hooks" / "hooks.json": dump(hooks),
         cmd: windows,
-        plugin_dir / ".mcp.json": dump({"mcpServers": {"scope-recall": mcp}}),
+        plugin_dir / ".mcp.json": dump({"mcpServers": {profile.mcp_server_name: mcp}}),
         plugin_dir / "skills" / "scope-recall-memory" / "SKILL.md": skill,
     }
 
@@ -253,13 +267,10 @@ def workbuddy_files(config: dict[str, Any], home: Path, remove: bool = False) ->
 
 def _write_private(path: Path, content: str | bytes) -> None:
     """Atomically replace a native file or backup using its user's private file mode."""
+    from scope_recall.core.backup_primitives import atomic_write
+
     data = content if isinstance(content, bytes) else content.encode("utf-8")
-    pending = path.with_name(path.name + ".tmp")
-    pending.unlink(missing_ok=True)  # one an interrupted run left behind may be readable: never write into it
-    handle = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
-    with os.fdopen(handle, "wb") as stream:
-        stream.write(data)
-    os.replace(pending, path)
+    atomic_write(path, data, mode=0o600, access_source=path if path.is_file() else None)
 
 
 def _keep_private(config: dict[str, Any], home: Path) -> None:
@@ -365,12 +376,9 @@ def install(config: dict[str, Any], plugin_dir: Path, *, remove: bool = False) -
         if merge:
             _write_private(path, content)
         else:
-            pending = path.with_name(path.name + ".tmp")
-            if isinstance(content, bytes):
-                pending.write_bytes(content)
-            else:
-                pending.write_text(content, encoding="utf-8", newline="")
-            os.replace(pending, path)
+            from scope_recall.core.backup_primitives import atomic_write
+
+            atomic_write(path, data)
         written.append(str(path))
     if not remove:
         if layout in {"workbuddy-settings", "dsh-patch"}:

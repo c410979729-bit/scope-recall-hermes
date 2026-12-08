@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from .capture_filters import unwrap_codex_question_reply
 from .recall_gatekeeper import is_clue_applicability
 from .resume_compaction import resume_evidence_refs
 
@@ -48,6 +49,8 @@ def item_content(item):
             }
             ordered.update((key, value) for key, value in payload.items() if key not in ordered)
             return _plain(ordered)
+    if (unwrapped := unwrap_codex_question_reply(text)) is not None:
+        return unwrapped
     return text
 
 

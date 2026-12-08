@@ -12,10 +12,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ..core.truth_connection import connect_readonly_sqlite
+
 STATE_FILENAME = "vector-state.json"
 STATE_SCHEMA = "scope-recall.vector-state.v1"
-INDEX_STATE_FILENAME = "index-state.json"
-INDEX_STATE_SCHEMA = "scope-recall.vector-index.v1"
 EMBED_BACKFILL_STATE_SCHEMA = "scope-recall.embed-backfill.v1"
 EMBED_BACKFILL_CURRENT = timedelta(days=2)
 _BACKFILL_NAME = re.compile(r"embed-backfill-[0-9a-f]{16}\.json")
@@ -37,7 +37,7 @@ def instance_vector_footprints(data_directory: Path) -> list[dict[str, Any]]:
             **cache_footprint(path),
         }
         try:
-            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            with closing(connect_readonly_sqlite(path, timeout=1.0, row_factory=None)) as conn:
                 meta = dict(conn.execute("SELECT key,value FROM vector_meta"))
                 record.update(
                     table=meta.get("table_name"),

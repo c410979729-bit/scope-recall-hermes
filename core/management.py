@@ -119,7 +119,7 @@ class MemoryManagement:
         """Read a bounded held-content page with the installation owner capability."""
         return review_page(self.core.storage, self.authority, limit=limit, before=before)
 
-    def recalls(self, *, session=None, request_id=None, entry_id=None, before=None, limit=30):
+    def recalls(self, *, session=None, request_id=None, entry_id=None, before=None, limit=30, read_only: bool = False):
         """Read recall attempts by session or request, retaining current visibility fences."""
         from .recall_log_view import history
 
@@ -131,6 +131,7 @@ class MemoryManagement:
             entry_id=entry_id,
             before=before,
             limit=limit,
+            read_only=read_only,
         )
 
     def entries(self):
@@ -508,7 +509,7 @@ class MemoryManagement:
             return dict(
                 preview_id=identity,
                 receipts=receipts,
-                memory_epoch=tx.status().memory_epoch,
+                memory_epoch=tx.memory_epoch(),
                 actor="local_user_management",
             )
 
@@ -516,7 +517,7 @@ class MemoryManagement:
         tx._check(write=True).execute(
             "INSERT INTO management_actions VALUES (?,'local_user_management',?,?,?,?) "
             "ON CONFLICT(action_id) DO NOTHING",
-            (identity, action, canonical(targets), self.core.clock.utc_now(), tx.status().memory_epoch),
+            (identity, action, canonical(targets), self.core.clock.utc_now(), tx.memory_epoch()),
         )
 
     def health_merge_entity(self, source_ref, source_revision, target_ref, target_revision, *, name=None):
@@ -675,7 +676,7 @@ class MemoryManagement:
                 actor="local_user_management",
                 action_id=action,
                 source_ref=source,
-                memory_epoch=tx.status().memory_epoch,
+                memory_epoch=tx.memory_epoch(),
             )
             target: dict[str, object] = dict(ref=ref, revision=item.revision, source_ref=source)
             if identity is not None:

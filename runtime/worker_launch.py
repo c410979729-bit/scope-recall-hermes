@@ -237,7 +237,7 @@ class WorkerProcess:
         return self.process.poll()
 
     def wait(self, timeout: float = 120.0) -> int:
-        strict_float("worker_wait_timeout", timeout, minimum=1e-9, maximum=120.0)
+        strict_float("worker_wait_timeout", timeout, minimum=1e-9, maximum=960.0)
         try:
             return self.process.wait(timeout=float(timeout))
         except subprocess.TimeoutExpired:
@@ -245,7 +245,7 @@ class WorkerProcess:
             raise
 
     def communicate(self, timeout: float = 120.0) -> tuple[str, str]:
-        strict_float("worker_communicate_timeout", timeout, minimum=1e-9, maximum=120.0)
+        strict_float("worker_communicate_timeout", timeout, minimum=1e-9, maximum=960.0)
         try:
             stdout, stderr = self.process.communicate(timeout=float(timeout))
         except subprocess.TimeoutExpired:

@@ -170,9 +170,9 @@ def json_value(value: object, default: object) -> object:
 
 def open_immutable(path: Path) -> sqlite3.Connection:
     """Open a frozen offline snapshot; ``immutable=1`` never touches its journals."""
-    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+    from scope_recall.core.truth_connection import connect_readonly_sqlite
+
+    return connect_readonly_sqlite(path, immutable=True, row_factory=sqlite3.Row)
 
 
 def table_names(conn: sqlite3.Connection) -> set[str]:

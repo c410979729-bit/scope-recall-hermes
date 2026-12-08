@@ -16,7 +16,7 @@ from itertools import groupby
 from typing import Protocol
 
 from ..contracts import ContractError, TrustedContext
-from .capture_filters import without_private
+from .capture_filters import strip_attachment_placeholders, without_private
 from .recall_gatekeeper import RECALL_QUERY_CHARS
 from .recall_policy import asks_without_answering, code_identifiers, hard_identifiers
 from .source_qualification import iter_pasted_tags
@@ -43,7 +43,8 @@ _SESSION_STATUS = re.compile(
     r"(?:(?:请|帮我|帮忙|你)?(?:再)?(?:去)?(?:查|看|检查|确认)(?:一?下|看|查)?[，,\s]*)?"
     r"(?:(?:你|任务|测试|构建|进程|代理|codex|claude(?: code)?|minimax(?: code)?|workbuddy|dsh|hermes)"
     r"(?:已经|在|开始|还在)?(?:开始)?(?:跑|运行|执行|启动|完成|做完|结束|好了)(?:了|了吗|了没|没有|吗|没)?|"
-    r"(?:删(?:除|掉)?|完成|做完|结束|启动|开始|跑起来|好了|开机|关机|重启(?:好|完)?|上线|恢复|连上|接通|起来)"
+    r"(?:删(?:除|掉)?|完成|做完|结束|启动|开始|跑起来|好了|开机|关机|重启(?:好|完)?|上线|恢复|连上|接通|起来|"
+    r"(?:下载|安装|编译|构建|打包|上传|拉取|同步|部署|复制|解压|导出|导入|更新|生成|跑|测|改|修)(?:完|好))"
     r"(?:了吗|了没|没有|没)|"
     r"好像(?:开机|关机|重启|上线|恢复|好了|完成了|跑起来|连上)了"
     r"(?:[，,\s]*(?:你)?(?:去)?(?:看看|看下|看一下|查查|查下|查一下|确认一下))?|"
@@ -56,7 +57,11 @@ _CONTEXT_ACTION = re.compile(
     r"(?:那么?)?(?:[这那][个件](?:问题|事|报错|错误)?)?(?:该|要)?(?:怎么|如何)(?:修(?:复|理)?|解决|处理)"
     r"(?:[这那][个件](?:问题|事)?)?(?:呢|呀|啊)?|"
     r"(?:请)?(?:帮我|帮忙)(?:修(?:复|理)?|处理|解决)(?:一下)?(?:这个(?:问题)?)?|"
-    r"(?:然后|先|再)?(?:全部|都)?(?:停[止掉]|升级)(?:一下|吧)?|"
+    r"(?:然后|先|再|顺便)?(?:全部|都)?(?:请|帮我|帮忙)?"
+    r"(?:(?:停[止掉]|升级|清[理除掉]|删[除掉]|修[复理]|改[掉动]|重[做写])(?:一?下)?(?:吧|呀|啊)?|"
+    r"(?:清|删|修|改)(?:一?下(?:吧|呀|啊)?|[吧呀啊]))|"
+    r"(?:请|帮我|帮忙)?(?:改好|修好|重跑|重试|再试一次|回滚|撤回|"
+    r"(?:启动|重启|关闭|停止|停掉|开启|拉起|杀掉|重载)(?:一下)?(?:服务|进程|后台|程序|容器|任务|测试|构建))(?:吧|呀|啊)?|"
     r"(?:how (?:do|can|should) (?:we|i|you) |(?:please )?)(?:fix|repair|resolve) (?:this|that|it)|"
     r"why did (?:this|that|it) fail",
     re.I,
@@ -77,6 +82,15 @@ _PRESENCE = re.compile(
     r"(?:再)?(?:润色|改短|压短|缩短|精简|改写|核对|检查|验算)(?:短一点|长一点|一下|一遍)?(?:对不对|准不准|有没有错)?|"
     r"(?:请|你|麻烦)?(?:再)?(?:仔细|认真)?(?:核对|检查|验算)(?:一遍|一下)"
     r"刚才(?:算|写|给|列)?的?那(?:几个?(?:数字|数)|段话|句话)(?:对不对|准不准|有没有错)?",
+    re.I,
+)
+_LOCAL_TRANSFORM = re.compile(
+    r"(?:(?:请|麻烦)?(?:帮我|帮忙)?(?:把(?:它|这个|这张图|这幅图|这段(?:话|文字)?|上面|内容))?"
+    r"(?:翻译|解释|总结|概括|润色|改写|整理|校对|提取(?:文字|文本|内容)?|识别(?:文字|一下)?|ocr|"
+    r"转成(?:表格|json|markdown|中文|英文))(?:一下|一遍|成中(?:文)?|成英(?:文)?)?|"
+    r"(?:看看|看下|看一下|读下|读一下)(?:这张图|这幅图|这个截图|截图)|"
+    r"(?:please\s+)?(?:translate|summarize|explain|polish|rewrite|transcribe|ocr)"
+    r"(?:\s+(?:this|that|it|this\s+(?:image|screenshot|text)))?(?:\s+(?:into|to)\s+(?:chinese|english))?)",
     re.I,
 )
 _CLOSING = " \t\r\n。.!！?？,，;；~～"
@@ -109,7 +123,7 @@ _CONVERSATIONAL = re.compile(
     rf"(?:(?P<acknowledgment>{_SOCIAL.pattern})|(?P<session_continuation>{_FOLLOW_THROUGH.pattern})|"
     rf"(?P<session_status>{_SESSION_STATUS.pattern})|(?P<context_action>{_CONTEXT_ACTION.pattern})|"
     rf"(?P<unanchored_followup>{_UNANCHORED_STATUS.pattern})|(?P<presence>{_PRESENCE.pattern})|"
-    rf"(?P<option_selection>{_OPTION_SELECTION}))"
+    rf"(?P<local_transform>{_LOCAL_TRANSFORM.pattern})|(?P<option_selection>{_OPTION_SELECTION}))"
     rf"(?=[{re.escape(_CLOSING)}]|$)",
     re.I,
 )
@@ -197,6 +211,7 @@ def _conversation_reason(text: str) -> str | None:
             reason
             for reason in (
                 "option_selection",
+                "local_transform",
                 "context_action",
                 "unanchored_followup",
                 "session_status",
@@ -480,8 +495,12 @@ def automatic_recall_route(
         command = text.split(None, 1)[0]
         if command == "/" or ("/" not in command[1:] and not command[1:].startswith(".")):
             return "slash_command"
+    cleaned = strip_attachment_placeholders(text)
+    if not cleaned:
+        return "unanchored_followup"
+    text = cleaned
     reason = _conversation_reason(text) if text.strip(_CLOSING) else None
-    if reason in {"presence", "option_selection", "acknowledgment"} or (
+    if reason in {"presence", "option_selection", "acknowledgment", "local_transform"} or (
         reason is None and _unbound_ui_edit(text, context)
     ):
         return "acknowledgment" if reason == "acknowledgment" else "unanchored_followup"
@@ -492,9 +511,11 @@ def automatic_recall_route(
         return "unanchored_followup" if prior else "current_task_only"
     if prior:
         return reason
-    if reason in {"session_continuation", "session_status"}:
-        return "current_task_only"
-    return "no_indexed_topic" if _has_no_indexed_topic(text) else None
+    return (
+        "current_task_only"
+        if reason in {"session_continuation", "session_status"}
+        else ("no_indexed_topic" if _has_no_indexed_topic(text) else None)
+    )
 
 
 def automatic_recall_skip_reason(query: str | None, **session) -> str | None:

@@ -53,13 +53,6 @@ def vector_phase(kind: str, phase: str):
             fields[key] = fields.get(key, 0) + round((time.monotonic() - began) * 1000)
 
 
-def note_helper_deadline(phase: str) -> None:
-    """Retain a helper deadline even when an overlapped open parks its answer."""
-    fields = _TRACE.get()
-    if fields is not None:
-        fields.setdefault("helper_failure_phase", phase)
-
-
 def note_gatekeeper_trace(backend: str | None, *, decided_empty: bool = False) -> None:
     """Record a known backend and its boolean empty verdict for this recall."""
     fields = _TRACE.get()
@@ -118,6 +111,8 @@ NATIVE_VECTOR_FAULTS: tuple[tuple[str, str], ...] = (
     ("vector store open deadline exhausted", "helper_open_deadline"),
     ("vector store request deadline exhausted", "helper_request_deadline"),
     ("vector store is not open", "table_not_open"),
+    ("shared read-only vector store cannot be opened read-write", "shared_readonly_write_refused"),
+    ("shared read-only vector store does not allow writes", "shared_readonly_write_refused"),
     ("vector_import_pending", "vector_import_pending"),
     ("helper lock timeout", "helper_lock_timeout"),
     ("helper request deadline exhausted", "helper_request_deadline"),

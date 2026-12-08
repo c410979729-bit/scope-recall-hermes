@@ -335,7 +335,7 @@ def summarized_rows(tx, context, rows, *, limit):
             "SELECT g.* FROM summary_groups g WHERE g.state='complete' AND g.scope_id IN ("
             + ",".join("?" for _ in tx.context.allowed_scope_ids)
             + ") AND g.project_id IS ? AND g.branch_id IS ? AND EXISTS("
-            "SELECT 1 FROM json_each(?) r JOIN source_events s ON s.event_id=json_extract(r.value,'$[0]') "
+            "SELECT 1 FROM json_each(?) r CROSS JOIN source_events s ON s.event_id=json_extract(r.value,'$[0]') "
             "AND s.source_revision=json_extract(r.value,'$[1]') WHERE s.scope_id=g.scope_id "
             "AND s.entry_id=g.entry_id AND ((g.kind='session' AND g.subject_ref=s.session_id) OR "
             "(g.kind='task' AND EXISTS(SELECT 1 FROM episode_events ee WHERE ee.episode_id=g.subject_ref "

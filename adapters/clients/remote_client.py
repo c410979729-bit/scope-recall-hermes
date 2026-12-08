@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
 import http.client
 import itertools
 import json
@@ -25,23 +24,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from scope_recall.core.entry_control import current_account_pin
 from scope_recall.core.file_lock import advisory_file_lock
-from scope_recall.core.private import notice_for_mode, parse_recording_command
+from scope_recall.core.private import parse_recording_command
 
 from ...host_registry import HOOK_TIMEOUTS as HOOK_TIMEOUTS
-from ...host_registry import REMOTE_HOSTS as HOSTS
 from ...host_registry import REMOTE_RECORD_HOSTS as _RECORD_HOSTS
 from ...host_registry import REMOTE_SPOOL_HOSTS as _SPOOL_HOSTS
 from ...host_registry import REMOTE_SPOOL_RECORD_HOSTS as _SPOOL_RECORD_HOSTS
 from ...host_registry import remote_hook_wire
+from ...runtime.remote_clock import _FRESH_RECORD_CLOCK_WINDOW_SECONDS, _fresh_clock_for, private_metadata
 from ...runtime.remote_clock import event_times as _private_times
-from ...runtime.remote_clock import private_metadata, prompt_times
-from ..host_profiles import HERMES_MAX_FACT_BYTES, HERMES_MAX_WIRE_BYTES, agent_run
+from ..host_profiles import HERMES_MAX_FACT_BYTES, HERMES_MAX_WIRE_BYTES
 from . import hermes_privacy, hermes_queue, transcript
 from .boundary import (
     EMPTY_ANSWER,
-    IN_CONTEXT_FIELD,
     is_workbuddy_agent_run,
 )
 from .hook_answer import command_block
@@ -56,6 +52,22 @@ from .remote_hook_input import (
     _with_context_since,
 )
 from .remote_hook_input import _visible_payload as _visible_payload
+from .remote_policy import _full_private_notice as _full_private_notice
+from .remote_policy import _private_drop as _private_drop
+from .remote_policy import _recall_only as _recall_only
+from .remote_policy import direct_owner_command as direct_owner_command
+from .remote_policy import eligible_body as eligible_body
+from .remote_policy import owner_prompt as owner_prompt
+from .remote_token import _CRYPTPROTECT_UI_FORBIDDEN as _CRYPTPROTECT_UI_FORBIDDEN
+from .remote_token import _DPAPI_PREFIX as _DPAPI_PREFIX
+from .remote_token import HOSTS as HOSTS
+from .remote_token import RemoteClientError as RemoteClientError
+from .remote_token import _dpapi_transform as _dpapi_transform
+from .remote_token import _publish_token as _publish_token
+from .remote_token import absolute_path as absolute_path
+from .remote_token import load_client_config as load_client_config
+from .remote_token import make_token as make_token
+from .remote_token import read_token as read_token
 from .session_marks import compaction_marker
 
 #: The part of each wait the request may use; the interpreter's start and the answer take the rest.
@@ -77,15 +89,16 @@ LOG_BYTES = 256 * 1024
 _SPOOLED = frozenset({"UserPromptSubmit", "Stop", "SessionEnd", "Interrupt"})
 _ACTIVE_SPOOL: ContextVar[Path | None] = ContextVar("scope_recall_active_spool", default=None)
 _SPOOL_STATE: ContextVar[dict[str, Any] | None] = ContextVar("scope_recall_spool_state", default=None)
+_ACTIVE_CONNECTION: ContextVar[tuple[Any, str, str] | None] = ContextVar("scope_recall_active_connection", default=None)
 
 
 @contextmanager
 def _bound_spool(spooled: Path | None):
-    token = _ACTIVE_SPOOL.set(spooled)
+    spool_token = _ACTIVE_SPOOL.set(spooled)
     try:
         yield
     finally:
-        _ACTIVE_SPOOL.reset(token)
+        _ACTIVE_SPOOL.reset(spool_token)
 
 
 @contextmanager
@@ -97,127 +110,19 @@ def _bound_spool_state(state: dict[str, Any]):
         _SPOOL_STATE.reset(token)
 
 
+@contextmanager
+def _bound_connection(connection: Any, token: str, url: str):
+    ctx_token = _ACTIVE_CONNECTION.set((connection, token, url))
+    try:
+        yield
+    finally:
+        _ACTIVE_CONNECTION.reset(ctx_token)
+
+
 #: The server refused the request itself (malformed, too large): sent again it is refused again, so it is
 #: dropped and said in the log rather than kept at the head of the spool, where it would stop every later flush.
 _REFUSED_FOR_GOOD = frozenset({400, 413})
 _MAX_STDIN = 65536
-_DPAPI_PREFIX = bytes.fromhex("01000000d08c9ddf0115d1118c7a00c04fc297eb")
-_CRYPTPROTECT_UI_FORBIDDEN = 0x1
-
-
-class RemoteClientError(ValueError):
-    pass
-
-
-def _dpapi_transform(raw: bytes, entropy: str | None, *, protect: bool) -> bytes:
-    """Seal or unseal bytes under the current Windows account's DPAPI key without UI prompts."""
-    if os.name != "nt":
-        raise OSError("Windows DPAPI token files require Windows")
-    import ctypes
-    from ctypes import wintypes
-
-    class _DataBlob(ctypes.Structure):
-        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
-
-    in_buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
-    in_blob = _DataBlob(len(raw), in_buf)
-    out_blob = _DataBlob()
-    ent_ptr = None
-    if entropy is not None:
-        ent_bytes = entropy.encode("utf-8")
-        ent_buf = (ctypes.c_ubyte * len(ent_bytes)).from_buffer_copy(ent_bytes)
-        ent_blob = _DataBlob(len(ent_bytes), ent_buf)
-        ent_ptr = ctypes.byref(ent_blob)
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-    kernel32.LocalFree.restype = ctypes.c_void_p
-    try:
-        if protect:
-            crypt32.CryptProtectData.argtypes = [
-                ctypes.POINTER(_DataBlob),
-                wintypes.LPCWSTR,
-                ctypes.POINTER(_DataBlob),
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                wintypes.DWORD,
-                ctypes.POINTER(_DataBlob),
-            ]
-            crypt32.CryptProtectData.restype = wintypes.BOOL
-            ok = crypt32.CryptProtectData(
-                ctypes.byref(in_blob), None, ent_ptr, None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob)
-            )
-        else:
-            crypt32.CryptUnprotectData.argtypes = [
-                ctypes.POINTER(_DataBlob),
-                ctypes.c_void_p,
-                ctypes.POINTER(_DataBlob),
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                wintypes.DWORD,
-                ctypes.POINTER(_DataBlob),
-            ]
-            crypt32.CryptUnprotectData.restype = wintypes.BOOL
-            ok = crypt32.CryptUnprotectData(
-                ctypes.byref(in_blob), None, ent_ptr, None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob)
-            )
-        if not ok:
-            raise OSError(ctypes.get_last_error(), "Windows DPAPI token operation failed")
-        return ctypes.string_at(out_blob.pbData, out_blob.cbData) if out_blob.cbData else b""
-    finally:
-        if out_blob.pbData:
-            kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
-
-
-def read_token(config: dict[str, Any]) -> str:
-    """Read a plaintext or Windows DPAPI-sealed bearer token file, raising OSError when unreadable."""
-    path: Path = config["token_file"]
-    raw = path.read_bytes()
-    entropy = config.get("token_dpapi_entropy")
-    if entropy is not None or path.suffix.lower() == ".dpapi" or raw.startswith(_DPAPI_PREFIX):
-        raw = _dpapi_transform(raw, entropy, protect=False)
-    try:
-        return raw.decode("utf-8").strip()
-    except UnicodeDecodeError as exc:
-        raise OSError("unreadable bearer token encoding") from exc
-
-
-def absolute_path(value: object, field: str) -> Path:
-    if type(value) is not str or not value.strip():
-        raise RemoteClientError(f"{field} must be an absolute path")
-    path = Path(value).expanduser()
-    if not path.is_absolute():
-        raise RemoteClientError(f"{field} must be an absolute path")
-    return path
-
-
-def load_client_config(path: Path) -> dict[str, Any]:
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise RemoteClientError(f"unreadable client config {path}") from exc
-    if not isinstance(raw, dict) or raw.get("host") not in HOSTS:
-        raise RemoteClientError(f"client config needs host: {', '.join(HOSTS)}")
-    url = raw.get("url")
-    if (
-        type(url) is not str
-        or urllib.parse.urlsplit(url).scheme not in ("http", "https")
-        or not urllib.parse.urlsplit(url).hostname
-    ):
-        raise RemoteClientError("client config needs the server's url")
-    entropy = raw.get("token_dpapi_entropy")
-    if entropy is not None and (type(entropy) is not str or not entropy):
-        raise RemoteClientError("token_dpapi_entropy must be a non-empty string")
-    result: dict[str, Any] = {
-        "url": url.rstrip("/"),
-        "host": raw["host"],
-        "token_file": absolute_path(raw.get("token_file"), "token_file"),
-        "state_dir": absolute_path(raw.get("state_dir"), "state_dir"),
-        "config": path,
-    }
-    if entropy is not None:
-        result["token_dpapi_entropy"] = entropy
-    return result
 
 
 def _now() -> str:
@@ -286,6 +191,46 @@ def _refused_response(config: dict, event, status: int):
     return {"refused": status}
 
 
+def _sync_filtered_body(target: dict[str, Any], filtered: dict[str, Any]) -> None:
+    """Propagate privacy-scrubbed fields back onto the caller's body before any spool settle."""
+    target["payload"] = filtered["payload"]
+    if "record" in filtered:
+        target["record"] = filtered["record"]
+    if "clock" in filtered:
+        target["clock"] = filtered["clock"]
+    if "rule_marker" in filtered:
+        target["rule_marker"] = filtered["rule_marker"]
+
+
+def _scrub_spool_file(config: dict[str, Any], spooled: Path | None, body: dict[str, Any]) -> None:
+    """Rewrite a retained spool file with the privacy-scrubbed body so private text never stays on disk."""
+    if spooled is None or not spooled.exists():
+        return
+    include_record = config["host"] in _SPOOL_RECORD_HOSTS and body.get("record") is not None
+    if include_record:
+        _stamp_record_clocks(body)
+    entry: dict[str, Any] = {
+        "payload": body["payload"],
+        "observed_at": body.get("observed_at"),
+        "clock": body.get("clock"),
+    }
+    if include_record:
+        entry["record"] = body["record"]
+    _rewrite_spool(spooled, entry)
+
+
+def _retain_or_drop_spool(
+    config: dict[str, Any], spooled: Path | None, body: dict[str, Any], state: dict[str, Any]
+) -> None:
+    """Drop empty-shell spools for hosts without spooled records, or rewrite retained spools with scrubbed content."""
+    if spooled is None:
+        return
+    if config["host"] not in _SPOOL_RECORD_HOSTS and state.get("record_only_scrubbed"):
+        spooled.unlink(missing_ok=True)
+    elif state.get("record_only_scrubbed") or state.get("private_rules"):
+        _scrub_spool_file(config, spooled, body)
+
+
 def _checked_hook_body(config, body, event, *, deadline, spooled):
     """Check the connected request before sending any eligible hook content.
 
@@ -299,18 +244,27 @@ def _checked_hook_body(config, body, event, *, deadline, spooled):
         return body, None
     state = _private_check(config, body, deadline - time.monotonic())
     if state is None:
-        if spooled is not None and _private_rules(config):
-            spooled.unlink(missing_ok=True)
+        # Keep any spooled copy intact on transient privacy-check failure so a later flush can verify and deliver it.
         _log(config, f"{event}: private state unverified, not sent")
         return None, None
-    body, state = eligible_body(body, state, host)
+    historical = spooled is not None and body.get("fresh_observation") is not True
+    filtered, state = eligible_body(body, state, host, historical=historical)
+    _sync_filtered_body(body, filtered)
+    if state.get("mode") == "full" and not (state["capture_blocked"] or state["recall_blocked"]):
+        _retain_or_drop_spool(config, spooled, body, state)
+        _log(config, f"{event}: deferred pre-private hook while full private mode is active")
+        return None, None
     blocked = _private_drop(state, event)
     if (blocked or state["capture_blocked"]) and spooled is not None:
         spooled.unlink(missing_ok=True)
     if blocked:
         _log(config, f"{event}: private mode {state.get('mode')}, not sent")
         return None, _full_private_notice(state, event)
-    return _recall_only(body, host) if state["capture_blocked"] else body, None
+    if historical and state["capture_blocked"]:
+        _log(config, f"{event}: dropped historical spooled hook under read-only private mode")
+        return None, None
+    _retain_or_drop_spool(config, spooled, body, state)
+    return _recall_only(filtered, host) if state["capture_blocked"] else filtered, None
 
 
 def _remaining_transport_time(deadline: float) -> float:
@@ -360,13 +314,17 @@ def _post(
             _connection_failed(config, event, exc)
             return None
         if endpoint == "/hook":
-            checked_body, notice = _checked_hook_body(
-                config, body, event, deadline=until, spooled=spooled or _ACTIVE_SPOOL.get()
-            )
+            with _bound_connection(connection, token, config["url"]):
+                checked_body, notice = _checked_hook_body(
+                    config, body, event, deadline=until, spooled=spooled or _ACTIVE_SPOOL.get()
+                )
             if checked_body is None:
                 return notice
             body = checked_body
         encoded, encoding_headers = _encoded_request(config, body, endpoint)
+        if hasattr(connection, "sock") and connection.sock is None:
+            connection.timeout = min(CONNECT_SECONDS, _remaining_transport_time(until))
+            connection.connect()
         _set_socket_timeout(connection, until)
         connection.request(
             "POST",
@@ -439,8 +397,15 @@ def _hermes_checked(config: dict, payload: dict, seconds: float) -> dict | None:
 
 def _send_hermes_item(config: dict, item: Path, until: float) -> tuple[int | None, dict]:
     """Settle one head snapshot; never transmit content after an unsuccessful metadata check."""
-    kept = json.loads(item.read_text(encoding="utf-8"))
-    payload = kept["payload"]
+    try:
+        kept = json.loads(item.read_text(encoding="utf-8"))
+        if not isinstance(kept, dict) or not isinstance(kept.get("payload"), dict):
+            raise ValueError("malformed_hermes_spool")
+        payload = kept["payload"]
+    except (ValueError, KeyError, TypeError) as exc:
+        _log(config, f"Hermes queue: dropped unreadable head spool ({type(exc).__name__})")
+        item.unlink(missing_ok=True)
+        return 0, {"terminal": True, "retry": False}
     checked = _hermes_checked(config, payload, min(5.0, max(0.2, until - time.monotonic())))
     if checked is None:
         return None, {}
@@ -455,7 +420,7 @@ def _send_hermes_item(config: dict, item: Path, until: float) -> tuple[int | Non
     answer = _post(config, {**kept, "payload": checked}, min(30.0, until - time.monotonic()))
     if answer is None or answer.get("retry"):
         return None, answer or {}
-    if answer.get("refused") == 413:
+    if answer.get("refused") in _REFUSED_FOR_GOOD:
         hermes_queue.discard(config, item, payload, _now())
         return 0, {"terminal": True, "retry": False}
     hermes_queue.acknowledge(config, item, payload)
@@ -499,7 +464,12 @@ def _flush_hermes(config: dict, seconds: float) -> int:
 def hermes_hook(config: dict[str, Any], payload: dict, *, keep: bool = True) -> dict:
     """Coalesce one turn, then serialize transmissions from the shared Hermes queue."""
     until = time.monotonic() + 7.0
-    checked = None if _server_away(config) else _hermes_checked(config, payload, min(5.0, until - time.monotonic()))
+    probe_timeout = 1.5 if _server_away(config) and _private_rules(config) else min(5.0, until - time.monotonic())
+    checked = (
+        None
+        if (_server_away(config) and not _private_rules(config))
+        else _hermes_checked(config, payload, min(probe_timeout, max(0.2, until - time.monotonic())))
+    )
     if checked is not None and (checked.get("_oversized") or checked.get("_refused")):
         if keep and checked.get("_oversized"):
             hermes_queue.discard(config, None, payload, _now())
@@ -555,37 +525,6 @@ def hermes_tool(config: dict[str, Any], name: str, arguments: dict, meta: dict) 
     return next((row["text"] for row in result.get("content", []) if row.get("type") == "text"), None)
 
 
-def owner_prompt(host: str, payload: dict[str, Any]) -> bool:
-    """Accept a host-attested direct user prompt, retaining every source field."""
-    if payload.get("hook_event_name") != "UserPromptSubmit" or agent_run(host, payload):
-        return False
-    if payload.get("attachments") not in (None, []) or payload.get("record") is not None:
-        return False
-    if remote_hook_wire(host) == "antigravity":
-        return False
-    if host == "dsh" and payload.get("scope_recall_command_eligible") is False:
-        return False
-    role = payload.get("role")
-    origin = payload.get("origin")
-    source = payload.get("source")
-    if isinstance(source, dict):
-        source = source.get("kind")
-    return role in (None, "user") and origin in (None, "human_direct") and source in (None, "user", "human_direct")
-
-
-def direct_owner_command(body: dict[str, Any], host: str) -> bool:
-    """Check the entire fresh owner-command envelope before accepting it."""
-    payload = body.get("payload")
-    return bool(
-        isinstance(payload, dict)
-        and body.get("direct_owner_command") is True
-        and body.get("fresh_observation") is True
-        and "record" not in body
-        and owner_prompt(host, payload)
-        and parse_recording_command(payload.get("prompt"))
-    )
-
-
 # -- private state before anything is sent -----------------------------------
 
 
@@ -632,22 +571,18 @@ def _remember_private_rules(config: dict[str, Any], answer: dict[str, Any]) -> N
             pass
 
 
-def _private_drop(state: dict[str, Any], event: object) -> bool:
-    """Whether this hook must not be sent: full blocks everything; read-only keeps only the prompt's recall."""
-    if state.get("recall_blocked"):
-        return True
-    if not state.get("capture_blocked"):
-        return False
-    return not (state.get("mode") == "read-only" and event == "UserPromptSubmit")
-
-
 def _private_check(config: dict[str, Any], body: dict[str, Any], timeout: float) -> dict[str, Any] | None:
     """Check all record instants in bounded metadata requests before sending any content."""
     if timeout <= 0:
         return None
     until = time.monotonic() + timeout
     times = _private_times(body, body.get("observed_at"), config.get("host"))
+    moments: list[Any] = list(times) if times else [None]
     fresh = body.get("fresh_observation") is True or body["payload"].get("fresh_observation") is True
+    has_record = body["payload"].get("hook_event_name") != "UserPromptSubmit" and (
+        body.get("record") is not None
+        or (config.get("host") == "dsh" and isinstance(body["payload"].get("record"), list))
+    )
     if fresh and not isinstance(body.get("clock"), dict):
         calibration = _private_batch(config, body, [], until - time.monotonic())
         if calibration is None:
@@ -655,27 +590,28 @@ def _private_check(config: dict[str, Any], body: dict[str, Any], timeout: float)
         body["clock"] = calibration.get("clock")
         if type(calibration.get("rule_marker")) is int:
             body.setdefault("rule_marker", calibration["rule_marker"])
-        if calibration.get("recall_blocked"):
+        if calibration.get("recall_blocked") and not has_record:
             return calibration
     state = None
     decisions = {}
     full_decisions = {}
-    for start in range(0, max(1, len(times)), 64):
+    for start in range(0, len(moments), 64):
         left = until - time.monotonic()
         if left <= 0:
             return None
-        answer = _private_batch(config, body, times[start : start + 64], left)
+        batch = moments[start : start + 64]
+        answer = _private_batch(config, body, batch, left)
         if answer is None:
             return None
         if type(answer.get("rule_marker")) is int and "rule_marker" not in body:
             body["rule_marker"] = answer["rule_marker"]
         verdicts = answer.get("decisions")
-        if isinstance(verdicts, list) and len(verdicts) == len(times[start : start + 64]):
-            decisions.update(zip(times[start : start + 64], verdicts, strict=True))
+        if isinstance(verdicts, list) and len(verdicts) == len(batch):
+            decisions.update(zip(batch, verdicts, strict=True))
         full = answer.get("full_decisions")
-        if not isinstance(full, list) or len(full) != len(times[start : start + 64]):
-            full = [answer["capture_blocked"]] * len(times[start : start + 64])
-        full_decisions.update(zip(times[start : start + 64], full, strict=True))
+        if not isinstance(full, list) or len(full) != len(batch):
+            full = [answer["capture_blocked"]] * len(batch)
+        full_decisions.update(zip(batch, full, strict=True))
         if state is None:
             state = dict(answer)
         else:
@@ -686,68 +622,34 @@ def _private_check(config: dict[str, Any], body: dict[str, Any], timeout: float)
     if state is not None:
         state["event_decisions"] = decisions
         state["full_event_decisions"] = full_decisions
-        state["clocks"] = private_metadata(body, times, host=config.get("host"))["clocks"]
+        state["clocks"] = private_metadata(body, moments, host=config.get("host"))["clocks"]
     return state
 
 
-def eligible_body(
-    body: dict[str, Any], state: dict[str, Any], host: str | None = None
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Translate per-event Core decisions to content-free record lines, preserving cursor progress."""
-    decisions = state.get("event_decisions") or {}
-    body, state = dict(body), dict(state)
-    record = body.get("record")
-    if isinstance(record, dict):
-        body["record"] = {
-            **record,
-            "lines": [
-                [end, None if isinstance(said, dict) and decisions.get(said.get("occurred_at"), True) else said]
-                for end, said in record.get("lines", [])
-            ],
-        }
-    payload = dict(body["payload"])
-    refused_replies = []
-    if isinstance(record, dict):
-        refused_replies.extend(
-            said
-            for _end, said in record.get("lines", [])
-            if isinstance(said, dict) and decisions.get(said.get("occurred_at"), True)
-        )
-    if isinstance(payload.get("record"), list):
-        lines = dict(transcript.dsh_lines(payload["record"]))
-        refused_replies.extend(
-            dict(id=said.entry_id, text=said.text, role=said.role)
-            for said in lines.values()
-            if said is not None and decisions.get(said.occurred_at, True)
-        )
-        payload["record"] = [
-            None if (said := lines.get(index)) is not None and decisions.get(said.occurred_at, True) else row
-            for index, row in enumerate(payload["record"], start=1)
-        ]
-    if any(
-        said.get("role") == "assistant"
-        and (
-            (payload.get("reply_id") is not None and said.get("id", said.get("entry_id")) == payload.get("reply_id"))
-            or said.get("text") == payload.get("last_assistant_message")
-        )
-        for said in refused_replies
-    ):
-        payload.pop("last_assistant_message", None)
-        payload.pop("reply_id", None)
-    body["payload"] = payload
-    moments = prompt_times(body, body.get("observed_at"), host) or [None]
-    if decisions:
-        state["capture_blocked"] = state.get("mode") != "none" or any(decisions.get(t, True) for t in moments)
-    full = state.get("full_event_decisions") or {}
-    if any(full.get(t, False) for t in moments):
-        # Read-only permits ordinary questions, never the replay of words from
-        # a full interval or an undated question that could belong to one.
-        state["recall_blocked"] = True
-    return body, state
+def _send_private_batch(
+    connection: Any, path: str, encoded: bytes, token: str, until: float, *, borrowed: bool
+) -> tuple[int, bytes]:
+    """Post one /private/check batch, reconnecting once if a borrowed Keep-Alive socket closed."""
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+    for attempt in range(2 if borrowed else 1):
+        try:
+            if hasattr(connection, "sock") and connection.sock is None:
+                connection.timeout = _remaining_transport_time(until)
+                connection.connect()
+            _set_socket_timeout(connection, until)
+            connection.request("POST", path, body=encoded, headers=headers)
+            _set_socket_timeout(connection, until)
+            response = connection.getresponse()
+            return response.status, response.read()
+        except (OSError, http.client.HTTPException):
+            if not borrowed or attempt == 1:
+                raise
+            connection.close()
+    raise http.client.HTTPException("unreachable")
 
 
 def _private_batch(
-    config: dict[str, Any], body: dict[str, Any], times: list[str], timeout: float
+    config: dict[str, Any], body: dict[str, Any], times: list[Any], timeout: float
 ) -> dict[str, Any] | None:
     """Ask the entry's server whether this request or a recall is private, before sending any content.
 
@@ -755,7 +657,7 @@ def _private_batch(
     answer means the state could not be verified: the caller must not send the
     hook's content.
     """
-    until = time.monotonic() + min(1.0, timeout)
+    until = time.monotonic() + min(3.0, max(1.0, timeout * 0.4), timeout)
     payload = body.get("payload")
     if not isinstance(payload, dict):
         return None
@@ -766,34 +668,34 @@ def _private_batch(
         **private_metadata(body, times, host=config.get("host")),
         "sent_at": body.get("observed_at") or payload.get("calibration_started_at") or _now(),
     }
-    try:
-        token = read_token(config)
-    except OSError as exc:
-        _log(config, f"{payload.get('hook_event_name')}: no token to send ({type(exc).__name__})")
-        return None
+    shared = _ACTIVE_CONNECTION.get()
+    borrowed = False
+    connection: http.client.HTTPConnection | None = None
+    if shared is not None and shared[2] == config["url"]:
+        borrowed = True
+        connection, token = shared[0], shared[1]
+    else:
+        try:
+            token = read_token(config)
+        except OSError as exc:
+            _log(config, f"{payload.get('hook_event_name')}: no token to send ({type(exc).__name__})")
+            return None
     url = urllib.parse.urlsplit(config["url"])
     kind = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-    connection = None
     try:
-        connection = kind(url.hostname, url.port, timeout=_remaining_transport_time(until))
-        try:
-            connection.connect()
-        except OSError as exc:
-            _connection_failed(config, payload.get("hook_event_name"), exc)
-            return None
+        if connection is None:
+            connection = kind(url.hostname, url.port, timeout=_remaining_transport_time(until))
+            try:
+                connection.connect()
+            except OSError as exc:
+                _connection_failed(config, payload.get("hook_event_name"), exc)
+                return None
         encoded = json.dumps(request, ensure_ascii=False).encode("utf-8")
-        _set_socket_timeout(connection, until)
-        connection.request(
-            "POST",
-            f"{url.path}/private/check",
-            body=encoded,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        status, raw = _send_private_batch(
+            connection, f"{url.path}/private/check", encoded, token, until, borrowed=borrowed
         )
-        _set_socket_timeout(connection, until)
-        response = connection.getresponse()
-        raw = response.read()
-        if response.status != 200:
-            _log(config, f"{payload.get('hook_event_name')}: HTTP {response.status}; private state unverified")
+        if status != 200:
+            _log(config, f"{payload.get('hook_event_name')}: HTTP {status}; private state unverified")
             return None
         answer = json.loads(raw.decode("utf-8"))
         if isinstance(answer, dict) and isinstance(answer.get("clock"), dict) and "received_at" not in answer["clock"]:
@@ -801,7 +703,7 @@ def _private_batch(
     except (OSError, http.client.HTTPException, ValueError):
         return None
     finally:
-        if connection is not None:
+        if not borrowed and connection is not None:
             connection.close()
     if (
         not isinstance(answer, dict)
@@ -809,6 +711,10 @@ def _private_batch(
         or type(answer.get("recall_blocked")) is not bool
     ):
         return None
+    try:
+        _away_marker(config).unlink(missing_ok=True)
+    except OSError:
+        pass
     _remember_private_rules(config, answer)
     return answer
 
@@ -866,13 +772,17 @@ def _spool(
         # The clock can read the same twice in a row, and a name taken twice would replace the hook kept under it.
         name = f"{time.time_ns():020d}-{os.getpid()}-{next(_SPOOL_SEQUENCE):06d}.json"
         pending = folder / f"{name}.tmp"
-        pending.write_bytes(encoded)
-        if claims is not None:
-            claims.callback(_remove_settled_claim, folder / name)
-            claims.enter_context(advisory_file_lock((folder / name).with_suffix(".claim"), timeout_seconds=0))
-        os.replace(pending, folder / name)
+        try:
+            pending.write_bytes(encoded)
+            if claims is not None:
+                claims.callback(_remove_settled_claim, folder / name)
+                claims.enter_context(advisory_file_lock((folder / name).with_suffix(".claim"), timeout_seconds=0))
+            os.replace(pending, folder / name)
+        except BaseException:
+            pending.unlink(missing_ok=True)
+            raise
         return folder / name
-    except OSError:
+    except (OSError, TimeoutError):
         return None
 
 
@@ -892,7 +802,12 @@ def _unacknowledged_record(record: dict[str, Any] | None, answer: dict[str, Any]
     """Return the unacknowledged tail of a spooled record, or None when every line is settled."""
     if not isinstance(record, dict) or answer.get("refused") or "through" not in answer:
         return None
-    if answer.get("error") == "ACCESS_DENIED" or answer.get("reason") == "no_audience":
+    if answer.get("error") == "ACCESS_DENIED" or answer.get("reason") in {
+        "no_audience",
+        "invalid_session",
+        "agent_run",
+        "not_recorded",
+    }:
         return None
     gaps = answer.get("capture_gaps")
     if isinstance(gaps, list) and any(gap in {"entry_state:paused", "entry_state:read-only"} for gap in gaps):
@@ -925,13 +840,16 @@ def _settle_spool(
     if spooled is None:
         return
     include_record = config["host"] in _SPOOL_RECORD_HOSTS and body.get("record") is not None
+    rewritten = False
     if answer is not None:
         if answer.get("refused"):
             spooled.unlink(missing_ok=True)
         else:
+            if include_record:
+                _stamp_record_clocks(body)
             remaining = _unacknowledged_record(body.get("record"), answer) if include_record else None
             if remaining is not None:
-                _rewrite_spool(
+                rewritten = _rewrite_spool(
                     spooled,
                     {
                         "payload": body["payload"],
@@ -942,6 +860,18 @@ def _settle_spool(
                 )
             elif not answer.get("retry"):
                 spooled.unlink(missing_ok=True)
+    # Persist calibrated clock (and per-line record clocks) if foreground /hook failed or deferred after /private/check.
+    if not rewritten and spooled.exists() and isinstance(body.get("clock"), dict):
+        if include_record:
+            _stamp_record_clocks(body)
+        entry: dict[str, Any] = {
+            "payload": body["payload"],
+            "observed_at": body["observed_at"],
+            "clock": body.get("clock"),
+        }
+        if include_record:
+            entry["record"] = body["record"]
+        _rewrite_spool(spooled, entry)
     spool_state = _SPOOL_STATE.get()
     if spool_state is not None and include_record and spooled.exists():
         spool_state["record_kept"] = True
@@ -958,30 +888,25 @@ def flush_spool(config: dict[str, Any], seconds: float = FLUSH_SECONDS) -> int:
     if not folder.is_dir():
         return 0
     lock = folder / "flush.lock"
-    try:
-        if lock.exists() and time.time() - lock.stat().st_mtime > 2 * seconds:
-            lock.unlink(missing_ok=True)
-        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-    except OSError:
-        return 0
     sent = 0
     until = time.monotonic() + seconds
     try:
-        for item in sorted(folder.glob("*.json")):
-            left = until - time.monotonic()
-            if left < 1.0:
-                break
-            try:
-                with advisory_file_lock(item.with_suffix(".claim"), timeout_seconds=0):
-                    outcome = _flush_item(config, item, left)
-            except TimeoutError:
-                continue
-            _remove_settled_claim(item)
-            if outcome is None:
-                break
-            sent += outcome
-    finally:
-        lock.unlink(missing_ok=True)
+        with advisory_file_lock(lock, timeout_seconds=0):
+            for item in sorted(folder.glob("*.json")):
+                left = until - time.monotonic()
+                if left < 1.0:
+                    break
+                try:
+                    with advisory_file_lock(item.with_suffix(".claim"), timeout_seconds=0):
+                        outcome = _flush_item(config, item, left)
+                except TimeoutError:
+                    continue
+                _remove_settled_claim(item)
+                if outcome is None:
+                    break
+                sent += outcome
+    except (OSError, TimeoutError):
+        return 0
     left = sum(1 for _item in folder.glob("*.json"))
     _log(config, f"flush: sent {sent}, {left} still kept")
     return sent
@@ -1051,11 +976,14 @@ def _flush_item(config, item: Path, left: float) -> int | None:
         state = _private_check(config, kept, min(left, 10.0))
         if state is None:
             return None
-        kept, state = eligible_body(kept, state, config["host"])
+        kept, state = eligible_body(kept, state, config["host"], historical=True)
         if state["capture_blocked"] or state["recall_blocked"]:
             item.unlink(missing_ok=True)
             _log(config, f"flush: dropped one kept hook under private mode {state.get('mode')}")
             return 0
+        if state.get("mode") == "full":
+            _log(config, "flush: deferred pre-private kept hook while full private mode is active")
+            return None
     with _bound_spool(item):
         answer = _post(config, kept, min(left, 30.0))
     if not item.exists():
@@ -1186,7 +1114,7 @@ def _send_ordinary(config: dict[str, Any], body: dict[str, Any], until: float, c
         if config["host"] in _SPOOL_HOSTS and event in _SPOOLED
         else None
     )
-    if _server_away(config):
+    if _server_away(config) and (spooled is not None or event == "UserPromptSubmit"):
         _log(config, f"{event}: not sent, the server was away less than {AWAY_SECONDS:.0f} s ago")
         _settle_spool(config, spooled, body, None)
         return None
@@ -1204,25 +1132,40 @@ def _send_checked(config: dict[str, Any], body: dict[str, Any], until: float) ->
         return _send_private(config, body, until, claims)
 
 
-def _full_private_notice(state: dict[str, Any], event: object) -> dict[str, Any] | None:
-    """Return the host notice for a full private prompt without sending its content."""
-    if event == "UserPromptSubmit" and state.get("mode") == "full":
-        return {
-            "result": {
-                "hookSpecificOutput": {
-                    "hookEventName": "UserPromptSubmit",
-                    "additionalContext": notice_for_mode("full") or "",
-                }
-            }
-        }
-    return None
+def _stamp_record_clocks(body: dict[str, Any]) -> None:
+    """Persist per-line calibrated clocks onto fresh spooled record rows before leaving foreground."""
+    record = body.get("record")
+    envelope_clock = body.get("clock")
+    if (
+        not isinstance(record, dict)
+        or not isinstance(envelope_clock, dict)
+        or body.get("fresh_observation") is not True
+    ):
+        return
+    lines = record.get("lines")
+    if not isinstance(lines, list):
+        return
+    stamped = []
+    changed = False
+    for entry in lines:
+        if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[1], dict) and "clock" not in entry[1]:
+            resolved = _fresh_clock_for(
+                entry[1].get("occurred_at"), body, envelope_clock, _FRESH_RECORD_CLOCK_WINDOW_SECONDS
+            )
+            if resolved is not None:
+                stamped.append([entry[0], {**entry[1], "clock": resolved}])
+                changed = True
+                continue
+        stamped.append(entry)
+    if changed:
+        body["record"] = {**record, "lines": stamped}
 
 
 def _send_private(config, body, until, claims):
-    """Check before keeping a foreground spool copy; the transport checks again before sending."""
+    """Check before keeping a foreground spool copy; _post still re-verifies privacy after connecting."""
     payload = body["payload"]
     event = payload.get("hook_event_name")
-    if _server_away(config):
+    if _server_away(config) and event == "UserPromptSubmit":
         _log(config, f"{event}: not sent, the server was away less than {AWAY_SECONDS:.0f} s ago")
         return None
     if config["host"] not in _SPOOL_HOSTS or event not in _SPOOLED:
@@ -1232,85 +1175,46 @@ def _send_private(config, body, until, claims):
         _log(config, f"{event}: private state unverified, not sent")
         return None
     body, state = eligible_body(body, state, config["host"])
+    if state.get("mode") == "full" and not (state["capture_blocked"] or state["recall_blocked"]):
+        if config["host"] in _SPOOL_RECORD_HOSTS and body.get("record") is not None:
+            _stamp_record_clocks(body)
+            spooled = _spool(
+                config,
+                body["payload"],
+                body["observed_at"],
+                clock=body.get("clock"),
+                claims=claims,
+                record=body.get("record"),
+            )
+            _settle_spool(config, spooled, body, None)
+        _log(config, f"{event}: deferred pre-private record while full private mode is active")
+        return None
     if _private_drop(state, event):
         _log(config, f"{event}: private mode {state.get('mode')}, not sent")
         return _full_private_notice(state, event)
     if state["capture_blocked"]:
         body = _recall_only(body, config["host"])
         return _post(config, body, until - time.monotonic())
+    _stamp_record_clocks(body)
     spool_record = body.get("record") if config["host"] in _SPOOL_RECORD_HOSTS else None
-    spooled = _spool(
-        config,
-        body["payload"],
-        body["observed_at"],
-        clock=body.get("clock"),
-        claims=claims,
-        record=spool_record,
-    )
+    if config["host"] not in _SPOOL_RECORD_HOSTS and state.get("record_only_scrubbed"):
+        spooled = None
+    else:
+        spooled = _spool(
+            config,
+            body["payload"],
+            body["observed_at"],
+            clock=body.get("clock"),
+            claims=claims,
+            record=spool_record,
+        )
     with _bound_spool(spooled):
         answer = _post(config, body, until - time.monotonic())
     _settle_spool(config, spooled, body, answer)
     return answer
 
 
-def _recall_only(body, host=None):
-    """Read-only prompts carry only the question and its routing metadata."""
-    fields = {
-        "hook_event_name",
-        "session_id",
-        "turn_id",
-        "prompt_id",
-        "cwd",
-        "project_unverified",
-        "prompt",
-        IN_CONTEXT_FIELD,
-    }
-    if remote_hook_wire(host) == "antigravity":
-        fields.add("occurred_at")
-    return {**body, "payload": {key: value for key, value in body["payload"].items() if key in fields}}
-
-
 # -- setup on this machine ---------------------------------------------------
-
-
-def make_token(config: dict[str, Any]) -> str:
-    """Create the entry's token here if there is none, readable by this user only; return its SHA-256."""
-    path = config["token_file"]
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with advisory_file_lock(path.with_name(path.name + ".lock"), timeout_seconds=2.0):
-            if not path.exists():
-                _publish_token(path, config.get("token_dpapi_entropy"))
-    return hashlib.sha256(read_token(config).encode("utf-8")).hexdigest()
-
-
-def _publish_token(path: Path, entropy: str | None) -> None:
-    """Set the creation ACL before a credential reaches disk."""
-    raw = secrets.token_urlsafe(32).encode("utf-8")
-    if entropy is not None or path.suffix.lower() == ".dpapi":
-        raw = _dpapi_transform(raw, entropy, protect=True)
-    pending = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
-    with pending.open("xb"):
-        pass
-    try:
-        if os.name == "nt":
-            # The authenticated process identity survives launchers that omit
-            # environment variables or use a different display name.
-            sid = current_account_pin().removeprefix("sid:")
-            subprocess.run(
-                ["icacls", str(pending), "/inheritance:r", "/grant:r", f"*{sid}:F", "*S-1-5-18:F"],
-                check=True,
-                capture_output=True,
-            )
-        else:
-            pending.chmod(0o600)
-        with pending.open("wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(pending, path)
-    finally:
-        pending.unlink(missing_ok=True)
 
 
 def _empty_answer(path: object) -> str:

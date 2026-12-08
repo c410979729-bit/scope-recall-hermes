@@ -90,7 +90,7 @@ def dependency_health(requirements, *, version_lookup=metadata.version) -> dict:
             required = marker is None or marker.evaluate({**env, "extra": ""})
             extra = None
             if marker is not None and not required:
-                for name in ("vectors", "lancedb", "codex"):
+                for name in ("vectors", "lancedb", "codex", "rerank-onnx"):
                     if marker.evaluate({**env, "extra": name}):
                         extra = name
                         break

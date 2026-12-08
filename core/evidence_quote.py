@@ -129,7 +129,9 @@ def resolve_evidence_quotes(value: dict, contents: dict) -> int:
     return resolved
 
 
-_PUNCTUATION = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
+_PUNCTUATION = str.maketrans(
+    {"‘": "'", "’": "'", "“": '"', "”": '"', "「": '"', "」": '"', "『": '"', "』": '"', "—": "-", "–": "-"}
+)
 _CLAUSE_MARKS = frozenset(",;:")
 _CJK_PREFIXES = ("CJK ", "HIRAGANA ", "KATAKANA ", "HANGUL ")
 _FULL_STOPS = (".", "。")
@@ -215,18 +217,51 @@ class QuoteAnchors:
     def _normalized(self) -> tuple[str, list[tuple[int, int]]]:
         return _normalized_origin(self.content)
 
+    @cached_property
+    def _unformatted(self) -> tuple[str, list[tuple[int, int]]]:
+        return _unformatted_origin(self.content)
+
     def locate(self, quote: str) -> tuple[int, int] | None:
-        """Prefer literal text, then complete JSON escapes, then typography."""
+        """Prefer literal text, then complete JSON escapes, then typography, then Markdown/slash cleanup."""
         if not quote or len(quote) > 4096:
             return None
         decoded = _json_decoded(quote) if "\\" in quote else None
-        for literal in (quote, decoded):
-            if not literal:
-                continue
+        candidates = (quote, decoded) if decoded and decoded != quote else (quote,)
+        for literal in candidates:
             start = self.content.find(literal)
             if start >= 0:
                 return start, start + len(literal)
-        return self._locate_normalized(decoded or quote)
+        for candidate in candidates:
+            found = self._locate_normalized(candidate)
+            if found is not None:
+                return found
+        for candidate in candidates:
+            found = self._locate_unformatted(candidate)
+            if found is not None:
+                return found
+        return None
+
+    def _locate_unformatted(self, quote: str) -> tuple[int, int] | None:
+        """Unique fallback for Markdown bold/code wrappers and Windows path slash normalization."""
+        needle, _ = _unformatted_origin(quote)
+        needle = needle.strip()
+        if not needle:
+            return None
+        normalized, origins = self._unformatted
+        matches: set[tuple[int, int]] = set()
+        start = normalized.find(needle)
+        for _ in range(8):
+            if start < 0:
+                return next(iter(matches)) if len(matches) == 1 else None
+            end = start + len(needle)
+            if (start == 0 or origins[start - 1] != origins[start]) and (
+                end == len(origins) or origins[end - 1] != origins[end]
+            ):
+                interval = origins[start][0], origins[end - 1][1]
+                if interval[1] - interval[0] <= 4096:
+                    matches.add(interval)
+            start = normalized.find(needle, start + 1)
+        return None
 
     def _locate_normalized(self, quote: str) -> tuple[int, int] | None:
         needle, _ = _normalized_origin(quote)
@@ -277,6 +312,35 @@ class QuoteAnchors:
         if at == len(self.content):
             return self._complete_end
         return self.content.startswith(("\n", "\r\n"), at)
+
+
+def _unformatted_origin(content: str) -> tuple[str, list[tuple[int, int]]]:
+    """Strip inline Markdown emphasis/code delimiters and unify path backslashes while tracking raw spans."""
+    normalized, origins = _normalized_origin(content)
+    characters: list[str] = []
+    mapped: list[tuple[int, int]] = []
+    index = 0
+    length = len(normalized)
+    while index < length:
+        if normalized.startswith("**", index):
+            index += 2
+            continue
+        char = normalized[index]
+        if char == "`":
+            index += 1
+            continue
+        if char == "\\":
+            end = index + 1
+            while end < length and normalized[end] == "\\":
+                end += 1
+            characters.append("/")
+            mapped.append((origins[index][0], origins[end - 1][1]))
+            index = end
+            continue
+        characters.append(char)
+        mapped.append(origins[index])
+        index += 1
+    return "".join(characters), mapped
 
 
 def quote_interval(quote: str, content: str) -> tuple[int, int] | None:

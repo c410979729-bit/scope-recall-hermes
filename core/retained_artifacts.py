@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
+import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,16 +41,62 @@ def extended_path(path: Path) -> Path:
     return Path("\\\\?\\" + value)
 
 
+_LINK_REPARSE_TAGS = frozenset(
+    tag
+    for tag in (
+        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None),
+        getattr(stat, "IO_REPARSE_TAG_SYMLINK", None),
+    )
+    if tag is not None
+)
+
+
+def is_link_reparse(info: os.stat_result) -> bool:
+    """Reject symlinks and Windows mount/symlink reparse points while allowing OneDrive cloud placeholders."""
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+        return False
+    tag = getattr(info, "st_reparse_tag", None)
+    if tag is None:
+        return True
+    return tag in _LINK_REPARSE_TAGS
+
+
+_MACOS_SYSTEM_SYMLINKS = {
+    "/tmp": "private/tmp",
+    "/var": "private/var",
+    "/etc": "private/etc",
+}
+
+
+def is_macos_system_symlink(path: Path) -> bool:
+    """Whether ``path`` is one of Apple's standard root compatibility symlinks on macOS."""
+    if sys.platform != "darwin":
+        return False
+    expected = _MACOS_SYSTEM_SYMLINKS.get(str(path))
+    if expected is None:
+        return False
+    try:
+        return os.readlink(path) == expected
+    except OSError:
+        return False
+
+
 def _reject_links(path: Path, field: str) -> None:
     """Reject symlink/junction components without resolving the path."""
     current = path
     while True:
         io_current = extended_path(current)
         try:
-            attributes = getattr(io_current.lstat(), "st_file_attributes", 0)
+            info = io_current.lstat()
         except FileNotFoundError:
-            attributes = 0
-        if io_current.is_symlink() or attributes & 0x400 or getattr(io_current, "is_junction", lambda: False)():
+            info = None
+        if not (current != path and is_macos_system_symlink(current)) and (
+            io_current.is_symlink()
+            or (info is not None and is_link_reparse(info))
+            or getattr(io_current, "is_junction", lambda: False)()
+        ):
             _bad(field, "IDENTITY_UNBOUND")
         if current.parent == current:
             break
@@ -65,7 +113,7 @@ def _root(binding: InstanceBinding, *, create: bool) -> Path:
     elif not extended_path(root).is_dir():
         _bad("retained_directory", "SOURCE_MISSING")
     _reject_links(root, "retained_directory")
-    if root.resolve(strict=False) != root:
+    if root.resolve(strict=False) != binding.data_directory.resolve(strict=False) / "retained":
         _bad("retained_directory", "IDENTITY_UNBOUND")
     return root
 

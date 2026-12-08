@@ -555,30 +555,77 @@ def outbound_blocked(storage, clock, context, *, sources=(), claims=()) -> bool:
         )
 
 
+def _projection_blocked(tx, intervals, item) -> bool:
+    """Whether a rebuild_projection item needs outbound model access to any private source or claim."""
+    conn = tx._check()
+    summary = conn.execute(
+        "SELECT g.manifest_json FROM summary_parts p JOIN summary_groups g USING(group_key) "
+        "WHERE p.claim_ref=? AND p.claim_revision=? AND p.generation=g.generation AND p.coverage_json='[]' "
+        "AND g.state!='complete'",
+        (item.subject_ref, item.subject_revision),
+    ).fetchone()
+    if summary is not None:
+        return _manifest_blocked(tx, intervals, summary["manifest_json"])
+    reflection = conn.execute(
+        "SELECT manifest_json FROM reflection_groups WHERE job_ref=? AND job_revision=?",
+        (item.subject_ref, item.subject_revision),
+    ).fetchone()
+    if reflection is not None:
+        return _manifest_blocked(tx, intervals, reflection["manifest_json"])
+    if item.subject_ref.startswith("claim-"):
+        claim = tx.claims.version(item.subject_ref, item.subject_revision)
+        return claim is not None and claim_blocked(tx, intervals, claim)
+    return False
+
+
+def _manifest_blocked(tx, intervals, manifest_json: str) -> bool:
+    """Whether a summary or reflection manifest references any source covered by a full private interval."""
+    if source_blocked(intervals, None):
+        return True
+    try:
+        members = json.loads(manifest_json)
+    except (TypeError, ValueError):
+        return False
+    for member in members if isinstance(members, list) else ():
+        if not isinstance(member, dict):
+            continue
+        source = tx.source(member.get("ref"), member.get("revision"))
+        if source is not None and source_blocked(intervals, source):
+            return True
+    return False
+
+
+def _candidate_evaluation_blocked(tx, intervals, evaluation_id: int) -> bool:
+    """Whether a candidate evaluation references any private claim provenance or evidence source."""
+    evaluation = tx.candidates.evaluation(evaluation_id)
+    if evaluation is None:
+        return False
+    if claim_blocked(tx, intervals, evaluation.candidate):
+        return True
+    return any(
+        (source := tx.source(ref, revision)) is not None and source_blocked(intervals, source)
+        for ref, revision in evaluation.evidence_refs
+    )
+
+
 def work_blocked(storage, clock, context, item) -> bool:
     """Whether a full interval covers the subject of one worker item now.
 
     Candidate evaluation checks the candidate's provenance and its selected
-    evidence. Purge and projection rebuild are local and never blocked.
+    evidence. Purge is local and never blocked; projection rebuild checks
+    summary, reflection and claim projections that call external models.
     """
-    if item.work_type in {"purge", "rebuild_projection"}:
+    if item.work_type == "purge":
         return False
     now = utc_timestamp(clock.utc_now())
     with storage.read(context, remaining_seconds=1.0) as tx:
         intervals = active_intervals(tx, now)
         if not intervals:
             return False
+        if item.work_type == "rebuild_projection":
+            return _projection_blocked(tx, intervals, item)
         if item.work_type == "evaluate_candidate":
-            evaluation = tx.candidates.evaluation(item.subject_revision)
-            if evaluation is None:
-                return False
-            if claim_blocked(tx, intervals, evaluation.candidate):
-                return True
-            for ref, revision in evaluation.evidence_refs:
-                source = tx.source(ref, revision)
-                if source is not None and source_blocked(intervals, source):
-                    return True
-            return False
+            return _candidate_evaluation_blocked(tx, intervals, item.subject_revision)
         if item.subject_ref.startswith("claim-"):
             claim = tx.claims.version(item.subject_ref, item.subject_revision)
             return claim is not None and claim_blocked(tx, intervals, claim)

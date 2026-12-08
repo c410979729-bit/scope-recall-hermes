@@ -81,15 +81,25 @@ def choose_python(host: str, candidate: Path, *, explicit: bool) -> tuple[Path, 
             "the host environment has another release. Coordinate its upgrade or select the correct venv with --python",
         )
     venv = candidate.parent.parent
-    uv = shutil.which("uv")
-    if not (venv / "pyvenv.cfg").is_file() or not uv:
+    if not (venv / "pyvenv.cfg").is_file():
         return (
             candidate,
             [],
             "install the package in the selected venv or use --python to select its launcher. "
             "uv is needed for a pip-less venv",
         )
-    return candidate, [uv, "pip", "install", "--python", str(candidate), _source()], None
+    uv = shutil.which("uv")
+    if uv:
+        return candidate, [uv, "pip", "install", "--python", str(candidate), _source()], None
+    has_pip = any((candidate.parent / name).is_file() for name in ("pip", "pip3", "pip.exe", "pip3.exe"))
+    if has_pip:
+        return candidate, [str(candidate), "-m", "pip", "install", _source()], None
+    return (
+        candidate,
+        [],
+        "install the package in the selected venv or use --python to select its launcher. "
+        "uv is needed for a pip-less venv",
+    )
 
 
 def install_package(command: list[str], python: Path) -> None:

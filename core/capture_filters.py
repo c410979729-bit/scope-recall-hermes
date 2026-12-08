@@ -4,6 +4,7 @@ These filters are intentionally conservative because they sit before SQLite trut
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -81,6 +82,57 @@ INLINE_ATTACHMENT_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
 )
+
+INLINE_ATTACHMENT_PLACEHOLDER_RE = re.compile(
+    r"(?:@(?:image|attachment)#\d+:[^\s]+|\[Image\s*#\d+\])",
+    re.IGNORECASE,
+)
+_INLINE_FILE_PLACEHOLDER_PREFIX_RE = re.compile(r"@file#\d+:", re.IGNORECASE)
+_CODEX_QUESTION_REPLY_TAG = "send_user_message_question_reply"
+_MAX_QUESTION_REPLY_CHARS = 65536
+
+
+def strip_attachment_placeholders(text: str) -> str:
+    """Remove generic host image/attachment placeholders while keeping meaningful ``@file#N:<name>`` filenames."""
+    cleaned = INLINE_ATTACHMENT_PLACEHOLDER_RE.sub(" ", text)
+    cleaned = _INLINE_FILE_PLACEHOLDER_PREFIX_RE.sub("", cleaned)
+    for pattern in INLINE_ATTACHMENT_PATTERNS:
+        cleaned = pattern.sub(" ", cleaned)
+    if cleaned == text:
+        return text
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def unwrap_codex_question_reply(text: str) -> str | None:
+    """Render a stored Codex question-reply XML/JSON envelope into plain Q/A text, or ``None`` if not an envelope."""
+    if not isinstance(text, str) or len(text) > _MAX_QUESTION_REPLY_CHARS:
+        return None
+    stripped = text.strip()
+    open_tag, close_tag = f"<{_CODEX_QUESTION_REPLY_TAG}>", f"</{_CODEX_QUESTION_REPLY_TAG}>"
+    head, nl1, wrapped = stripped.partition("\n")
+    body, nl2, tail = wrapped.rpartition("\n")
+    if not (nl1 and nl2 and head.rstrip("\r") == open_tag and tail == close_tag):
+        return None
+    try:
+        items = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(items, list) or not items:
+        return None
+    rendered: list[str] = []
+    for item in items:
+        if (
+            not isinstance(item, dict)
+            or type(item.get("question")) is not str
+            or type(item.get("answer")) is not str
+            or "questionItemId" not in item
+        ):
+            return None
+        q_clean, a_clean = " ".join(item["question"].split()), " ".join(item["answer"].split())
+        if q_clean or a_clean:
+            rendered.append(f"Q: {q_clean} | A: {a_clean}" if q_clean else a_clean)
+    return "\n".join(rendered) if rendered else ""
+
 
 DATA_URL_PREFIX_RE = re.compile(
     r"data:[a-z0-9.+-]+/[a-z0-9.+-]+(?:;[a-z0-9.+_-]+=[^;,\s]+)*;base64,",

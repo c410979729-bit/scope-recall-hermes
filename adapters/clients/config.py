@@ -110,6 +110,13 @@ def _normalize_project_roots(raw: object, *, scope_ids: frozenset[str]) -> dict[
     return roots
 
 
+def _checked_account_pin(raw: object) -> str | None:
+    checked = account_pin(raw)
+    if raw is not None and checked is None:
+        raise CodexConfigError("local_account_id is malformed")
+    return checked
+
+
 def load_codex_config(config_path: Path | str) -> CodexInstallationConfig:
     path = Path(config_path).expanduser()
     if not path.is_absolute():
@@ -158,7 +165,7 @@ def load_codex_config(config_path: Path | str) -> CodexInstallationConfig:
         test_mode=_strict_bool(payload.get("test_mode"), field="test_mode"),
         config_path=path.resolve(),
         location_id=payload.get("location_id"),
-        local_account_id=account_pin(payload.get("local_account_id")),
+        local_account_id=_checked_account_pin(payload.get("local_account_id")),
     )
     if (config.location_id if config.location_id is not None else config.installation_id) != _installation_id(path):
         raise CodexConfigError("installation_id mismatch")
@@ -277,9 +284,11 @@ def configured_remote_project_roots(home: Path, host: str, *, fallback: tuple[st
         return ()
 
 
-def load_shared_client(home: Path | str, host: str, *, expected_store: Path | None = None) -> SharedClientConfig:
+def load_shared_client(
+    home: Path | str, host: str, *, expected_store: Path | None = None, require_capture: bool = True
+) -> SharedClientConfig:
     """Bind a local client, optionally confining discovery to one already verified store path."""
-    return _load_shared_client(home, host, local=True, expected_store=expected_store)
+    return _load_shared_client(home, host, local=True, expected_store=expected_store, require_capture=require_capture)
 
 
 def _remote_owner_attested(home: Path, host: str) -> bool:
@@ -296,12 +305,14 @@ def _remote_owner_attested(home: Path, host: str) -> bool:
     )
 
 
-def load_remote_client(home: Path | str, host: str, *, owner_attested: bool | None = None) -> SharedClientConfig:
+def load_remote_client(
+    home: Path | str, host: str, *, owner_attested: bool | None = None, require_capture: bool = True
+) -> SharedClientConfig:
     """Bind a token-authorized entry, attesting owner speech only when explicitly configured on the server."""
     if host not in REMOTE_HOSTS or HOSTS[host].integration != "hook":
         raise CodexConfigError("this host does not support a remote hook entry")
     attested = _remote_owner_attested(Path(home).expanduser(), host) if owner_attested is None else owner_attested
-    return _load_shared_client(home, host, local=False, owner_attested=attested)
+    return _load_shared_client(home, host, local=False, owner_attested=attested, require_capture=require_capture)
 
 
 def _load_shared_client(
@@ -311,6 +322,7 @@ def _load_shared_client(
     local: bool,
     expected_store: Path | None = None,
     owner_attested: bool | None = None,
+    require_capture: bool = True,
 ) -> SharedClientConfig:
     """The entry ``home`` is of a shared store, for the client ``host``."""
     if host not in CLIENT_HOSTS:
@@ -343,7 +355,9 @@ def _load_shared_client(
         entry_id=str(manifest.entry_id),
     )
     audience = (resolve_runtime_audience if local else resolve_granted_audience)(manifest, scope)
-    if not audience.allowed_scope_ids or (host in HOOK_CLIENT_HOSTS and audience.capture_scope_id is None):
+    if not audience.allowed_scope_ids or (
+        require_capture and host in HOOK_CLIENT_HOSTS and audience.capture_scope_id is None
+    ):
         raise CodexConfigError("the entry's grants give this client nothing to read or no scope to capture into")
     if not (manifest.data_directory / "memory.sqlite3").is_file():
         raise CodexConfigError("verified core database is required")
@@ -354,11 +368,11 @@ def _load_shared_client(
 
 
 def load_server_entry(
-    home: Path | str, host: str, *, owner_attested: bool = False
+    home: Path | str, host: str, *, owner_attested: bool = False, require_capture: bool = False
 ) -> SharedClientConfig | InstallationManifest:
     """Verify the server-local entry without treating a Hermes gateway as a fixed local-owner client."""
     if host not in REMOTE_HOSTS or HOSTS[host].integration != "provider":
-        return load_remote_client(home, host, owner_attested=owner_attested)
+        return load_remote_client(home, host, owner_attested=owner_attested, require_capture=require_capture)
     path = Path(home).expanduser()
     if not path.is_absolute():
         raise CodexConfigError("home must be absolute")

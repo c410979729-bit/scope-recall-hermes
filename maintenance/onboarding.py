@@ -8,6 +8,7 @@ from pathlib import Path
 
 import yaml
 from scope_recall.adapters.installation_receipt import RECEIPT_FILENAME
+from scope_recall.core.truth_connection import connect_readonly_sqlite
 from scope_recall.host_registry import HOSTS, LOCAL_STORE_HOSTS
 
 from .backup import safe_path
@@ -105,8 +106,7 @@ def inspect_installation(home: str | Path, *, host: str = "hermes", database: st
     result["database_consistency"] = planning_database_state(database)
     active = result["database_consistency"] == "unknown"
     try:
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
-            conn.execute("PRAGMA query_only=ON")
+        with closing(connect_readonly_sqlite(database, immutable=True, row_factory=None)) as conn:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             schema = conn.execute("PRAGMA user_version").fetchone()[0]
             result["database_schema"] = schema

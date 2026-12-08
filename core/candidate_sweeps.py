@@ -42,6 +42,19 @@ _INDEX_SCAN_MIN_ROWS = 64
 _EMPTY_QUESTION_DIGEST = question_digest(())
 
 
+def _keep_top_human_evidence(
+    items: list[tuple[str, str, int, int]],
+    item: tuple[str, str, int, int],
+) -> None:
+    """Keep a bounded top-16 buffer per candidate so large unpruned stores cannot blow up RSS."""
+    items.append(item)
+    if len(items) >= 64:
+        items.sort(key=lambda row: row[2], reverse=True)
+        items.sort(key=lambda row: row[1])
+        items.sort(key=lambda row: row[0], reverse=True)
+        del items[16:]
+
+
 def _select_human_evidence(
     items: list[tuple[str, str, int, int]],
 ) -> list[tuple[str, str, int, int]] | None:
@@ -345,7 +358,7 @@ class CandidateSweeps(CandidateIntake):
             .fetchall()
         )
 
-    def _settling_scan(self, *, rule_version: str = RULE_VERSION):
+    def _settling_scan(self, *, rule_version: str = RULE_VERSION, now: str | None = None):
         """Preload queued keys, asked digests, and first-hand sets so large stores avoid N+1 overflow scans."""
         conn = self._read()
         queued = {
@@ -361,33 +374,30 @@ class CandidateSweeps(CandidateIntake):
             (row["candidate_ref"], int(row["candidate_revision"]))
             for row in rows
             if (row["candidate_ref"], int(row["candidate_revision"])) not in queued
+            and (now is None or settled_reason(row, now) is not None)
         }
-        human_len = {
-            (sref, int(srev)): int(clen or 0)
-            for sref, srev, clen in conn.execute(
-                f"""SELECT s.event_id,s.source_revision,LENGTH(s.content)
-                FROM source_events s
-                WHERE s.read_blocked=0 AND s.suppressed=0 AND {EFFECTIVE_ORIGIN_SQL}='human_direct'
-                  AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
-                      AND b.object_ref=s.event_id AND (b.read_blocked=1 OR b.suppressed=1))"""
-            )
-        }
-        l_context, l_params = self._context("l.")
         human_for: dict[tuple[str, int], list[tuple[str, str, int, int]]] = {}
-        if human_len and target_keys:
-            for cref, crev, obs, sref, srev in conn.execute(
-                f"""SELECT e.candidate_ref,e.candidate_revision,e.observed_at,e.source_ref,e.source_revision
-                FROM candidate_lifecycle l
-                CROSS JOIN candidate_evidence e
-                  ON e.candidate_ref=l.candidate_ref AND e.candidate_revision=l.candidate_revision
-                WHERE {l_context} AND l.processing_state IN ('pending_evaluation','waiting_evidence')""",
-                l_params,
-            ):
-                clen = human_len.get((sref, int(srev)))
-                if clen is not None:
-                    key = (cref, int(crev))
-                    if key in target_keys:
-                        human_for.setdefault(key, []).append((str(obs), sref, int(srev), clen))
+        if not target_keys:
+            return queued, human_for, set(), rows
+        l_context, l_params = self._context("l.")
+        for cref, crev, obs, sref, srev, clen in conn.execute(
+            f"""SELECT e.candidate_ref,e.candidate_revision,e.observed_at,
+                   e.source_ref,e.source_revision,LENGTH(s.content)
+            FROM candidate_lifecycle l
+            CROSS JOIN candidate_evidence e
+              ON e.candidate_ref=l.candidate_ref AND e.candidate_revision=l.candidate_revision
+            CROSS JOIN source_events s
+              ON s.event_id=e.source_ref AND s.source_revision=e.source_revision
+            WHERE {l_context} AND l.processing_state IN ('pending_evaluation','waiting_evidence')
+              AND s.read_blocked=0 AND s.suppressed=0 AND {EFFECTIVE_ORIGIN_SQL}='human_direct'
+              AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
+                  AND b.object_ref=s.event_id AND (b.read_blocked=1 OR b.suppressed=1))""",
+            l_params,
+        ):
+            key = (cref, int(crev))
+            if key in target_keys:
+                bucket = human_for.setdefault(key, [])
+                _keep_top_human_evidence(bucket, (str(obs), sref, int(srev), int(clen or 0)))
         asked_digests = {
             (row[0], int(row[1]), row[2])
             for row in conn.execute(
@@ -485,7 +495,7 @@ class CandidateSweeps(CandidateIntake):
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ContractError("INPUT_INVALID", "settle_limit")
         rule_version = rule(rule_version)
-        queued_keys, human_for, asked_digests, rows = self._settling_scan(rule_version=rule_version)
+        queued_keys, human_for, asked_digests, rows = self._settling_scan(rule_version=rule_version, now=now)
         found = []
         for row in rows:
             if len(found) >= limit:
@@ -684,7 +694,7 @@ class CandidateSweeps(CandidateIntake):
         its day after questions that did not settle it (``slowed_until``).
         """
         summary = {"queued": 0, "collecting": 0, "settled_waiting_sweep": 0, "slowed": 0, "settled_nothing_to_ask": 0}
-        queued_keys, human_for, asked_digests, rows = self._settling_scan(rule_version=RULE_VERSION)
+        queued_keys, human_for, asked_digests, rows = self._settling_scan(rule_version=RULE_VERSION, now=now)
         for row in rows:
             key = (row["candidate_ref"], int(row["candidate_revision"]))
             if key in queued_keys:

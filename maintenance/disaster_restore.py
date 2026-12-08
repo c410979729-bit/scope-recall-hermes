@@ -176,7 +176,9 @@ def _rewrite_extracted_configs(dest: Path, manifest: dict[str, Any], mirror_dire
 
 def _restored_binding(dest: Path) -> InstanceBinding:
     """Read identity from restored truth, including the local/shared store mode."""
-    with closing(sqlite3.connect(f"{(dest / 'memory.sqlite3').as_uri()}?mode=ro", uri=True)) as conn:
+    from scope_recall.core.truth_connection import connect_readonly_sqlite
+
+    with closing(connect_readonly_sqlite(dest / "memory.sqlite3", row_factory=None)) as conn:
         row = conn.execute(
             "SELECT agent_id,installation_id,data_directory,test_mode,installation_kind "
             "FROM instance_meta WHERE singleton=1"

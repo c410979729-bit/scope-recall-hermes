@@ -442,6 +442,18 @@ def _reuse_installation(adapter: ModuleType, plan: InstallPlan) -> str:
     return identity
 
 
+def _rollback_touched(touched: list[tuple[Path, Path | None]]) -> None:
+    """Restore or unlink files touched before an install failure, continuing past per-file OS errors."""
+    for path, backup_path in reversed(touched):
+        try:
+            if backup_path is not None and backup_path.is_file():
+                shutil.copy2(backup_path, path)
+            elif path.is_file():
+                path.unlink()
+        except OSError:
+            continue
+
+
 def apply_install(plan: InstallPlan) -> InstallResult:
     plan = plan_install(
         target_plugin_dir=plan.target_plugin_dir,
@@ -514,11 +526,7 @@ def apply_install(plan: InstallPlan) -> InstallResult:
         )
         written.append(str(receipt_path))
     except Exception:
-        for path, backup_path in reversed(touched):
-            if backup_path is not None and backup_path.is_file():
-                shutil.copy2(backup_path, path)
-            elif path.is_file():
-                path.unlink()
+        _rollback_touched(touched)
         if instance_initialized:
             # The adapter already created the instance; leave a receipt that
             # names it so a later uninstall still recognizes those files.

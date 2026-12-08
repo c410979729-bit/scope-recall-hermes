@@ -20,6 +20,7 @@ from ..contracts import (
     validate_model_request,
     validate_payload,
 )
+from . import private
 from .aliases import entity_alias_proof, validate_alias_source, validate_alias_target
 from .claim_storage import parse_source_ref
 from .claims import ClaimVersion, effective_origin, evidence_refs, select_effective
@@ -105,25 +106,25 @@ def _claim_evidence_keys(version: ClaimVersion) -> tuple[str, ...]:
     return tuple(dict.fromkeys(evidence_refs(version.payload)))[:32]
 
 
-def _claim_evidence_live(tx, version: ClaimVersion) -> bool:
+def _claim_evidence_live(tx, version: ClaimVersion, now: str) -> bool:
     if version.suppressed or not allowed(tx, "claim", version.ref, automatic=False):
         return False
     keys = _claim_evidence_keys(version)
     if not keys:
         return False
+    intervals = tx.remembered(("read_private", now), lambda: private.active_intervals(tx, now))
+    if intervals and private.claim_blocked(tx, intervals, version):
+        return False
     for key in keys:
         try:
             source_ref, source_revision = parse_source_ref(key)
-        except ContractError:
-            return False
-        if not allowed(tx, "event", source_ref, automatic=False):
-            return False
-        try:
+            if not allowed(tx, "event", source_ref, automatic=False):
+                return False
             tx.claims.require_live_source(source_ref, source_revision)
         except ContractError:
             return False
         source = tx.source(source_ref, source_revision)
-        if source is None or source.suppressed:
+        if source is None or source.suppressed or (intervals and private.source_blocked(intervals, source)):
             return False
     return True
 
@@ -227,11 +228,11 @@ def _load_effective(tx, ref: str, now: str) -> ClaimVersion | None:
 def _accepted_alias(tx, ref, now):
     """Read one current relation through its evidence and exact-audience fences."""
     alias = _load_effective(tx, ref, now)
-    if alias is None or alias.state != "active" or not _claim_evidence_live(tx, alias):
+    if alias is None or alias.state != "active" or not _claim_evidence_live(tx, alias, now):
         return None
     relation = alias.payload.get("alias", {})
     target = _load_effective(tx, relation.get("target_ref", ""), now)
-    if target is None or not _claim_evidence_live(tx, target):
+    if target is None or not _claim_evidence_live(tx, target, now):
         return None
     semantic = entity_alias_proof(tx, alias, target, now)
     try:
@@ -378,7 +379,7 @@ def _select_versions(tx, refs: tuple[str, ...], now: str) -> tuple[ClaimVersion,
     selected = []
     for ref in refs:
         version = _load_effective(tx, ref, now)
-        if version is not None and _is_current_statement(version) and _claim_evidence_live(tx, version):
+        if version is not None and _is_current_statement(version) and _claim_evidence_live(tx, version, now):
             selected.append(version)
     return tuple(selected)
 
@@ -415,14 +416,14 @@ def _release_selected(
     return release_objects(storage, clock, context, refs, expected_epoch=epoch, automatic=False, history=False)
 
 
-def _recheck_released(tx, released, expected: tuple[ClaimVersion, ...]) -> tuple[ClaimVersion, ...] | None:
+def _recheck_released(tx, released, expected: tuple[ClaimVersion, ...], now: str) -> tuple[ClaimVersion, ...] | None:
     by_ref = {item.ref: item for item in released if isinstance(item, ClaimVersion)}
     checked = []
     for version in expected:
         current = by_ref.get(version.ref)
         if current is None or current.revision != version.revision:
             return None
-        if current.suppressed or not _is_current_statement(current) or not _claim_evidence_live(tx, current):
+        if current.suppressed or not _is_current_statement(current) or not _claim_evidence_live(tx, current, now):
             return None
         checked.append(current)
     return tuple(checked)
@@ -435,7 +436,7 @@ def _load_view(
     now = clock.utc_now()
     try:
         with storage.read(context) as tx:
-            epoch = tx.status().memory_epoch
+            epoch = tx.memory_epoch()
             resolution = resolve_subject(tx, lookup_subject, now, owner_view=True)
             if resolution.status == "ambiguous" and resolution.scan_capped:
                 selection = _Selection((), resolution.scan_capped, False)
@@ -444,7 +445,7 @@ def _load_view(
         released = _release_selected(storage, clock, context, selection.versions, resolution.fence, epoch)
         with storage.read(context) as tx:
             if epoch_retracted(tx, context, epoch):
-                return _Unavailable(tx.status().memory_epoch)
+                return _Unavailable(tx.memory_epoch())
             # Manifest approvals are outside SQLite's epoch. Revalidate both the
             # current-person fallback and owner equivalences before exposing any body.
             try:
@@ -453,7 +454,7 @@ def _load_view(
                 return _Unavailable(epoch)
             if subject != lookup_subject or resolve_subject(tx, lookup_subject, now, owner_view=True) != resolution:
                 return _Unavailable(epoch)
-            checked = _recheck_released(tx, released, selection.versions)
+            checked = _recheck_released(tx, released, selection.versions, clock.utc_now())
             if checked is None and selection.versions:
                 return _Unavailable(epoch)
             versions = {version.ref: version for version in checked or ()}
@@ -461,19 +462,19 @@ def _load_view(
                 ref: evidence_source_contexts(tx, _claim_evidence_keys(version)) for ref, version in versions.items()
             }
             entries = {ref: evidence_entries(tx, _claim_evidence_keys(version)) for ref, version in versions.items()}
-            current = tx.status().memory_epoch
-            if current != epoch:
+            current = tx.memory_epoch()
+            if epoch_retracted(tx, context, epoch):
                 return _Unavailable(current)
     except ContractError as exc:
         if exc.code not in _RELEASE_ERRORS:
             raise
         try:
             with storage.read(context) as tx:
-                current = tx.status().memory_epoch
+                current = tx.memory_epoch()
         except ContractError:
             current = None
         return _Unavailable(current, (exc.field,))
-    return _Loaded(epoch, resolution, selection, versions, contexts, entries)
+    return _Loaded(current, resolution, selection, versions, contexts, entries)
 
 
 # -- rendering ----------------------------------------------------------------

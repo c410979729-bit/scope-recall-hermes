@@ -341,3 +341,32 @@ def test_runtime_consumer_discovers_late_resident_without_onnx(loopback, monkeyp
     _endpoint_record(client._path, pid=os.getpid() + 1, port=endpoint.port, resident=True, rerank=True)
     assert scorer("查询", ["合成文档"], 2) == [0.75]
     assert [path for path, *_ in state.requests] == ["/hello", "/rerank"]
+
+
+def test_runtime_scorer_reuses_keep_alive_connection_and_toggles_owner(endpoint_start, monkeypatch):
+    start, _model = endpoint_start
+    assert rerank.is_in_process_owner() is False
+    endpoint = start(resident=True, ready=True)
+    assert rerank.is_in_process_owner() is True
+    hello_calls = []
+    real_hello = rerank.loopback_hello
+
+    def count_hello(*args, **kwargs):
+        hello_calls.append(1)
+        return real_hello(*args, **kwargs)
+
+    monkeypatch.setattr(rerank, "loopback_hello", count_hello)
+    monkeypatch.setattr(rerank, "library_endpoints_dir", lambda _: endpoint.path.parent)
+    real_pid = os.getpid()
+    monkeypatch.setattr(rerank.os, "getpid", lambda: real_pid + 1)
+    scorer = rerank.make_runtime_local_scorer(endpoint.home, allow_in_process=False)
+    try:
+        first = scorer("查询", ["甲", "乙"], 2.0)
+        second = scorer("查询", ["甲", "乙"], 2.0)
+        assert first == pytest.approx([0.119202922, 0.880797078])
+        assert second == pytest.approx([0.119202922, 0.880797078])
+        assert len(hello_calls) == 1
+    finally:
+        scorer.close()
+        endpoint.stop()
+    assert rerank.is_in_process_owner() is False

@@ -656,6 +656,10 @@ def _manifest_from_payload(payload: dict[str, Any], *, home: Path, data_director
     fields = {name: check(payload.get(name)) for name, check in REQUIRED_FIELDS}
     archive = {name: _archive_field(payload, name, check, absent) for name, check, absent in _ARCHIVE_FIELDS}
     test_mode = payload.get("test_mode")
+    raw_pin = payload.get("local_account_id")
+    checked_pin = account_pin(raw_pin)
+    if raw_pin is not None and checked_pin is None:
+        raise HermesIdentityError("installation manifest local_account_id is malformed")
     manifest = InstallationManifest(
         schema_version=SCHEMA_VERSION,
         installation_id=bounded_text(payload.get("installation_id"), field="installation_id"),
@@ -665,7 +669,7 @@ def _manifest_from_payload(payload: dict[str, Any], *, home: Path, data_director
         hermes_home=home,
         retained_scope_ids=normalize_retained_scope_ids(payload.get("retained_scope_ids")),
         location_id=payload.get("location_id"),
-        local_account_id=account_pin(payload.get("local_account_id")),
+        local_account_id=checked_pin,
         **fields,
         **archive,
     )

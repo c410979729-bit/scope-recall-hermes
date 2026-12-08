@@ -104,7 +104,7 @@ def _imported_modules(relative: str, root: Path) -> set[str]:
     """
     try:
         tree = ast.parse((root / relative).read_text(encoding="utf-8"))
-    except (OSError, SyntaxError):
+    except OSError:
         return set()
     parts = relative[:-3].split("/")
     package = ["scope_recall"] + parts[:-1]

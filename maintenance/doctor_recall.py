@@ -19,8 +19,6 @@ def check_recall_log(report, binding, *, request_id=None):
     report.injection_usage = {}
     path = binding.data_directory / "recall.sqlite3"
     core = MemoryCore(CoreConfig(binding), storage=SQLiteStorage(binding, upgrade_on_open=False))
-    core.recall_diagnostics.expire(core.clock.utc_now())
-    core.recall_diagnostics.flush()
     health = read_health(path)
     report.recall_log = dict(health, present=path.is_file())
     if health.get("dropped_full") or health.get("write_failures"):
@@ -31,7 +29,7 @@ def check_recall_log(report, binding, *, request_id=None):
     context = TrustedContext(binding, "local-management", binding.scope_ids, "host_generated")
     try:
         rows = MemoryManagement(core, InstallationMaintenance(context)).recalls(
-            request_id=request_id, limit=1 if request_id else 30
+            request_id=request_id, limit=1 if request_id else 30, read_only=True
         )
         items = rows.get("items") or []
         latest = next((row for row in items if "injection" in row), None)

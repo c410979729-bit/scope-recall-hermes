@@ -354,6 +354,53 @@ class Sources:
             raise refuse
         raise ContractError("VERSION_CONFLICT", "source_deleted_key")
 
+    def exact_source_write(self, scope_id: str, event: SourceEvent) -> SourceWrite | None:
+        """Return a duplicate ``SourceWrite`` only when ``event`` matches the persisted row's full fingerprint."""
+        conn = self._tx._check()
+        self._tx._scope(scope_id)
+        admitted = self._admitted_source(event)
+        ref = self._source_ref(admitted["source_event_key"])
+        if not deletion_allows(self._tx, "event", ref):
+            return None
+        segment = admitted.get("segment")
+        group_key = segment["group_key"] if segment else admitted["source_event_key"]
+        digest = group_digest(
+            self._tx.context.binding, scope_id, self._tx.context.project_id, self._tx.context.branch_id, group_key
+        )
+        policy = conn.execute("SELECT read_blocked FROM source_group_blocks WHERE group_sha256=?", (digest,)).fetchone()
+        if policy is not None and policy["read_blocked"]:
+            return None
+        revision = admitted["source_revision"]
+        provenance = self._tx.context.import_provenance
+        fingerprint_input = {k: v for k, v in admitted.items() if k != "recorded_at"}
+        provenance_hash = provenance.manifest_sha256 if provenance else None
+        fingerprint = hashlib.sha256(
+            canonical(
+                [
+                    scope_id,
+                    self._tx.context.session_id,
+                    self._tx.context.project_id,
+                    self._tx.context.branch_id,
+                    fingerprint_input,
+                    provenance_hash,
+                ]
+            ).encode("utf-8")
+        ).hexdigest()
+        row = conn.execute(
+            "SELECT scope_id,session_id,project_id,branch_id,read_blocked,event_sha256,entry_id "
+            "FROM source_events WHERE event_id=? AND source_revision=?",
+            (ref, revision),
+        ).fetchone()
+        if (
+            row is None
+            or row["read_blocked"]
+            or not self._same_identity(row, scope_id)
+            or row["event_sha256"] != fingerprint
+            or row["entry_id"] != (self._tx.context.entry_id or "local")
+        ):
+            return None
+        return SourceWrite("duplicate", ref, revision)
+
     def put_source(
         self, event: SourceEvent, *, scope_id: str, persisted_at: str, capture_gaps: tuple[str, ...] = ()
     ) -> SourceWrite:

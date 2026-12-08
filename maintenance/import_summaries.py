@@ -9,6 +9,7 @@ from pathlib import Path
 
 from scope_recall.contracts import ContractError
 from scope_recall.core.memory_import import ImportRecord
+from scope_recall.core.truth_connection import connect_readonly_sqlite
 
 from .import_read import read_bytes, timestamp
 
@@ -22,9 +23,7 @@ def read_claude_mem(path: Path):
     """Stream observations and session summaries through a read-only SQLite connection."""
     if path.is_symlink() or not path.is_file():
         raise ContractError("INPUT_INVALID", "import_sqlite")
-    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
+    with closing(connect_readonly_sqlite(path, row_factory=sqlite3.Row)) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "observations" not in tables:
             raise ContractError("INPUT_INVALID", "import_observations")

@@ -45,6 +45,21 @@ class CaptureReceipt:
     masked_secret_count: int = 0
 
 
+def _already_persisted_receipt(tx, prepared, scope_id: str) -> CaptureReceipt | None:
+    """When a concurrent replay_inbox already committed and deleted the inbox row, return its persisted duplicate."""
+    if not prepared.events:
+        return None
+    receipts: list[SourceWrite] = []
+    for event in prepared.events:
+        matched = tx.sources.exact_source_write(scope_id, event)
+        if matched is None:
+            return None
+        receipts.append(matched)
+    markers = [decision_marker(tx, item.ref, item.revision) for item in receipts]
+    projections = [tx.sources.source_projection_status(item.ref, item.revision) for item in receipts]
+    return _persisted_receipt(prepared, receipts, projections, [m for m in markers if m is not None], [], [])
+
+
 def _inbox_entry_gone(tx, token: str, scope_id: str, context: TrustedContext) -> bool:
     """Whether the inbox entry a capture finishes is gone (cancelled); an entry of another scope, project or branch
     is refused."""
@@ -58,6 +73,12 @@ def _inbox_entry_gone(tx, token: str, scope_id: str, context: TrustedContext) ->
     if tuple(pending) != (scope_id, context.project_id, context.branch_id):
         raise ContractError("ACCESS_DENIED")
     return False
+
+
+def _delete_owned_inbox_token(tx, token: str, scope_id: str, context: TrustedContext) -> None:
+    """Remove an inbox token only after verifying it belongs to this context's scope, project, and branch."""
+    if not _inbox_entry_gone(tx, token, scope_id, context):
+        tx._check(write=True).execute("DELETE FROM capture_inbox WHERE token=?", (token,))
 
 
 def _store_events(tx, clock: CaptureClock, prepared, scope_id: str, admission_policy, scan_budget):
@@ -279,22 +300,12 @@ def record_event(
             tx.claims.require_request_message(
                 proposal_refs=prepared.events[0].get("evidence_refs", []) if prepared.events else []
             )
-            if _inbox_token is not None and _inbox_entry_gone(tx, _inbox_token, scope_id, context):
-                return CaptureReceipt(
-                    "cancelled",
-                    (),
-                    "not_persisted",
-                    "unchanged",
-                    "unchanged",
-                    error_code="ACCESS_DENIED",
-                    masked_secret_count=prepared.masked_secret_count,
-                )
             reason = capture_refusal(
                 tx, context, after_version=prepared.entry_version if _inbox_token is not None else None
             )
             if reason is not None:
                 if _inbox_token is not None:
-                    tx._check(write=True).execute("DELETE FROM capture_inbox WHERE token=?", (_inbox_token,))
+                    _delete_owned_inbox_token(tx, _inbox_token, scope_id, context)
                 return CaptureReceipt(
                     "rejected",
                     (),
@@ -305,12 +316,25 @@ def record_event(
                     "ENTRY_STATE",
                     masked_secret_count=prepared.masked_secret_count,
                 )
+            if _inbox_token is not None and _inbox_entry_gone(tx, _inbox_token, scope_id, context):
+                persisted = _already_persisted_receipt(tx, prepared, scope_id)
+                if persisted is not None:
+                    return persisted
+                return CaptureReceipt(
+                    "cancelled",
+                    (),
+                    "not_persisted",
+                    "unchanged",
+                    "unchanged",
+                    error_code="ACCESS_DENIED",
+                    masked_secret_count=prepared.masked_secret_count,
+                )
             # The event's own occurrence time decides, not the moment this write runs:
             # a replay, a retry or a transcript read after the interval ended still
             # refuses what was said while it was open.
             if private.capture_blocked(tx, context, prepared):
                 if _inbox_token is not None:
-                    tx._check(write=True).execute("DELETE FROM capture_inbox WHERE token=?", (_inbox_token,))
+                    _delete_owned_inbox_token(tx, _inbox_token, scope_id, context)
                 return _private_refusal(prepared)
             # Decided on the whole message, before any part is written: the first part alone would let a copy of a
             # deleted message through.
@@ -334,7 +358,7 @@ def record_event(
                 tx, clock, candidate_sources, matched_by_version=prematched if reusable else None
             )
             if _inbox_token is not None:
-                tx._check(write=True).execute("DELETE FROM capture_inbox WHERE token=?", (_inbox_token,))
+                _delete_owned_inbox_token(tx, _inbox_token, scope_id, context)
     except ContractError as exc:
         if exc.code == "VERSION_CONFLICT":
             return CaptureReceipt(

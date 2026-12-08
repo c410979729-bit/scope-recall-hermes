@@ -6,12 +6,12 @@ import sqlite3
 import time
 from contextlib import closing
 
+from ..core.truth_connection import connect_readonly_sqlite
 from .model_budget import (
     UNKNOWN_RESERVED_SUFFIX,
     AuxiliaryBudgetLedger,
     BudgetPolicy,
     _adjust_budget_totals,
-    _readonly_uri,
     budget_totals,
     budget_window,
     prepare_budget_totals,
@@ -167,7 +167,7 @@ def release_unknown_reservations(
                     (0, -row["charge_micro_usd"], -row["input_tokens"], -row["output_tokens"]),
                 )
     else:
-        with closing(sqlite3.connect(_readonly_uri(ledger.path), uri=True, timeout=5)) as db:
+        with closing(connect_readonly_sqlite(ledger.path, timeout=5.0, row_factory=None)) as db:
             db.execute("BEGIN")
             window = budget_window(ledger.policy, time.time_ns() if now_ns is None else now_ns)
             records = retained_records(db, window, before_ns=before_ns)

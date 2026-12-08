@@ -21,6 +21,7 @@ from weakref import finalize
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..core.failure_policy import PROVIDER_HOLD
+from ..core.truth_connection import connect_existing_sqlite, connect_readonly_sqlite
 from .validation import nonneg_decimal, nonneg_int, positive_int, text
 
 REQUESTS_TABLE = (
@@ -48,14 +49,6 @@ def request_provably_unbilled(status: str) -> bool:
     return status == "request_not_sent" or status.split(":", 1)[0] in {
         f"http_{code}" for code in UNBILLED_HTTP_STATUSES
     }
-
-
-def _readonly_uri(path: Path) -> str:
-    return f"file:{path.resolve().as_posix()}?mode=ro"
-
-
-def _readwrite_uri(path: Path) -> str:
-    return f"file:{path.resolve().as_posix()}?mode=rw"
 
 
 def _remaining_seconds(deadline: float | None) -> float | None:
@@ -516,7 +509,7 @@ def read_auxiliary_budget_status(path: Path, *, policy: BudgetPolicy | None = No
     if not target.is_file():
         return {"ledger_exists": False, "requests": 0, "charge_micro_usd": 0, "meter_breach": False}
     window = budget_window(policy, time.time_ns() if now_ns is None else now_ns) if policy is not None else None
-    with closing(sqlite3.connect(_readonly_uri(target), uri=True, timeout=2)) as db:
+    with closing(connect_readonly_sqlite(target, timeout=2.0, row_factory=None)) as db:
         db.execute("BEGIN")
         prepare_budget_totals(db, policy, readonly=True)
         totals = budget_totals(db, window)
@@ -607,9 +600,7 @@ class AuxiliaryBudgetLedger:
                 timeout = 5.0 if remaining is None else max(0, min(5.0, remaining))
                 if self._connection is None:
                     # The process-local write lock serializes this connection across calling threads.
-                    self._connection = sqlite3.connect(
-                        _readwrite_uri(self.path), uri=True, timeout=timeout, check_same_thread=False
-                    )
+                    self._connection = connect_existing_sqlite(self.path, timeout=timeout, check_same_thread=False)
                     self._connection_finalizer = finalize(self, self._connection.close)
                 self._connection.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
                 return self._connection
@@ -897,7 +888,7 @@ def embedding_calls(auxiliary, *, hours: float = 24, now: float | None = None) -
         if not path.is_file():
             return None
         since = ((time.time() if now is None else now) - hours * 3600) * 1_000_000_000
-        with closing(sqlite3.connect(_readonly_uri(path), uri=True, timeout=5)) as db:
+        with closing(connect_readonly_sqlite(path, timeout=5.0, row_factory=None)) as db:
             rows = db.execute(
                 "SELECT status FROM requests WHERE model=? AND started_ns >= ?", (model, since)
             ).fetchall()
@@ -927,7 +918,7 @@ def provider_refusals(ledger_path, *, now: float | None = None) -> list[str]:
         if not path.is_file():
             return []
         since = ((time.time() if now is None else now) - REFUSAL_WINDOW_SECONDS) * 1_000_000_000
-        with closing(sqlite3.connect(_readonly_uri(path), uri=True, timeout=5)) as db:
+        with closing(connect_readonly_sqlite(path, timeout=5.0, row_factory=None)) as db:
             rows = db.execute("SELECT model, status FROM requests WHERE started_ns >= ?", (since,)).fetchall()
     except (sqlite3.Error, OSError, ValueError):
         return []
@@ -997,7 +988,7 @@ def provider_hold_until(
         remaining = _remaining_seconds(deadline)
         timeout = 5.0 if remaining is None else max(0, min(5.0, remaining))
         with (
-            closing(sqlite3.connect(_readonly_uri(path), uri=True, timeout=timeout)) as db,
+            closing(connect_readonly_sqlite(path, timeout=timeout, row_factory=None)) as db,
             _ledger_progress(db, deadline),
         ):
             _set_ledger_timeout(db, deadline)

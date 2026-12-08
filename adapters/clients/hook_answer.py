@@ -9,7 +9,7 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
-#: An embedding call's failures that its connection or its worker made, not the provider (``server_own_vector_fault``).
+#: An embedding call's failures that its kept HTTP pool made, not the external endpoint (``server_own_vector_fault``).
 _CONNECTION_FAULTS = frozenset({"network_error", "http_protocol"})
 #: Capture refusals a second attempt meets again.
 _SETTLED_CAPTURE_CODES = frozenset({"SECRET_DETECTED", "INPUT_INVALID", "VERSION_CONFLICT"})

@@ -7,19 +7,25 @@ queued per open question.  Nothing here writes a claim or grants authority.
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 from ..contracts import ContractError
 from . import lineage
 from .candidate_lifecycle import (
+    MAX_CANDIDATE_EVIDENCE,
+    MAX_NON_FIRST_HAND_EVIDENCE,
     RULE_VERSION,
     SELF_SUBJECTS,
     SOURCE_MATCH_LIMIT,
     CandidateRegistration,
     CandidateSourceTrigger,
+    extract_trigger_terms,
+    trigger_terms_for_payload,
 )
 from .candidate_tables import (
     ECHO_ORIGINS,
+    EFFECTIVE_ORIGIN_SQL,
     EMPTY_FINGERPRINT,
     JUDGEABLE_STATES,
     UNRESOLVED_SUBJECT_REASON,
@@ -30,7 +36,6 @@ from .candidate_tables import (
     rule,
     utc,
 )
-from .events import lexical_terms
 from .evidence_question import (
     AUTOMATIC_VERDICTS,
     PERSON_ABSENT_REASON,
@@ -192,7 +197,7 @@ class CandidateIntake(CandidateTables):
             candidate.branch_id,
         ):
             return False
-        return (
+        inserted = (
             self._write()
             .execute(
                 """INSERT INTO candidate_evidence(
@@ -203,6 +208,44 @@ class CandidateIntake(CandidateTables):
             .rowcount
             == 1
         )
+        if not inserted:
+            return False
+        return self._trim_candidate_evidence(candidate.ref, candidate.revision, source_ref, source_revision)
+
+    def _trim_candidate_evidence(self, ref: str, revision: int, source_ref: str, source_revision: int) -> bool:
+        """Keep at most ``MAX_CANDIDATE_EVIDENCE`` rows by sliding out oldest dead/non-direct tail rows."""
+        conn = self._write()
+        if (
+            conn.execute(
+                "SELECT 1 FROM candidate_evidence WHERE candidate_ref=? AND candidate_revision=? LIMIT 1 OFFSET ?",
+                (ref, revision, MAX_CANDIDATE_EVIDENCE),
+            ).fetchone()
+            is None
+        ):
+            return True
+        keepers = conn.execute(
+            f"""SELECT e.source_ref,e.source_revision,e.observed_at
+            FROM candidate_evidence e
+            LEFT JOIN source_events s
+              ON s.event_id=e.source_ref AND s.source_revision=e.source_revision
+            WHERE e.candidate_ref=? AND e.candidate_revision=?
+            ORDER BY ({EFFECTIVE_ORIGIN_SQL}='human_direct') DESC,
+                     (s.event_id IS NOT NULL AND s.read_blocked=0 AND s.suppressed=0) DESC,
+                     e.observed_at DESC,e.source_ref,e.source_revision DESC
+            LIMIT ?""",
+            (ref, revision, MAX_CANDIDATE_EVIDENCE),
+        ).fetchall()
+        conn.execute(
+            "DELETE FROM candidate_evidence WHERE candidate_ref=? AND candidate_revision=?",
+            (ref, revision),
+        )
+        conn.executemany(
+            "INSERT INTO candidate_evidence"
+            "(candidate_ref,candidate_revision,source_ref,source_revision,observed_at)"
+            " VALUES (?,?,?,?,?)",
+            [(ref, revision, row[0], row[1], row[2]) for row in keepers],
+        )
+        return any(row[0] == source_ref and row[1] == source_revision for row in keepers)
 
     def observe_source(
         self,
@@ -329,7 +372,7 @@ class CandidateIntake(CandidateTables):
         """
         if effective_origin in ECHO_ORIGINS:
             return []
-        terms = lexical_terms(content)
+        terms = extract_trigger_terms(content)
         if not terms:
             return []
         first_hand = is_first_hand(effective_origin)
@@ -343,6 +386,15 @@ class CandidateIntake(CandidateTables):
                 " AND e.source_ref=? AND e.source_revision=?)"
             )
             not_linked_params = exclude_source
+        evidence_cap = ""
+        evidence_cap_params: tuple = ()
+        if not first_hand:
+            evidence_cap = (
+                " AND NOT EXISTS(SELECT 1 FROM candidate_evidence cap"
+                " WHERE cap.candidate_ref=l.candidate_ref AND cap.candidate_revision=l.candidate_revision"
+                " LIMIT 1 OFFSET ?)"
+            )
+            evidence_cap_params = (MAX_NON_FIRST_HAND_EVIDENCE - 1,)
         conn = self._read()
         # Non-first-hand outputs never schedule evaluations; cap their candidate scan so long assistant drafts
         # or tool transcripts do not read thousands of claim_versions overflow pages during a live capture.
@@ -359,7 +411,7 @@ class CandidateIntake(CandidateTables):
                 WHERE {context}
                   AND l.scope_id=? AND l.project_id IS ? AND l.branch_id IS ?
                   AND c.current_revision=l.candidate_revision AND c.read_blocked=0 AND c.suppressed=0
-                  AND {reachable_sql("l.")}{not_linked}
+                  AND {reachable_sql("l.")}{not_linked}{evidence_cap}
                 ORDER BY l.updated_at,l.candidate_ref,l.candidate_revision LIMIT ?)""",
             (
                 json.dumps(terms, ensure_ascii=False),
@@ -368,6 +420,7 @@ class CandidateIntake(CandidateTables):
                 project_id,
                 branch_id,
                 *not_linked_params,
+                *evidence_cap_params,
                 scan_limit,
             ),
         ).fetchone()
@@ -686,13 +739,19 @@ class CandidateIntake(CandidateTables):
         if type(limit) is not int or not 1 <= limit <= 8:
             raise ContractError("INPUT_INVALID", "candidate_backfill_limit")
         now = utc(now)
+        context, params = self._context("c.")
+        partition_key = hashlib.sha256(json.dumps(params, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        cursor_name = f"claim_backfill_1108:{partition_key}"
         conn = self._write()
         cursor = conn.execute(
-            "SELECT position_ref,position_revision,processed_count FROM candidate_scan_cursors WHERE cursor_name='claim_backfill_1108'"
+            "SELECT position_ref,position_revision,processed_count,completed FROM candidate_scan_cursors "
+            "WHERE cursor_name=?",
+            (cursor_name,),
         ).fetchone()
-        position_ref = cursor["position_ref"] if cursor else ""
+        if cursor is not None and int(cursor["completed"] or 0):
+            return 0
+        position_ref = str(cursor["position_ref"] or "") if cursor else ""
         position_revision = int(cursor["position_revision"] or 0) if cursor else 0
-        context, params = self._context("c.")
         rows = conn.execute(
             f"""SELECT c.claim_id,v.revision FROM claims c JOIN claim_versions v
                  ON v.claim_id=c.claim_id AND v.revision=c.current_revision
@@ -711,11 +770,18 @@ class CandidateIntake(CandidateTables):
         conn.execute(
             """INSERT INTO candidate_scan_cursors(
                 cursor_name,position_ref,position_revision,processed_count,completed,updated_at)
-                VALUES ('claim_backfill_1108',?,?,?,?,?)
+                VALUES (?,?,?,?,?,?)
                 ON CONFLICT(cursor_name) DO UPDATE SET position_ref=excluded.position_ref,
                     position_revision=excluded.position_revision,processed_count=excluded.processed_count,
                     completed=excluded.completed,updated_at=excluded.updated_at""",
-            (position_ref or None, position_revision or None, processed, int(len(rows) < limit), now),
+            (
+                cursor_name,
+                position_ref or (cursor["position_ref"] if cursor else None),
+                position_revision or (cursor["position_revision"] if cursor else None),
+                processed,
+                int(len(rows) < limit),
+                now,
+            ),
         )
         return len(rows)
 
@@ -764,19 +830,7 @@ def _speaks_to(payload, letters: str) -> bool:
 
 
 def _trigger_terms(candidate) -> tuple[str, ...]:
-    payload = candidate.payload
-    conditions = payload.get("conditions")
-    text = " ".join(
-        str(value)
-        for value in (
-            payload.get("subject", ""),
-            payload.get("predicate", ""),
-            payload.get("value_text", ""),
-            " ".join(conditions) if isinstance(conditions, list) else "",
-        )
-        if value
-    )
-    return lexical_terms(text)[:64]
+    return trigger_terms_for_payload(candidate.payload)
 
 
 __all__ = ["CandidateIntake"]

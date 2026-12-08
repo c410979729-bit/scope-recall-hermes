@@ -205,9 +205,13 @@ def _owner_grants(binding: InstanceBinding) -> dict[str, frozenset[tuple[str, st
         return {}
     grants = {}
     for record in payload["entries"]:
-        if record.get("host") not in ENTRY_HOSTS:
-            return {}
-        fields = {name: check(record.get(name)) for name, check in REQUIRED_FIELDS}
+        if not isinstance(record, dict) or record.get("host") not in ENTRY_HOSTS:
+            # Skip entries belonging to newer/unknown hosts instead of wiping grants for all known entries.
+            continue
+        try:
+            fields = {name: check(record.get(name)) for name, check in REQUIRED_FIELDS}
+        except (HermesIdentityError, KeyError, TypeError, ValueError):
+            continue
         speakers = {
             ("human", principal_ref("human", binding.installation_id, owner["platform"], owner["user_id"]))
             for owner in fields["owner_principals"]

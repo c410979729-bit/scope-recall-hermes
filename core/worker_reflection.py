@@ -14,6 +14,7 @@ from .language_resources import prompt_text
 from .reflection_policy import day_reset, finish_generation, reserve_call, utc
 from .reflection_storage import decode_observations, publish_observation, reflection_job, session_numbers
 from .reflection_validity import check_dependencies
+from .secret_patterns import safe_prefix_cut
 from .semantic_proposals import prepare_support
 from .worker_outcomes import (
     budget_left,
@@ -22,11 +23,20 @@ from .worker_outcomes import (
     defer_model_pass,
     finalize_work,
     hold_for_entry_state,
+    hold_for_private_mode,
     model_failure,
     provider_prepare_budget,
     stale_result,
     work_result,
 )
+
+
+class _StaleLeaseError(Exception):
+    """Internal rollback sentinel when a write transaction loses its work lease."""
+
+    def __init__(self, mutation) -> None:
+        self.outcome = work_result(mutation)
+        super().__init__(self.outcome)
 
 
 def reflection_messages(members, *, subject):
@@ -74,11 +84,15 @@ def _daily_hold(storage, clock, context, item, *, started, budget):
         )
 
 
-def process_reflection(storage, clock, context, item, *, model, started, budget):
+def process_reflection(storage, clock, context, item, *, model, started, budget, defer_code: str | None = None):
     """Run one durable stage, sharing the model port's per-pass call allowance."""
     finish = partial(finalize_work, storage, clock, context, item, started=started, budget=budget)
-    if not callable(getattr(model, "judge", None)):
-        return finish("retry", "model_unavailable")
+    if defer_code is not None or not callable(getattr(model, "judge", None)):
+        return (
+            _defer_paused_model(storage, clock, context, item, started=started, budget=budget, error_code=defer_code)
+            if defer_code is not None
+            else finish("retry", "model_unavailable")
+        )
     deferred = defer_model_pass(storage, clock, context, item, model, started=started, budget=budget)
     if deferred is not None:
         return deferred
@@ -108,7 +122,13 @@ def process_reflection(storage, clock, context, item, *, model, started, budget)
                     started,
                     request_end,
                     reflection_messages(
-                        [dict(m, content=s.event["content"][:512]) for m, s in zip(members, sources, strict=True)],
+                        [
+                            dict(
+                                m,
+                                content=s.event["content"][: safe_prefix_cut(s.event["content"], 512)],
+                            )
+                            for m, s in zip(members, sources, strict=True)
+                        ],
                         subject=model_subject(group["subject"], sources),
                     ),
                 )
@@ -138,8 +158,13 @@ def process_reflection(storage, clock, context, item, *, model, started, budget)
             budget=budget,
         )
     except (ContractError, ValueError, TypeError) as exc:
-        if getattr(exc, "field", None) in {"entry_state:paused", "reflection_daily_limit"}:
-            hold = hold_for_entry_state if getattr(exc, "field", None) == "entry_state:paused" else _daily_hold
+        field = getattr(exc, "field", None)
+        if field in {"private_mode", "entry_state:paused", "reflection_daily_limit"}:
+            hold = {
+                "private_mode": hold_for_private_mode,
+                "entry_state:paused": hold_for_entry_state,
+                "reflection_daily_limit": _daily_hold,
+            }[field]
             return hold(storage, clock, context, item, started=started, budget=budget)
         if getattr(exc, "code", None) in {"SOURCE_MISSING", "VERSION_CONFLICT", "ACCESS_DENIED"}:
             return _discard_stage(storage, clock, context, item, started=started, budget=budget)
@@ -148,63 +173,84 @@ def process_reflection(storage, clock, context, item, *, model, started, budget)
         return finish(*model_failure(exc))
 
 
+def _defer_paused_model(storage, clock, context, item, *, started, budget, error_code: str):
+    """Defer a paid reflection stage without burning attempts when consolidation is paused for this pass."""
+    left = budget_left(started, clock, budget)
+    if left <= 0:
+        return deadline_result(storage, context, item)
+    with storage.write(context, remaining_seconds=left) as tx:
+        now = clock.utc_now()
+        if not tx.work._verify_lease(*item.lease, now=now):
+            return stale_result(tx, item)
+        return work_result(
+            tx.work.defer_without_attempt(*item.lease, now=now, error_code=error_code, seconds=60),
+            error_code=error_code,
+        )
+
+
 def _publish_stage(storage, clock, context, item, prepared, *, started, budget):
     """Commit a paid stage once, only under unchanged sources, privacy and lease."""
     left = budget_left(started, clock, budget)
     if left <= 0:
         return deadline_result(storage, context, item)
     group, proposals, verdicts, rejections, entries = prepared
-    with storage.write(context, remaining_seconds=left) as tx:
-        if not tx.work._verify_lease(*item.lease, now=clock.utc_now()):
-            return stale_result(tx, item)
-        if paused_since(tx, entries):
-            return work_result(
-                tx.work.defer_without_attempt(*item.lease, now=clock.utc_now(), error_code="entry_paused", seconds=60),
-                error_code="entry_paused",
-            )
-        members = json.loads(group["manifest_json"])
-        check_dependencies(tx, members, group["signature"], now=clock.utc_now())
-        index = group["next_proposal"]
-        if group["proposals_json"] is None:
-            finish_generation(tx, group["group_key"], empty=not proposals)
-            for rejected in rejections:
-                tx._check().execute(
-                    "INSERT INTO reflection_rejections VALUES(?,?,?,?,?)",
-                    (
-                        item.subject_ref,
-                        item.subject_revision,
-                        rejected["candidate"],
-                        rejected["reason"],
-                        clock.utc_now(),
-                    ),
-                )
-            tx._check().execute(
-                "UPDATE reflection_groups SET proposals_json=? WHERE group_key=?",
-                (json.dumps(proposals), group["group_key"]),
-            )
-        else:
-            failure = next((v.failure_code for v in verdicts if v.failure_code), None)
-            unavailable = any(v.state.startswith("unavailable") for v in verdicts)
-            if failure or unavailable:
-                code = failure or "DEADLINE_EXCEEDED"
+    try:
+        with storage.write(context, remaining_seconds=left) as tx:
+            now = clock.utc_now()
+            if not tx.work._verify_lease(*item.lease, now=now):
+                return stale_result(tx, item)
+            if paused_since(tx, entries):
                 return work_result(
-                    tx.work.fail(*item.lease, now=clock.utc_now(), error_code=code, recoverable=True),
-                    error_code=code,
+                    tx.work.defer_without_attempt(*item.lease, now=now, error_code="entry_paused", seconds=60),
+                    error_code="entry_paused",
                 )
-            with using_support(verdicts):
-                publish_observation(tx, group, proposals[index], now=clock.utc_now())
-            index += 1
-            tx._check().execute(
-                "UPDATE reflection_groups SET next_proposal=? WHERE group_key=?", (index, group["group_key"])
-            )
-        if index < len(proposals):
-            return work_result(
-                tx.work.defer_without_attempt(
-                    *item.lease, now=clock.utc_now(), error_code="reflection_stage", seconds=0
+            members = json.loads(group["manifest_json"])
+            check_dependencies(tx, members, group["signature"], now=now)
+            index = group["next_proposal"]
+            if group["proposals_json"] is None:
+                finish_generation(tx, group["group_key"], empty=not proposals)
+                for rejected in rejections:
+                    tx._check().execute(
+                        "INSERT INTO reflection_rejections VALUES(?,?,?,?,?)",
+                        (
+                            item.subject_ref,
+                            item.subject_revision,
+                            rejected["candidate"],
+                            rejected["reason"],
+                            now,
+                        ),
+                    )
+                tx._check().execute(
+                    "UPDATE reflection_groups SET proposals_json=? WHERE group_key=?",
+                    (json.dumps(proposals), group["group_key"]),
                 )
-            )
-        tx._check().execute("UPDATE reflection_groups SET job_ref=NULL WHERE group_key=?", (group["group_key"],))
-        return work_result(tx.work.complete(*item.lease, now=clock.utc_now()))
+            else:
+                failure = next((v.failure_code for v in verdicts if v.failure_code), None)
+                unavailable = any(v.state.startswith("unavailable") for v in verdicts)
+                if failure or unavailable:
+                    code = failure or "DEADLINE_EXCEEDED"
+                    mutation = tx.work.fail(*item.lease, now=now, error_code=code, recoverable=True)
+                    if mutation.disposition == "stale":
+                        raise _StaleLeaseError(mutation)
+                    return work_result(mutation, error_code=code)
+                with using_support(verdicts):
+                    publish_observation(tx, group, proposals[index], now=now)
+                index += 1
+                tx._check().execute(
+                    "UPDATE reflection_groups SET next_proposal=? WHERE group_key=?", (index, group["group_key"])
+                )
+            if index < len(proposals):
+                mutation = tx.work.defer_without_attempt(*item.lease, now=now, error_code="reflection_stage", seconds=0)
+                if mutation.disposition == "stale":
+                    raise _StaleLeaseError(mutation)
+                return work_result(mutation)
+            tx._check().execute("UPDATE reflection_groups SET job_ref=NULL WHERE group_key=?", (group["group_key"],))
+            mutation = tx.work.complete(*item.lease, now=now)
+            if mutation.disposition == "stale":
+                raise _StaleLeaseError(mutation)
+            return work_result(mutation)
+    except _StaleLeaseError as exc:
+        return exc.outcome
 
 
 def _discard_stage(storage, clock, context, item, *, started, budget):

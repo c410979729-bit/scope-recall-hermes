@@ -6,7 +6,6 @@ import json
 import math
 import os
 import sqlite3
-import stat
 import sys
 import threading
 import time
@@ -27,6 +26,7 @@ from .deadline import remaining_seconds as request_remaining_seconds
 from .delete_storage import watch_mirrored_tombstones
 from .file_lock import advisory_file_lock
 from .restore import restore_pending
+from .retained_artifacts import extended_path, is_link_reparse, is_macos_system_symlink
 from .schema import (
     APPLICATION_ID,
     PRIVATE_INTERVALS_STATEMENT,
@@ -68,6 +68,8 @@ from .schema import (
     upgrade_1133,
     upgrade_1134,
     upgrade_1135,
+    upgrade_1136,
+    upgrade_1137,
 )
 from .source_records import clear_body_scan_receipts
 from .store_upgrade import UPGRADE_LOCK, recover_upgrade_snapshot, upgrade_in_progress, upgrade_store
@@ -121,6 +123,8 @@ SCHEMA_MIGRATIONS = dict(
             upgrade_1133,
             upgrade_1134,
             upgrade_1135,
+            upgrade_1136,
+            upgrade_1137,
         ),
         strict=True,
     )
@@ -152,13 +156,22 @@ def _directory(path: Path) -> str:
 #: rows on a 1.4 GB store, which no hook can carry and every worker pass can.
 HEAVY_UPGRADE_BYTES = 100_000_000
 HEAVY_UPGRADE_SECONDS = 60.0
+#: Multi-gigabyte stores need a budget proportional to store size so a bounded
+#: 180 s worker pass does not repeatedly enter a doomed snapshot before timing out.
+SCALED_UPGRADE_BYTES = 2_000_000_000
+SCALED_UPGRADE_SECONDS_PER_GB = 40.0
 
 
 def upgrade_fits(store_bytes: int, remaining_seconds: float | None) -> bool:
     """Whether an open with this budget may bring a store of this size forward."""
-    return store_bytes < HEAVY_UPGRADE_BYTES or (
-        remaining_seconds is not None and remaining_seconds >= HEAVY_UPGRADE_SECONDS
-    )
+    if store_bytes < HEAVY_UPGRADE_BYTES:
+        return True
+    if remaining_seconds is None:
+        return False
+    required = HEAVY_UPGRADE_SECONDS
+    if store_bytes > SCALED_UPGRADE_BYTES:
+        required = max(required, (store_bytes / 1_000_000_000) * SCALED_UPGRADE_SECONDS_PER_GB)
+    return remaining_seconds >= required
 
 
 def _store_bytes(conn: sqlite3.Connection) -> int:
@@ -203,8 +216,13 @@ def _ensure_wal(conn: sqlite3.Connection) -> None:
     Backups (maintenance/backup.py) already write their snapshot in rollback
     mode, and every read-only open reads a WAL store in every file state.
     """
-    if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
-        conn.execute("PRAGMA journal_mode=WAL")
+    mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+    if mode != "wal":
+        mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower()
+    if mode == "wal":
+        # WAL mode is crash-safe with synchronous=NORMAL while avoiding per-commit NTFS full flushes that stall leases.
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA wal_autocheckpoint=2000")
 
 
 class SQLiteStorage:
@@ -238,6 +256,7 @@ class SQLiteStorage:
         #: the store and the recalls and worker passes over it keep one time.
         self.monotonic = clock if clock is not None else time.monotonic
         self.__pending_close: list[sqlite3.Connection] = []
+        self.__pending_close_lock = threading.Lock()
         #: Optional runtime-owned scheduling edge; core never imports a worker launcher.
         self.on_upgrade_pending: Callable[[], object] | None = None
         #: Late-bound vector read port owned by the composition root.
@@ -259,19 +278,27 @@ class SQLiteStorage:
         return self.__binding.data_directory / "memory.sqlite3"
 
     def _path_check(self) -> None:
-        # Reject any symlink/junction ancestor, including read-only opens.
+        # Reject any symlink/junction ancestor (except Apple's root /var, /tmp, /etc links on macOS),
+        # including read-only opens.
         for path in (self.path, *self.path.parents):
             try:
-                info = path.lstat()
+                target = extended_path(path) if (os.name == "nt" and len(os.fspath(path)) >= 240) else path
+                info = target.lstat()
             except FileNotFoundError:
                 continue
             # Both flags come from one native record. Re-read it on every open:
             # path safety is live, even when the stored schema is unchanged.
-            junction = getattr(info, "st_reparse_tag", None) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
-            if stat.S_ISLNK(info.st_mode) or junction:
+            if is_link_reparse(info):
+                if is_macos_system_symlink(path):
+                    continue
                 raise ContractError("IDENTITY_UNBOUND", "data_directory")
-        if _directory(self.binding.data_directory.resolve()) != _directory(self.binding.data_directory):
-            raise ContractError("IDENTITY_UNBOUND", "data_directory")
+        resolved = _directory(self.binding.data_directory.resolve())
+        declared = _directory(self.binding.data_directory)
+        if resolved != declared:
+            # On macOS, /var -> /private/var and /tmp -> /private/tmp shift the resolved prefix by "/private".
+            parents = (self.binding.data_directory, *self.binding.data_directory.parents)
+            if not (any(is_macos_system_symlink(parent) for parent in parents) and resolved == "/private" + declared):
+                raise ContractError("IDENTITY_UNBOUND", "data_directory")
 
     def _context_check(self, context: TrustedContext) -> None:
         if not isinstance(context, TrustedContext) or context.binding != self.binding:
@@ -310,13 +337,20 @@ class SQLiteStorage:
         timeout = self._timeout(remaining_seconds)
         # A failed close cannot silently abandon an acquired writer lease. No
         # new connection is opened until the prior close succeeds.
-        while self.__pending_close:
-            pending = self.__pending_close[-1]
+        while True:
+            with self.__pending_close_lock:
+                pending = self.__pending_close[-1] if self.__pending_close else None
+            if pending is None:
+                break
             try:
                 pending.close()
             except BaseException as exc:
                 raise ContractError("STORAGE_UNAVAILABLE", "connection_cleanup") from exc
-            self.__pending_close.pop()
+            with self.__pending_close_lock:
+                if self.__pending_close and self.__pending_close[-1] is pending:
+                    self.__pending_close.pop()
+                elif pending in self.__pending_close:
+                    self.__pending_close.remove(pending)
         self._path_check()
         if not restoring and not coordinating and upgrade_in_progress(self.binding.data_directory):
             raise ContractError("SCHEMA_UNSUPPORTED", "upgrade_in_progress")
@@ -417,7 +451,8 @@ class SQLiteStorage:
         try:
             conn.close()
         except BaseException as cleanup:
-            self.__pending_close.append(conn)
+            with self.__pending_close_lock:
+                self.__pending_close.append(conn)
             if original is None:
                 raise
             _cleanup_error(original, cleanup, "close")
@@ -545,6 +580,7 @@ class SQLiteStorage:
             with suppress(sqlite3.Error):
                 conn.execute("PRAGMA busy_timeout=0")
                 _ensure_wal(conn)
+                conn.execute("PRAGMA optimize")
         except BaseException as exc:
             try:
                 if conn.in_transaction:
@@ -630,7 +666,8 @@ class SQLiteStorage:
         make every transaction recheck the structural state.
         """
         try:
-            info = self.path.stat()
+            io_path = extended_path(self.path) if os.name == "nt" and len(os.fspath(self.path)) >= 240 else self.path
+            info = io_path.stat()
         except FileNotFoundError:
             return None
         return (

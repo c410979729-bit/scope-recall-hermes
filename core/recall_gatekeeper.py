@@ -9,7 +9,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
-from .capture_filters import redact_secret_text, without_private
+from .capture_filters import redact_secret_text, unwrap_codex_question_reply, without_private
 from .events import lexical_terms
 from .recall_budget import estimate_tokens
 from .recall_policy import asked_terms, asks_without_answering
@@ -180,7 +180,8 @@ def _candidate_text(obj: RetrievedObject) -> str:
             ):
                 return REDACTED_SECRET
             return _episode_text(payload) if obj.kind == "episode" else _claim_text(payload)
-    return scrub_for_external_gatekeeper(obj.content)
+    raw = unwrap_codex_question_reply(obj.content)
+    return scrub_for_external_gatekeeper(obj.content if raw is None else raw)
 
 
 def neutral_provenance_label(
@@ -334,7 +335,8 @@ def _focus_event_sentences(text: str, query: str, matched_terms: tuple[str, ...]
         hits = len(qterms.intersection(_focus_stem(term) for term in lexical_terms(sentence)))
         declarative = not asks_without_answering(sentence)
         scored.append((hits, declarative, -index, sentence))
-    best_hits, best_decl, _neg_idx, best_sent = max(scored)
+    best_hits, best_decl, neg_idx, best_sent = max(scored)
+    best_idx = -neg_idx
     first_hits, first_decl = scored[0][0], scored[0][1]
     if best_hits == 0 or (best_hits <= first_hits and (first_decl or not best_decl)):
         return cleaned
@@ -343,7 +345,7 @@ def _focus_event_sentences(text: str, query: str, matched_terms: tuple[str, ...]
         return cleaned
     # Keep the best-matching sentence first so an unrelated opener or greeting cannot dilute cross-encoder scoring.
     if best_hits >= 2 or first_hits == 0 or not first_decl:
-        rest = [sentence for sentence in sentences if sentence != best_sent]
+        rest = [sentence for idx, sentence in enumerate(sentences) if idx != best_idx]
         return f"{prefix}{' '.join((best_sent, *rest))}"
     return cleaned
 

@@ -33,6 +33,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Any, Iterator
 
+from .retained_artifacts import extended_path
+
+
+def _io_path(path: Path) -> Path:
+    return extended_path(path) if os.name == "nt" and len(os.fspath(path)) >= 240 else path
+
+
 try:  # pragma: no cover - exercised on POSIX hosts
     import fcntl as _fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
@@ -377,7 +384,7 @@ def read_truth_writer_owner(storage_dir: Path) -> dict[str, Any]:
 
     _, info_path = _lease_paths(Path(storage_dir))
     try:
-        payload = json.loads(info_path.read_text(encoding="utf-8"))
+        payload = json.loads(_io_path(info_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     if not isinstance(payload, dict):
@@ -406,12 +413,12 @@ def try_lock_exclusive_nonblocking(handle: IO[bytes]) -> bool:
             return False
     windows_locking = getattr(_msvcrt, "locking", None) if _msvcrt is not None else None
     if callable(windows_locking):
-        handle.seek(0, 2)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
         try:
+            handle.seek(0, 2)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
             windows_locking(handle.fileno(), int(getattr(_msvcrt, "LK_NBLCK")), 1)
             return True
         except OSError:
@@ -522,7 +529,7 @@ class TruthWriterLease:
         # onto two keys.
         with registry_lock:
             try:
-                self._lease_path.parent.mkdir(parents=True, exist_ok=True)
+                _io_path(self._lease_path.parent).mkdir(parents=True, exist_ok=True)
             except OSError:
                 logger.warning("Scope Recall writer lease file unavailable")
                 return _busy("lease_file_error")
@@ -544,11 +551,20 @@ class TruthWriterLease:
                     "owner": _sanitized_owner(self._role),
                 }
             try:
-                handle = self._lease_path.open("a+b")
+                handle = _io_path(self._lease_path).open("a+b")
             except OSError:
                 logger.warning("Scope Recall writer lease file unavailable")
                 return _busy("lease_file_error")
-            if try_lock_exclusive_nonblocking(handle):
+            locked = False
+            try:
+                locked = try_lock_exclusive_nonblocking(handle)
+            except BaseException:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+                raise
+            if locked:
                 state = _ProcessLeaseState(handle)
                 if self._role == "truth_connection":
                     # Connection-first authority is a pin, not a named holder.
@@ -635,7 +651,7 @@ class TruthWriterLease:
                 self._acquired_pid = None
                 return
             try:
-                self._info_path.unlink(missing_ok=True)
+                _io_path(self._info_path).unlink(missing_ok=True)
             except OSError:  # pragma: no cover - stale info is diagnostic only
                 pass
             handle = state.handle
@@ -658,7 +674,7 @@ class TruthWriterLease:
 
     def _write_owner_info(self) -> None:
         try:
-            self._info_path.write_text(
+            _io_path(self._info_path).write_text(
                 json.dumps(_sanitized_owner(self._role), ensure_ascii=False, sort_keys=True),
                 encoding="utf-8",
             )

@@ -32,6 +32,7 @@ from scope_recall.core.restore import restore_pending, snapshot_schema_supported
 from scope_recall.core.schema import SCHEMA_VERSION, UPGRADE_CHAIN, stale_header_schema
 from scope_recall.core.storage import SQLiteStorage
 from scope_recall.core.store_upgrade import read_upgrade_state, upgrade_in_progress
+from scope_recall.core.truth_connection import connect_readonly_sqlite
 from scope_recall.core.vector_failure import vector_failure_label
 from scope_recall.runtime.model_budget import embedding_calls, provider_holds
 from scope_recall.vector.compaction import instance_vector_footprints
@@ -55,7 +56,7 @@ def _seconds_since(stamp: Any) -> float | None:
 
 def read_journal_mode(db_path: Path) -> str | None:
     with suppress(sqlite3.Error, OSError, ValueError):
-        with closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5)) as db:
+        with closing(connect_readonly_sqlite(db_path, timeout=5)) as db:
             return str(db.execute("PRAGMA journal_mode").fetchone()[0]).lower()
     return None
 
@@ -63,7 +64,7 @@ def read_journal_mode(db_path: Path) -> str | None:
 def schema_on_disk(db_path: Path) -> int | None:
     """The store's own schema stamp, read without opening it as a store."""
     with suppress(sqlite3.Error, OSError, ValueError):
-        with closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5)) as db:
+        with closing(connect_readonly_sqlite(db_path, timeout=5)) as db:
             return int(db.execute("PRAGMA user_version").fetchone()[0])
     return None
 
@@ -71,7 +72,7 @@ def schema_on_disk(db_path: Path) -> int | None:
 def recorded_schema_under_stale_header(db_path: Path) -> int | None:
     """The schema the store records when its header was overwritten (``core.schema.stale_header_schema``)."""
     with suppress(sqlite3.Error, OSError, ValueError):
-        with closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5)) as db:
+        with closing(connect_readonly_sqlite(db_path, timeout=5)) as db:
             return stale_header_schema(db)
     return None
 
@@ -79,7 +80,7 @@ def recorded_schema_under_stale_header(db_path: Path) -> int | None:
 def _embedded_objects(db_path: Path) -> int | None:
     """Finished embed work, read through a separate read-only connection."""
     with suppress(sqlite3.Error, OSError, ValueError):
-        with closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5)) as db:
+        with closing(connect_readonly_sqlite(db_path, timeout=5)) as db:
             return int(
                 db.execute("SELECT COUNT(*) FROM work_items WHERE work_type='embed' AND state='done'").fetchone()[0]
                 or 0
@@ -90,7 +91,7 @@ def _embedded_objects(db_path: Path) -> int | None:
 def _expired_vectors(db_path: Path) -> dict[str, int] | None:
     """Tool-output vectors the retention pass expired, by reason (``runtime/vector_retention.py``)."""
     with suppress(sqlite3.Error, OSError, ValueError):
-        with closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5)) as db:
+        with closing(connect_readonly_sqlite(db_path, timeout=5)) as db:
             return {
                 str(reason): int(count)
                 for reason, count in db.execute(
@@ -520,6 +521,131 @@ def _private_status(report, transaction):
     return moment
 
 
+_DOCTOR_STORAGE_TOTAL_BUDGET_S = 8.0
+_DOCTOR_SECTION_BUDGET_S = 2.5
+
+
+def _run_with_query_budget(conn: sqlite3.Connection, budget_seconds: float, fn, default):
+    """Run one read-only SQLite diagnostic step under a hard wall-clock progress-handler deadline."""
+    if budget_seconds <= 0:
+        return default, True
+    deadline = time.monotonic() + budget_seconds
+    conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
+    try:
+        return fn(), False
+    except sqlite3.OperationalError as exc:
+        if "interrupted" in str(exc).lower():
+            return default, True
+        raise
+    finally:
+        conn.set_progress_handler(None, 0)
+
+
+def _collect_bounded_sections(
+    report: DoctorReport,
+    transaction,
+    conn: sqlite3.Connection,
+    binding,
+    section_budget,
+    timed_out_sections: list[str],
+) -> tuple[tuple[int | None, int | None], Any]:
+    """Run secondary storage diagnostics under per-section budgets so doctor stays responsive."""
+    growth: tuple[int | None, int | None] = (None, None)
+
+    def _run_section(name: str, cap: float, query, default):
+        value, timed_out = _run_with_query_budget(conn, section_budget(cap), query, default)
+        if timed_out:
+            timed_out_sections.append(name)
+        return value, timed_out
+
+    staged_progress = DoctorReport(host=report.host, status=report.status)
+    _, ep_to = _run_section(
+        "entry_progress", 2.0, lambda: _entry_and_derived_progress(staged_progress, transaction, binding), None
+    )
+    if not ep_to:
+        report.entries = staged_progress.entries
+        report.capture_inbox = staged_progress.capture_inbox
+        report.capture_inbox_blocked = staged_progress.capture_inbox_blocked
+        report.capture_inbox_given_up = staged_progress.capture_inbox_given_up
+        report.injection_quarantined = staged_progress.injection_quarantined
+        report.injection_pending_review = staged_progress.injection_pending_review
+        report.injection_review = staged_progress.injection_review
+        report.injection_scan_deadlines = staged_progress.injection_scan_deadlines
+        report.reflections = staged_progress.reflections
+        report.summaries = staged_progress.summaries
+        report.checks.extend(staged_progress.checks)
+        report.capability_gaps.extend(staged_progress.capability_gaps)
+    report.recent_work_errors = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT work_id,lease_token,stage,error_code,error_field,recorded_at "
+            "FROM work_error_details ORDER BY detail_id DESC LIMIT 16"
+        )
+    ]
+    moment = _private_status(report, transaction)
+    hour_ago = (moment - timedelta(hours=1)).isoformat()
+    growth_row, growth_to = _run_section(
+        "source_growth",
+        2.0,
+        lambda: conn.execute(
+            "SELECT (SELECT count(*) FROM source_events WHERE persisted_at>=?),"
+            "(SELECT count(*) FROM source_events WHERE persisted_at>=?)",
+            ((moment - timedelta(days=1)).isoformat(), (moment - timedelta(days=7)).isoformat()),
+        ).fetchone(),
+        None,
+    )
+    if not growth_to and growth_row is not None:
+        growth = (int(growth_row[0] or 0), int(growth_row[1] or 0))
+    trunc_val, _ = _run_section(
+        "output_truncations",
+        1.5,
+        lambda: conn.execute(
+            "SELECT count(*) FROM work_error_details WHERE error_field='model_output_truncated' AND recorded_at>=?",
+            (hour_ago,),
+        ).fetchone()[0],
+        0,
+    )
+    report.recent_output_truncations = int(trunc_val or 0)
+    report.extraction_outcomes, _ = _run_section(
+        "extraction_outcomes",
+        1.5,
+        lambda: dict(
+            conn.execute("SELECT disposition,count(*) FROM consolidation_outcomes GROUP BY disposition").fetchall()
+        ),
+        {},
+    )
+    review_val, _ = _run_section(
+        "needs_review_work",
+        1.5,
+        lambda: conn.execute(NEEDS_REVIEW_COUNT).fetchone()[0],
+        0,
+    )
+    report.needs_review_work = int(review_val or 0)
+    candidates, _ = _run_section("candidate_queue", 1.5, lambda: _candidate_queue_checks(report, transaction), None)
+    # Debouncing raises pending_evaluation on purpose, so split that
+    # number: waiting inside the quiet window is health, waiting past it
+    # with no sweep having run is not.
+    report.candidate_settling, _ = _run_section(
+        "candidate_settling",
+        2.5,
+        lambda: transaction.candidates.settling_summary(now=datetime.now(UTC).isoformat()),
+        {},
+    )
+    report.embedding_respace = transaction.work.respace_run()
+    report.embedding_health = transaction.work.embed_queue()
+    cutoff = (datetime.now(UTC) - timedelta(hours=UNREACHED_HOURS)).isoformat()
+    report.unreached, _ = _run_section(
+        "unreached",
+        1.5,
+        lambda: [
+            *transaction.work.due_unreached(before=cutoff),
+            *transaction.candidates.settled_unreached(before=cutoff),
+        ],
+        [],
+    )
+    return growth, candidates
+
+
 def check_storage(report: DoctorReport, binding, data_directory: Path, *, restoring: bool = False) -> bool:
     """Copy the store's queue, source and candidate status onto the report.
 
@@ -536,56 +662,55 @@ def check_storage(report: DoctorReport, binding, data_directory: Path, *, restor
     if not restoring and _unopened(report, data_directory):
         return False
     context = TrustedContext(binding, "doctor-readonly", binding.scope_ids, "origin_unknown")
+    timed_out_sections: list[str] = []
+    growth: tuple[int | None, int | None] = (None, None)
+    candidates = None
+    total_deadline = time.monotonic() + _DOCTOR_STORAGE_TOTAL_BUDGET_S
+
+    def section_budget(cap: float = _DOCTOR_SECTION_BUDGET_S) -> float:
+        return min(cap, max(0.0, total_deadline - time.monotonic()))
+
     try:
         core = MemoryCore(CoreConfig(binding), storage=SQLiteStorage(binding, upgrade_on_open=False))
         with core.storage._transaction(
             context, writable=False, remaining_seconds=10, restoring=restoring
         ) as transaction:
-            status = transaction.status(include_all_projects=True, include_admission=True)
             conn = transaction._check()
-            _entry_and_derived_progress(report, transaction, binding)
-            report.recent_work_errors = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT work_id,lease_token,stage,error_code,error_field,recorded_at FROM work_error_details ORDER BY detail_id DESC LIMIT 16"
-                )
-            ]
-            moment = _private_status(report, transaction)
-            hour_ago = (moment - timedelta(hours=1)).isoformat()
-            growth = conn.execute(
-                "SELECT sum(persisted_at>=?),sum(persisted_at>=?) FROM source_events",
-                ((moment - timedelta(days=1)).isoformat(), (moment - timedelta(days=7)).isoformat()),
-            ).fetchone()
-            report.recent_output_truncations = conn.execute(
-                "SELECT count(*) FROM work_error_details WHERE error_field='model_output_truncated' AND recorded_at>=?",
-                (hour_ago,),
-            ).fetchone()[0]
-            report.extraction_outcomes = dict(
-                conn.execute("SELECT disposition,count(*) FROM consolidation_outcomes GROUP BY disposition").fetchall()
+            status, status_to = _run_with_query_budget(
+                conn,
+                section_budget(3.0),
+                lambda: transaction.status(include_all_projects=True, include_admission=True),
+                None,
             )
-            report.needs_review_work = conn.execute(NEEDS_REVIEW_COUNT).fetchone()[0]
-            candidates = _candidate_queue_checks(report, transaction)
-            # Debouncing raises pending_evaluation on purpose, so split that
-            # number: waiting inside the quiet window is health, waiting past it
-            # with no sweep having run is not.
-            report.candidate_settling = transaction.candidates.settling_summary(now=datetime.now(UTC).isoformat())
-            report.embedding_respace = transaction.work.respace_run()
-            report.embedding_health = transaction.work.embed_queue()
-            cutoff = (datetime.now(UTC) - timedelta(hours=UNREACHED_HOURS)).isoformat()
-            report.unreached = [
-                *transaction.work.due_unreached(before=cutoff),
-                *transaction.candidates.settled_unreached(before=cutoff),
-            ]
+            if status_to or status is None:
+                timed_out_sections.append("status_admission")
+                status, _ = _run_with_query_budget(
+                    conn,
+                    section_budget(1.5),
+                    lambda: transaction.status(include_all_projects=True, include_admission=False),
+                    None,
+                )
+            if status is None:
+                report.capability_gaps.append("storage_read:TimeoutError")
+                record_check(report, "storage_status", "timed_out", "status query exceeded doctor budget")
+                return False
+            growth, candidates = _collect_bounded_sections(
+                report, transaction, conn, binding, section_budget, timed_out_sections
+            )
     except Exception as exc:  # noqa: BLE001 - an unreadable store is a finding, not a crash.
         report.capability_gaps.append(f"storage_read:{type(exc).__name__}")
         record_check(report, "storage_status", "unavailable", type(exc).__name__)
         return False
 
+    if timed_out_sections:
+        report.capability_gaps.append("storage_diagnostics_partial")
+        record_check(report, "storage_diagnostics_budget", "partial", "timed_out=" + ",".join(timed_out_sections))
+
     report.schema_version = status.schema_version
     report.memory_epoch = status.memory_epoch
     report.sources = status.sources
-    report.sources_last_24h = int(growth[0] or 0)
-    report.sources_last_7d = int(growth[1] or 0)
+    report.sources_last_24h = growth[0]
+    report.sources_last_7d = growth[1]
     report.pending_work = status.pending_work
     report.failed_work = status.failed_work
     # Only meaningful next to a failure count; stays None on a clean queue.
@@ -603,6 +728,13 @@ def check_storage(report: DoctorReport, binding, data_directory: Path, *, restor
             report.capability_gaps.append("work_timestamp_invalid")
         else:
             report.oldest_pending_age_seconds = max(0, age)
+    _apply_candidate_counts(report, candidates)
+    return True
+
+
+def _apply_candidate_counts(report: DoctorReport, candidates: Any) -> None:
+    if candidates is None:
+        return
     report.candidate_pending_evaluation = candidates.pending_evaluation
     report.candidate_waiting_evidence = candidates.waiting_evidence
     report.candidate_dormant = candidates.dormant
@@ -613,7 +745,6 @@ def check_storage(report: DoctorReport, binding, data_directory: Path, *, restor
     report.candidate_budget_paused = candidates.budget_paused
     report.candidate_capability_unavailable = candidates.capability_unavailable
     report.candidate_oldest_waiting_at = candidates.oldest_waiting_at
-    return True
 
 
 def _directory_bytes(path: Path) -> int:
@@ -636,13 +767,16 @@ def check_footprint(report: DoctorReport, data_directory: Path, config) -> None:
             store += (data_directory / name).stat().st_size
     report.store_bytes = store
     report.vector_bytes = _directory_bytes(data_directory / "vectors")
+    snapshot_bytes = _directory_bytes(data_directory / "upgrade-snapshots")
     detail = f"store {store / 1e6:.0f} MB, vectors {report.vector_bytes / 1e6:.0f} MB"
+    if snapshot_bytes:
+        detail += f", upgrade_snapshots {snapshot_bytes / 1e6:.0f} MB"
     if report.sources_last_24h is not None:
         detail += f", sources +{report.sources_last_24h} in 24h, +{report.sources_last_7d} in 7d"
     budget = getattr(config, "storage_budget_bytes", 0) if config is not None else 0
     if budget:
         report.storage_budget_bytes = budget
-        used = store + report.vector_bytes
+        used = store + report.vector_bytes + snapshot_bytes
         detail += f", budget {budget / 1e6:.0f} MB ({used / budget:.0%} used)"
         if used > budget:
             report.capability_gaps.append("storage_budget_exceeded")
@@ -654,7 +788,7 @@ def check_footprint(report: DoctorReport, data_directory: Path, config) -> None:
 def _finished_derived_work(db_path: Path) -> int:
     """Embeddings and consolidations the worker finished, read through a separate read-only connection."""
     with suppress(sqlite3.Error, OSError, ValueError):
-        with closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5)) as db:
+        with closing(connect_readonly_sqlite(db_path, timeout=5)) as db:
             return int(
                 db.execute(
                     "SELECT count(*) FROM work_items WHERE state='done' AND work_type IN ('embed','consolidate')"
@@ -875,8 +1009,20 @@ def check_backlog(report: DoctorReport, wake_seconds: float | None) -> None:
         report.capability_gaps.append("source_processing_deferred")
 
 
+def _section_timed_out(report: DoctorReport, section: str) -> bool:
+    for check in report.checks:
+        if check.get("name") == "storage_diagnostics_budget":
+            detail = str(check.get("detail") or "")
+            if "timed_out=" in detail and section in detail.split("timed_out=", 1)[1].split(","):
+                return True
+    return False
+
+
 def check_candidates(report: DoctorReport) -> None:
     """One line for the candidate pipeline, naming the most pressing state first."""
+    if _section_timed_out(report, "candidate_queue"):
+        record_check(report, "candidate_processing", "timed_out", "candidate queue counts exceeded doctor budget")
+        return
     if report.candidate_capability_unavailable:
         record_check(
             report, "candidate_processing", "capability_unavailable", str(report.candidate_capability_unavailable)
@@ -1003,7 +1149,7 @@ def _check_subscription_ledger(report: DoctorReport) -> None:
 #: How many stored messages the owner never wrote the doctor names by ref.
 _OWNER_WORDS_REFS = 20
 #: How long the doctor reads the stored messages for them, before it says it did not finish.
-_OWNER_WORDS_SCAN_S = 10.0
+_OWNER_WORDS_SCAN_S = 2.5
 
 
 def _claude_code_reminder(origin: str, content: str) -> bool:
@@ -1067,9 +1213,7 @@ def check_owner_words(report: DoctorReport, host: str, data_directory: Path, ent
     count, refs, finished = 0, [], False
     deadline = time.monotonic() + _OWNER_WORDS_SCAN_S
     with suppress(sqlite3.Error, OSError, ValueError):
-        with closing(
-            sqlite3.connect(f"file:{(data_directory / 'memory.sqlite3').as_posix()}?mode=ro", uri=True, timeout=5)
-        ) as db:
+        with closing(connect_readonly_sqlite(data_directory / "memory.sqlite3", timeout=5)) as db:
             db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
             rows = db.execute(
                 f"""SELECT event_id,source_revision,origin,content FROM source_events

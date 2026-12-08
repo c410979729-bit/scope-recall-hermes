@@ -9,8 +9,14 @@ together, because ``begin_model_attempt`` will only accept the three in step.
 from __future__ import annotations
 
 from ..contracts import ContractError
-from .candidate_lifecycle import CandidateEvaluationSnapshot, candidate_model_subject, candidate_name_matches
+from .candidate_lifecycle import (
+    MAX_CANDIDATE_EVIDENCE,
+    CandidateEvaluationSnapshot,
+    candidate_model_subject,
+    candidate_name_matches,
+)
 from .candidate_tables import (
+    EFFECTIVE_ORIGIN_SQL,
     HEAD_COLUMNS,
     HEAD_JOINS,
     UNRESOLVED_SUBJECT_REASON,
@@ -188,8 +194,10 @@ class CandidateEvaluations(CandidateTables):
 
     def defer_entry(self, evaluation_id: int, work, *, now: str):
         """Release an uncalled attempt while one of its source entries is paused."""
-        self._release_attempt(evaluation_id, "entry_paused", "entry_paused")
-        return self._tx.work.defer_without_attempt(*work.lease, now=now, error_code="entry_paused", seconds=60)
+        mutation = self._tx.work.defer_without_attempt(*work.lease, now=now, error_code="entry_paused", seconds=60)
+        if mutation.disposition != "stale":
+            self._release_attempt(evaluation_id, "entry_paused", "entry_paused")
+        return mutation
 
     def defer_budget(self, evaluation_id: int, work, *, now: str, code: str):
         """No verdict was produced: hand the attempt back and park the work for an hour.
@@ -197,10 +205,7 @@ class CandidateEvaluations(CandidateTables):
         Either no request left the process, or the provider refused the account
         itself (``ACCOUNT_REFUSALS``), which answers before judging anything.
         """
-        self._record_error(work.work_id, work.lease_token, code, now)
-        self._release_attempt(evaluation_id, "budget_paused", code)
-        self._move_for(evaluation_id, "pending_evaluation", "budget_paused")
-        return self._tx.work.defer_without_attempt(
+        mutation = self._tx.work.defer_without_attempt(
             work.work_id,
             work.lease_token,
             work.lease_owner,
@@ -208,6 +213,12 @@ class CandidateEvaluations(CandidateTables):
             error_code=code,
             seconds=PROVIDER_RECHECK.delay(),
         )
+        if mutation.disposition == "stale":
+            return mutation
+        self._record_error(work.work_id, work.lease_token, code, now)
+        self._release_attempt(evaluation_id, "budget_paused", code)
+        self._move_for(evaluation_id, "pending_evaluation", "budget_paused")
+        return mutation
 
     def fail(
         self,
@@ -220,7 +231,6 @@ class CandidateEvaluations(CandidateTables):
         validation_code: str | None = None,
     ):
         """An explicit rejection has no usable result to replay."""
-        self._record_error(work.work_id, work.lease_token, validation_code or code, now, field)
         mutation = self._tx.work.fail(
             work.work_id,
             work.lease_token,
@@ -229,6 +239,9 @@ class CandidateEvaluations(CandidateTables):
             now=now,
             recoverable=retryable(code, candidate_attempted=True),
         )
+        if mutation.disposition == "stale":
+            return mutation
+        self._record_error(work.work_id, work.lease_token, validation_code or code, now, field)
         if mutation.disposition == "retry":
             self._release_attempt(evaluation_id, "retry_scheduled", code)
             self._move_for(evaluation_id, "pending_evaluation", "retry_scheduled", now=now)
@@ -241,6 +254,8 @@ class CandidateEvaluations(CandidateTables):
         if state not in {"resolved", "waiting_evidence", "archived"}:
             raise ContractError("INPUT_INVALID", "candidate_completion")
         mutation = self._tx.work.complete(work.work_id, work.lease_token, work.lease_owner, now=now)
+        if mutation.disposition == "stale":
+            return mutation
         self._close_evaluation(evaluation_id, state, reason, now, result_digest=result_digest)
         self._move_for(
             evaluation_id, state, reason, now=now, evaluated_at=now, dormant_at=now if state == "archived" else None
@@ -273,22 +288,58 @@ class CandidateEvaluations(CandidateTables):
         if ref != source_ref:
             if revision > 1:
                 conn.execute(
-                    """INSERT INTO candidate_evidence(
+                    f"""INSERT INTO candidate_evidence(
                         candidate_ref,candidate_revision,source_ref,source_revision,observed_at)
-                    SELECT candidate_ref,?,source_ref,source_revision,observed_at FROM candidate_evidence
-                    WHERE candidate_ref=? AND candidate_revision=(
+                    SELECT e.candidate_ref,?,e.source_ref,e.source_revision,e.observed_at
+                    FROM candidate_evidence e
+                    LEFT JOIN source_events s
+                      ON s.event_id=e.source_ref AND s.source_revision=e.source_revision
+                    WHERE e.candidate_ref=? AND e.candidate_revision=(
                         SELECT max(candidate_revision) FROM candidate_lifecycle
                         WHERE candidate_ref=? AND candidate_revision<?
-                    ) ON CONFLICT DO NOTHING""",
-                    (revision, ref, ref, revision),
+                    )
+                    ORDER BY ({EFFECTIVE_ORIGIN_SQL}='human_direct') DESC,
+                             e.observed_at DESC,e.source_ref,e.source_revision DESC
+                    LIMIT ? ON CONFLICT DO NOTHING""",
+                    (revision, ref, ref, revision, MAX_CANDIDATE_EVIDENCE),
                 )
             self._retire_evaluations(ref, revision, "superseded_by_inherited_verdict", now)
         conn.execute(
-            """INSERT INTO candidate_evidence(candidate_ref,candidate_revision,source_ref,source_revision,observed_at)
-            SELECT ?,?,source_ref,source_revision,observed_at FROM candidate_evidence
-            WHERE candidate_ref=? AND candidate_revision=? ON CONFLICT DO NOTHING""",
-            (ref, revision, source_ref, old_revision),
+            f"""INSERT INTO candidate_evidence(candidate_ref,candidate_revision,source_ref,source_revision,observed_at)
+            SELECT ?,?,e.source_ref,e.source_revision,e.observed_at
+            FROM candidate_evidence e
+            LEFT JOIN source_events s
+              ON s.event_id=e.source_ref AND s.source_revision=e.source_revision
+            WHERE e.candidate_ref=? AND e.candidate_revision=?
+            ORDER BY ({EFFECTIVE_ORIGIN_SQL}='human_direct') DESC,
+                     e.observed_at DESC,e.source_ref,e.source_revision DESC
+            LIMIT ? ON CONFLICT DO NOTHING""",
+            (ref, revision, source_ref, old_revision, MAX_CANDIDATE_EVIDENCE),
         )
+        # Keep merged cross-slot inheritance bounded at MAX_CANDIDATE_EVIDENCE while preserving newest first-hand rows.
+        if ref != source_ref:
+            keepers = conn.execute(
+                f"""SELECT e.source_ref,e.source_revision,e.observed_at
+                FROM candidate_evidence e
+                LEFT JOIN source_events s
+                  ON s.event_id=e.source_ref AND s.source_revision=e.source_revision
+                WHERE e.candidate_ref=? AND e.candidate_revision=?
+                ORDER BY ({EFFECTIVE_ORIGIN_SQL}='human_direct') DESC,
+                         e.observed_at DESC,e.source_ref,e.source_revision DESC
+                LIMIT ?""",
+                (ref, revision, MAX_CANDIDATE_EVIDENCE + 1),
+            ).fetchall()
+            if len(keepers) > MAX_CANDIDATE_EVIDENCE:
+                conn.execute(
+                    "DELETE FROM candidate_evidence WHERE candidate_ref=? AND candidate_revision=?",
+                    (ref, revision),
+                )
+                conn.executemany(
+                    "INSERT INTO candidate_evidence"
+                    "(candidate_ref,candidate_revision,source_ref,source_revision,observed_at)"
+                    " VALUES (?,?,?,?,?)",
+                    [(ref, revision, row[0], row[1], row[2]) for row in keepers[:MAX_CANDIDATE_EVIDENCE]],
+                )
         conn.execute(
             """INSERT INTO candidate_evaluations(candidate_ref,candidate_revision,evidence_fingerprint,
                 evidence_refs_json,rule_version,memory_epoch,state,reason,created_at,completed_at,
@@ -319,6 +370,8 @@ class CandidateEvaluations(CandidateTables):
 
     def obsolete(self, evaluation_id: int, work, *, now: str, reason: str):
         mutation = self._tx.work.mark_obsolete(work.work_id, work.lease_token, work.lease_owner, now=now)
+        if mutation.disposition == "stale":
+            return mutation
         self._close_evaluation(evaluation_id, "obsolete", reason, now, failure_code=reason)
         self._move_for(evaluation_id, "waiting_evidence", reason, now=now)
         return mutation

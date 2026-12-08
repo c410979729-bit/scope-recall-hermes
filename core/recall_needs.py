@@ -428,7 +428,8 @@ _HISTORY_OR_CHANGE = re.compile(
     r"|before\s+or\s+after|earlier\s+or\s+later"
     r"|how\s+many\s+(?:days|weeks|months|years)\s+(?:had\s+)?passed\s+between"
     r"|from\s+earliest\s+to\s+latest|chronological\s+order)\b"
-    r"|以前|之前(?:的|用|是|改|换)|先.{1,30}还是.{1,30}先|之前还是之后|比(?:以前|之前)(?:更|多|少)|从早到晚|先后顺序)",
+    r"|(?:以前|之前)(?:用(?:过|的)?|是|改(?:成|用)?|换(?:成|过)?|做过|版本|方案|配置)"
+    r"|原来(?:是|用)|先.{1,30}还是.{1,30}先|之前还是之后|比(?:以前|之前)(?:更|多|少)|从早到晚|先后顺序)",
     re.I,
 )
 _TWO_SIDED_PATTERNS = (
@@ -624,7 +625,6 @@ def asks_for_multiple_items(query: str) -> bool:
     return (
         _MULTIPLE_ITEMS.search(normalized) is not None
         or _asks_plural_enumeration(normalized)
-        or _HISTORY_OR_CHANGE.search(normalized) is not None
         or mentions(normalized, COMPARE_MARKERS)
     )
 

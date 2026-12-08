@@ -190,7 +190,7 @@ class Deletions:
             if target.kind == "claim":
                 aliases = conn.execute(
                     """SELECT DISTINCT c.claim_id FROM claims c JOIN claim_versions v USING(claim_id)
-                    WHERE json_extract(v.payload_json,'$.alias.target_ref')=?""",
+                    WHERE c.kind='alias' AND json_extract(v.payload_json,'$.alias.target_ref')=?""",
                     (target.ref,),
                 )
                 pending.extend(self.target(r[0]) for r in aliases)
@@ -343,7 +343,7 @@ class Deletions:
             physical_media="unverifiable",
         )
         conn.execute("UPDATE instance_meta SET memory_epoch=memory_epoch+1 WHERE singleton=1")
-        epoch = self._tx.status().memory_epoch
+        epoch = self._tx.memory_epoch()
         conn.execute(
             """INSERT INTO deletion_operations(operation_id,request_sha256,mode,scope_ids_json,project_id,branch_id,
             requested_refs_json,expected_revisions_json,created_at,memory_epoch,layers_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",

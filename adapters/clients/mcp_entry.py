@@ -106,23 +106,28 @@ def main(argv: list[str] | None = None) -> int:
             workspace=workspace,
             trusted_runtime_config_path=str(runtime_config) if runtime_config is not None else None,
         )
-        if isinstance(config, SharedClientConfig):
-            # Stdio uses the same installed-owner approval as captured user input.
-            # Access to the entry is enforced by OS file permissions, not an account comparison here.
-            server.context = replace(
-                server.context,
-                subject_resolver=partial(
-                    owner_subjects,
-                    config.to_binding(),
-                    config.entry_id,
-                    current=capture_owner_principal(config).to_payload(),
-                ),
-            )
-            if runtime_config is None and HOSTS[config.host].integration == "hook":
-                from .local_endpoint import request_recall
+        try:
+            if isinstance(config, SharedClientConfig):
+                # Stdio uses the same installed-owner approval as captured user input.
+                # Access to the entry is enforced by OS file permissions, not an account comparison here.
+                server.context = replace(
+                    server.context,
+                    subject_resolver=partial(
+                        owner_subjects,
+                        config.to_binding(),
+                        config.entry_id,
+                        current=capture_owner_principal(config).to_payload(),
+                    ),
+                )
+                if runtime_config is None and HOSTS[config.host].integration == "hook":
+                    from .local_endpoint import request_recall
 
-                request_recall(config.home, config.host)
-        run_stdio(server.server)
+                    request_recall(config.home, config.host)
+            run_stdio(server.server)
+        finally:
+            close = getattr(server, "close", None)
+            if callable(close):
+                close()
     except (CodexConfigError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
     return 0

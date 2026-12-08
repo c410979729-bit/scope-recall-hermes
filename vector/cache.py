@@ -25,7 +25,14 @@ from typing import Any
 import numpy as np
 
 from ..core.deadline import remaining_seconds
+from ..core.retained_artifacts import extended_path, is_link_reparse
 from .defaults import INDEX_BATCH_ROWS, INDEX_PAGE_ROWS, MIN_CANDIDATES, compute_threads
+
+
+def _io_path(path: Path) -> Path:
+    """Use the Windows extended-length prefix only when approaching MAX_PATH so normal path equality stays intact."""
+    return extended_path(path) if os.name == "nt" and len(os.path.abspath(os.fspath(path))) >= 240 else path
+
 
 FORMAT = "mapped-float32-sha256"
 PAGE_ROWS = 512
@@ -33,8 +40,6 @@ VERIFY_PAGES = 8
 VERIFY_SECONDS = 3600.0
 COLLECT_FILES = 64
 COLLECT_RETRY_SECONDS = 60.0
-# Windows junctions can retain directory mode while exposing a reparse point.
-_REPARSE_POINT = 0x400
 _GENERATION = re.compile(r"[0-9a-f]{32}")
 _OWNED_FILE = re.compile(
     r"(?:[0-9a-f]{32}-[0-9a-f]{64}\.(?:raw\.f32|prefix\.f32|norms\.f64|seqs\.i64)|[0-9a-f]{32}\.invalid)"
@@ -128,7 +133,7 @@ class MappedScope:
         try:
             for suffix, dtype, width in state.layout():
                 path = root / f"{key}.{suffix}"
-                descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                descriptor = os.open(_io_path(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
                 with os.fdopen(descriptor, "rb") as stream:
                     _regular_file(stream.fileno(), path, mutable=False)
                     if os.fstat(stream.fileno()).st_size < count * width * np.dtype(dtype).itemsize:
@@ -153,12 +158,11 @@ class MappedScope:
 
 
 def _regular_file(descriptor: int, path: Path, *, mutable: bool) -> None:
-    info, named = os.fstat(descriptor), os.lstat(path)
-    reparse = getattr(named, "st_file_attributes", 0) & _REPARSE_POINT
+    info, named = os.fstat(descriptor), os.lstat(_io_path(path))
     if (
         not stat.S_ISREG(info.st_mode)
         or not stat.S_ISREG(named.st_mode)
-        or reparse
+        or is_link_reparse(named)
         or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)
     ):
         raise ValueError("mapped vector cache requires regular files")
@@ -186,15 +190,16 @@ def _state(conn: sqlite3.Connection, dimensions: int) -> CacheState | None:
 
 
 def _directory(root: Path, *, create: bool = False) -> None:
+    io_root = _io_path(root)
     if create:
-        root.mkdir(mode=0o700, exist_ok=True)
-    info = os.lstat(root)
-    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT:
+        io_root.mkdir(mode=0o700, exist_ok=True)
+    info = os.lstat(io_root)
+    if not stat.S_ISDIR(info.st_mode) or is_link_reparse(info):
         raise ValueError("mapped vector cache directory is unsafe")
     if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
         if not create:
             raise ValueError("mapped vector cache requires an owner-only directory")
-        descriptor = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        descriptor = os.open(io_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
         try:
             os.fchmod(descriptor, 0o700)
         finally:
@@ -213,7 +218,7 @@ def _intact(root: Path, state: CacheState, records, *, complete: bool = False) -
             if key != _file_key(state.generation, scope) or type(count) is not int or count < 1:
                 return False
             for suffix, dtype, width in state.layout():
-                info = os.lstat(root / f"{key}.{suffix}")
+                info = os.lstat(_io_path(root / f"{key}.{suffix}"))
                 if not stat.S_ISREG(info.st_mode) or info.st_size < count * width * np.dtype(dtype).itemsize:
                     return False
         return True
@@ -230,7 +235,7 @@ def _metadata(conn: sqlite3.Connection, values: dict[str, str]) -> None:
 
 def _append(path: Path, start: int, values: np.ndarray, *, sync: bool = True) -> None:
     """Overwrite only an unpublished suffix; committed mapped bytes stay immutable."""
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    descriptor = os.open(_io_path(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(descriptor, "r+b") as stream:
         _regular_file(stream.fileno(), path, mutable=True)
         if os.fstat(stream.fileno()).st_size < start:
@@ -268,7 +273,7 @@ class MappedIndex:
             return self.quarantined[1]
         path = self.root / f"{generation}.invalid"
         try:
-            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            descriptor = os.open(_io_path(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             with os.fdopen(descriptor, "rb") as stream:
                 _regular_file(stream.fileno(), path, mutable=False)
                 reason = stream.read(128).decode("ascii")
@@ -296,7 +301,9 @@ class MappedIndex:
         path = self.root / f"{state.generation}.invalid"
         try:
             _directory(self.root)
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            descriptor = os.open(
+                _io_path(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
+            )
             with os.fdopen(descriptor, "wb") as stream:
                 _regular_file(stream.fileno(), path, mutable=True)
                 stream.write(reason.encode("ascii"))
@@ -356,6 +363,71 @@ class MappedIndex:
             self.close()
             return None
 
+    def _reset_generation(self, conn: sqlite3.Connection, desired: int) -> CacheState:
+        """Start a fresh generation, marking previous-generation files for collection."""
+        self.close()
+        current = CacheState(uuid.uuid4().hex, self.dimensions, desired, 0, 0)
+        conn.execute("DELETE FROM vector_cache_scopes")
+        conn.execute("DELETE FROM vector_cache_pages")
+        conn.execute("DELETE FROM index_deletes")
+        _metadata(
+            conn,
+            {
+                "cache_format": FORMAT,
+                "cache_generation": current.generation,
+                "cache_coarse_dimensions": str(desired),
+                "cache_dimensions": str(self.dimensions),
+                "cache_rows": "0",
+                "cache_stale_rows": "0",
+                "index_watermark": "0",
+                "cache_verify_page": "0",
+                "cache_verify_after": "0",
+                "cache_collect_pending": "1",
+                "cache_collect_after": "0",
+            },
+        )
+        return current
+
+    def has_uncompacted_deletes(self, conn: sqlite3.Connection) -> bool:
+        """Whether an active mapped generation may still retain bytes from earlier raw deletes."""
+        meta = dict(conn.execute("SELECT key,value FROM vector_meta"))
+        if "cache_generation" not in meta:
+            return False
+        if int(meta.get("cache_stale_rows", 0)) > 0:
+            return True
+        return conn.execute("SELECT 1 FROM index_deletes LIMIT 1").fetchone() is not None
+
+    def invalidate_for_purge(self, conn: sqlite3.Connection) -> bool:
+        """Rotate cache generation inside an active purge transaction so deleted vectors leave disk."""
+        existing = conn.execute("SELECT value FROM vector_meta WHERE key='cache_generation'").fetchone()
+        if existing is None:
+            self.close()
+            return False
+        _directory(self.root, create=True)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vector_cache_scopes("
+            "scope_id TEXT PRIMARY KEY,file_key TEXT NOT NULL UNIQUE,row_count INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vector_cache_pages("
+            "page INTEGER PRIMARY KEY,file_key TEXT NOT NULL,first_row INTEGER NOT NULL,"
+            "row_count INTEGER NOT NULL,digest TEXT NOT NULL,UNIQUE(file_key,first_row))"
+        )
+        self._reset_generation(conn, coarse_dimensions(conn, self.dimensions))
+        return True
+
+    def collect_after_purge(self, conn: sqlite3.Connection) -> bool:
+        """Unlink superseded cache files after a purge commits; back off cleanly if another process still mmaps them."""
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            pending = self._collect(conn, max_files=None, retry_seconds=2.0)
+            conn.commit()
+            return pending
+        except (sqlite3.Error, OSError):
+            if conn.in_transaction:
+                conn.rollback()
+            return True
+
     def _prepare(self, conn: sqlite3.Connection) -> CacheState:
         _directory(self.root, create=True)
         conn.execute(
@@ -380,24 +452,7 @@ class MappedIndex:
             and _intact(self.root, current, records, complete=True)
         ):
             return current
-        self.close()
-        current = CacheState(uuid.uuid4().hex, self.dimensions, desired, 0, 0)
-        conn.execute("DELETE FROM vector_cache_scopes")
-        conn.execute("DELETE FROM vector_cache_pages")
-        _metadata(
-            conn,
-            {
-                "cache_format": FORMAT,
-                "cache_generation": current.generation,
-                "cache_coarse_dimensions": str(desired),
-                "cache_dimensions": str(self.dimensions),
-                "cache_rows": "0",
-                "index_watermark": "0",
-                "cache_verify_page": "0",
-                "cache_verify_after": "0",
-            },
-        )
-        return current
+        return self._reset_generation(conn, desired)
 
     def _write_scope(self, conn: sqlite3.Connection, state: CacheState, scope: str, rows, pending: set[Path]) -> None:
         prior = conn.execute("SELECT row_count FROM vector_cache_scopes WHERE scope_id=?", (scope,)).fetchone()
@@ -442,11 +497,17 @@ class MappedIndex:
             (scope, key, count + len(rows)),
         )
 
-    def _collect(self, conn: sqlite3.Connection) -> bool:
+    def _collect(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        max_files: int | None = COLLECT_FILES,
+        retry_seconds: float = COLLECT_RETRY_SECONDS,
+    ) -> bool:
         """Recheck the published generation under the writer lock; bound retries and file work."""
         generation = str(conn.execute("SELECT value FROM vector_meta WHERE key='cache_generation'").fetchone()[0])
         pending, attempted = False, 0
-        for path in self.root.iterdir():
+        for path in _io_path(self.root).iterdir():
             if (
                 not _OWNED_FILE.fullmatch(path.name)
                 or path.name.startswith(generation + "-")
@@ -454,22 +515,29 @@ class MappedIndex:
             ):
                 continue
             left = remaining_seconds()
-            if attempted >= COLLECT_FILES or (left is not None and left <= 0.5):
+            if (max_files is not None and attempted >= max_files) or (left is not None and left <= 0.5):
                 pending = True
                 break
             attempted += 1
             try:
-                if not stat.S_ISREG(os.lstat(path).st_mode):
+                io_path = _io_path(path)
+                if not stat.S_ISREG(os.lstat(io_path).st_mode):
                     pending = True
                 else:
-                    path.unlink()
+                    try:
+                        path.unlink()
+                    except OSError as exc:
+                        if os.name == "nt" and io_path != path and getattr(exc, "winerror", None) in {2, 3, 206}:
+                            io_path.unlink()
+                        else:
+                            raise
             except OSError:
                 pending = True
         _metadata(
             conn,
             {
                 "cache_collect_pending": str(int(pending)),
-                "cache_collect_after": str(time.time() + COLLECT_RETRY_SECONDS if pending else 0),
+                "cache_collect_after": str(time.time() + retry_seconds if pending and retry_seconds > 0 else 0),
             },
         )
         return pending
@@ -484,7 +552,7 @@ class MappedIndex:
         for suffix, dtype, width in state.layout():
             check_deadline()
             path = self.root / f"{key}.{suffix}"
-            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            descriptor = os.open(_io_path(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             with os.fdopen(descriptor, "rb") as stream:
                 _regular_file(stream.fileno(), path, mutable=False)
                 stride = width * np.dtype(dtype).itemsize
@@ -566,6 +634,18 @@ class MappedIndex:
                 self._write_scope(conn, state, scope, members, pending)
         return watermark, total, pending
 
+    def _collect_post_commit(self, conn: sqlite3.Connection) -> bool:
+        """Collect retired generation files only after the active generation transaction commits."""
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            collecting = self._collect(conn)
+            conn.commit()
+            return collecting
+        except (sqlite3.Error, OSError):
+            if conn.in_transaction:
+                conn.rollback()
+            return True
+
     def maintain(self, conn: sqlite3.Connection, max_rows: int) -> dict[str, Any]:
         """Stream a bounded batch, syncing each file once before publishing its watermark.
 
@@ -582,31 +662,46 @@ class MappedIndex:
         conn.execute("BEGIN IMMEDIATE")
         try:
             state = self._prepare(conn)
-            watermark, total, pending = self._stage_rows(conn, state, max_rows)
-            for path in sorted(pending):
-                check_deadline()
-                descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-                try:
-                    _regular_file(descriptor, path, mutable=True)
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
             stale = conn.execute("SELECT seq FROM index_deletes ORDER BY seq LIMIT ?", (PAGE_ROWS,)).fetchall()
             conn.executemany("DELETE FROM index_deletes WHERE seq=?", stale)
-            _metadata(
-                conn,
-                {
-                    "index_watermark": str(watermark),
-                    "index_retry_after": "0",
-                    "cache_rows": str(state.rows + total),
-                },
+            prior_stale = conn.execute("SELECT value FROM vector_meta WHERE key='cache_stale_rows'").fetchone()
+            stale_total = (int(prior_stale[0]) if prior_stale is not None else 0) + len(stale)
+            live_rows = conn.execute("SELECT count(*) FROM vector_records").fetchone()[0] if stale_total else None
+            needs_compaction = bool(stale_total) and (
+                stale_total >= 1024
+                or (state.rows > 0 and stale_total * 5 >= state.rows)
+                or (live_rows == 0 and state.rows > 0)
             )
-            verified, error = self._verify(conn, state)
-            collecting = self._collect(conn)
+            if needs_compaction:
+                state = self._reset_generation(conn, state.coarse_dimensions)
+                watermark, total = 0, 0
+                verified, error = 0, None
+            else:
+                watermark, total, pending = self._stage_rows(conn, state, max_rows)
+                for path in sorted(pending):
+                    check_deadline()
+                    descriptor = os.open(_io_path(path), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+                    try:
+                        _regular_file(descriptor, path, mutable=True)
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
+                new_rows = state.rows + total
+                _metadata(
+                    conn,
+                    {
+                        "index_watermark": str(watermark),
+                        "index_retry_after": "0",
+                        "cache_rows": str(new_rows),
+                        "cache_stale_rows": str(stale_total),
+                    },
+                )
+                verified, error = self._verify(conn, state)
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
+        collecting = self._collect_post_commit(conn)
         return {
             "outcome": "corrupt" if error else "indexed",
             "rows": total,
@@ -614,6 +709,7 @@ class MappedIndex:
             "deletes": len(stale),
             "verified_pages": verified,
             "collection_pending": collecting,
+            "compacted": needs_compaction,
         }
 
     def diagnostics(self, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -656,10 +752,10 @@ def cache_footprint(db_path: Path) -> dict[str, int]:
     root = cache_directory(db_path)
     try:
         _directory(root)
-        for path in root.iterdir():
+        for path in _io_path(root).iterdir():
             if not _OWNED_FILE.fullmatch(path.name):
                 continue
-            info = os.lstat(path)
+            info = os.lstat(_io_path(path))
             if stat.S_ISREG(info.st_mode):
                 size += info.st_size
                 files += 1

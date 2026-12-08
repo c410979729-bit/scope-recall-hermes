@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..core.truth_connection import connect_existing_sqlite, connect_readonly_sqlite
 from .model_budget import request_provably_unbilled
 from .validation import mapping, only_keys, positive_int
 
@@ -108,9 +109,7 @@ class SubscriptionBudgetLedger:
     def _connect(self, seconds: float):
         if not self.path.is_file():
             raise ValueError("ledger_not_initialized")
-        return sqlite3.connect(
-            self.path.resolve().as_uri() + "?mode=rw", uri=True, timeout=max(0.001, min(seconds, 1.0))
-        )
+        return connect_existing_sqlite(self.path, timeout=max(0.001, min(seconds, 1.0)))
 
     def reserve(self, model: str, *, timeout_seconds: float) -> int:
         if timeout_seconds <= 0:
@@ -168,8 +167,12 @@ class SubscriptionBudgetLedger:
         """Preview or release old uncertain tokens today, keeping call counts and history."""
         if type(before_ns) is not int or before_ns < 0:
             raise ValueError("invalid_before")
-        uri = self.path.resolve().as_uri() + ("?mode=rw" if apply else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
+        opener = (
+            connect_existing_sqlite(self.path, timeout=5.0)
+            if apply
+            else connect_readonly_sqlite(self.path, timeout=5.0, row_factory=None)
+        )
+        with closing(opener) as db, db:
             db.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
             day = _day()
             records = _retained_records(db, day, before_ns)
@@ -206,7 +209,7 @@ class SubscriptionBudgetLedger:
         )
         if not self.path.is_file():
             return result
-        with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        with closing(connect_readonly_sqlite(self.path, timeout=1.0, row_factory=None)) as db:
             db.execute("BEGIN")
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='codex_subscription_requests'").fetchone():
                 return result

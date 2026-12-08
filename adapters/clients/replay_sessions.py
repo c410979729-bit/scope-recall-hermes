@@ -181,7 +181,12 @@ def _read_record(hook, path, since, until, authorized, *, execute, rejected):
         if execute:
             remote = RecordLines(offset, selected)
             hook.record_reader.read(
-                session, audience, {"transcript_path": str(path)}, time.monotonic() + 30, remote=remote
+                session,
+                audience,
+                {"transcript_path": str(path)},
+                time.monotonic() + 30,
+                remote=remote,
+                local_record_path=path,
             )
             for outcome, number in remote.outcomes.items():
                 _increment(outcomes, outcome, number)

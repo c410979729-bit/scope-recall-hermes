@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import functools
 import http.client
+import io
 import json
 import math
 import runpy
@@ -66,7 +68,7 @@ def _proxy_authorization_from_url(proxy_url: str) -> dict[str, str]:
     return {"Proxy-Authorization": f"Basic {token}"}
 
 
-def _resolve_http_proxy(target_hostname: str) -> tuple[str, int, dict[str, str]] | None:
+def _resolve_http_proxy(target_hostname: str) -> tuple[str, str, int, dict[str, str]] | None:
     if urllib.request.proxy_bypass(target_hostname):
         return None
     proxies = urllib.request.getproxies()
@@ -75,10 +77,10 @@ def _resolve_http_proxy(target_hostname: str) -> tuple[str, int, dict[str, str]]
         return None
     parsed = urllib.parse.urlparse(proxy_url)
     scheme = (parsed.scheme or "").lower()
-    if scheme != "http" or not parsed.hostname:
+    if scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("proxy")
-    port = parsed.port or 80
-    return parsed.hostname, port, _proxy_authorization_from_url(proxy_url)
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return scheme, parsed.hostname, port, _proxy_authorization_from_url(proxy_url)
 
 
 def _plaintext_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -103,6 +105,164 @@ def _headers_and_body(request: dict, *, plaintext: bool) -> tuple[dict[str, str]
     return (_plaintext_headers(headers) if plaintext else headers), body_b64
 
 
+class _TLSInTLSRawIO(io.RawIOBase):
+    """Stream adapter exposing `_TLSInTLSSocket.recv_into` to `io.BufferedReader`."""
+
+    def __init__(self, transport: _TLSInTLSSocket) -> None:
+        self._transport = transport
+        self._closed_ref = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        return self._transport.recv_into(buffer)
+
+    def close(self) -> None:
+        if self._closed_ref:
+            return
+        self._closed_ref = True
+        try:
+            super().close()
+        finally:
+            self._transport._decref_socketios()
+
+
+class _TLSInTLSSocket:
+    """Layer an inner TLS session over an already-TLS proxy socket via ``ssl.MemoryBIO``."""
+
+    def __init__(self, outer: ssl.SSLSocket, context: ssl.SSLContext, *, server_hostname: str) -> None:
+        self._outer = outer
+        self._incoming = ssl.MemoryBIO()
+        self._outgoing = ssl.MemoryBIO()
+        self._io_refs = 0
+        self._closed = False
+        self._real_closed = False
+        self._ssl = context.wrap_bio(self._incoming, self._outgoing, server_hostname=server_hostname)
+        self._drive(self._ssl.do_handshake)
+
+    def _flush_outgoing(self) -> None:
+        pending = self._outgoing.read()
+        if pending:
+            self._outer.sendall(pending)
+
+    def _drive(self, operation):
+        while True:
+            try:
+                result = operation()
+            except ssl.SSLWantReadError:
+                self._flush_outgoing()
+                if self._incoming.eof:
+                    raise ssl.SSLEOFError("tls_in_tls_eof") from None
+                chunk = self._outer.recv(16_384)
+                if not chunk:
+                    self._incoming.write_eof()
+                else:
+                    self._incoming.write(chunk)
+            except ssl.SSLWantWriteError:
+                self._flush_outgoing()
+            else:
+                self._flush_outgoing()
+                return result
+
+    def sendall(self, data: bytes | bytearray | memoryview) -> None:
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            written = self._drive(functools.partial(self._ssl.write, view[sent:]))
+            if written <= 0:
+                raise OSError("tls_in_tls_write_failed")
+            sent += written
+
+    def recv(self, size: int = 16_384) -> bytes:
+        return self._drive(functools.partial(self._ssl.read, size))
+
+    def recv_into(self, buffer, nbytes: int | None = None) -> int:
+        limit = len(buffer) if nbytes is None or nbytes == 0 else nbytes
+        count = self._drive(functools.partial(self._ssl.read, limit, buffer))
+        return count if isinstance(count, int) else len(count)
+
+    def makefile(self, mode: str = "r", buffering: int = -1):
+        if mode != "rb":
+            raise ValueError(f"unsupported mode: {mode}")
+        self._io_refs += 1
+        raw = _TLSInTLSRawIO(self)
+        if buffering == 0:
+            return raw
+        return io.BufferedReader(raw, buffer_size=buffering if buffering > 0 else io.DEFAULT_BUFFER_SIZE)
+
+    def _decref_socketios(self) -> None:
+        if self._io_refs > 0:
+            self._io_refs -= 1
+        if self._closed and self._io_refs <= 0:
+            self._real_close()
+
+    def settimeout(self, timeout: float | None) -> None:
+        self._outer.settimeout(timeout)
+
+    def fileno(self) -> int:
+        return self._outer.fileno()
+
+    def pending(self) -> int:
+        return self._ssl.pending() + self._incoming.pending + self._outer.pending()
+
+    def _real_close(self) -> None:
+        if self._real_closed:
+            return
+        self._real_closed = True
+        try:
+            if self._outer.fileno() != -1:
+                try:
+                    self._outer.settimeout(0.2)
+                    self._ssl.unwrap()
+                except (OSError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    pass
+                try:
+                    self._flush_outgoing()
+                except OSError:
+                    pass
+        finally:
+            self._outer.close()
+
+    def close(self) -> None:
+        self._closed = True
+        if self._io_refs <= 0:
+            self._real_close()
+
+
+class _HTTPSProxyConnection(http.client.HTTPSConnection):
+    """TLS-to-proxy HTTPS CONNECT tunnel, followed by end-to-end TLS to the target origin."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(host, port, context=context)
+        self._tls_context = context
+
+    def connect(self) -> None:
+        raw = socket.create_connection((self.host, self.port), self.timeout)
+        outer: ssl.SSLSocket | None = None
+        try:
+            outer = self._tls_context.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            raw.close()
+            raise
+        self.sock = outer
+        tunnel_host = self._tunnel_host  # pyright: ignore[reportAttributeAccessIssue]
+        if not tunnel_host:
+            return
+        try:
+            self._tunnel()  # pyright: ignore[reportAttributeAccessIssue]
+            self.sock = _TLSInTLSSocket(outer, self._tls_context, server_hostname=tunnel_host)  # type: ignore[assignment]
+        except Exception:
+            self.close()
+            raise
+
+
 def _open_https_connection(target_hostname: str, target_port: int, *, deadline: float) -> http.client.HTTPSConnection:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -113,8 +273,9 @@ def _open_https_connection(target_hostname: str, target_port: int, *, deadline: 
         connection = http.client.HTTPSConnection(target_hostname, target_port, context=ssl_context)
         connection.timeout = remaining
         return connection
-    proxy_host, proxy_port, tunnel_headers = proxy
-    connection = http.client.HTTPSConnection(proxy_host, proxy_port, context=ssl_context)
+    proxy_scheme, proxy_host, proxy_port, tunnel_headers = proxy
+    conn_cls = _HTTPSProxyConnection if proxy_scheme == "https" else http.client.HTTPSConnection
+    connection = conn_cls(proxy_host, proxy_port, context=ssl_context)
     connection.timeout = remaining
     connection.set_tunnel(target_hostname, target_port, headers=tunnel_headers or None)
     return connection
@@ -179,6 +340,8 @@ def _still_open(connection: http.client.HTTPConnection) -> bool:
     idle_since = getattr(connection, "scope_recall_idle_since", None)
     if sock is None or idle_since is None or time.monotonic() - idle_since > IDLE_REUSE_SECONDS:
         return False
+    if isinstance(sock, _TLSInTLSSocket) and sock.pending() > 0:
+        return False
     try:
         readable, _writable, _failed = select.select([sock], [], [], 0)
     except (OSError, ValueError):
@@ -230,14 +393,34 @@ def _open_plaintext_connection(
     return connection
 
 
-def _arm(connection: http.client.HTTPConnection, deadline: float) -> float:
+def _arm(connection: http.client.HTTPConnection, deadline: float, *, sock=None) -> float:
     """Fail now if the deadline passed; otherwise bound the next socket operation by it."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise _Failure("timeout")
-    if connection.sock is not None:
-        connection.sock.settimeout(remaining)
+    active = connection.sock if connection.sock is not None else sock
+    if active is not None:
+        active.settimeout(remaining)
     return remaining
+
+
+def _finish_connection(
+    connection: http.client.HTTPConnection | None,
+    response: http.client.HTTPResponse | None,
+    *,
+    reusable: bool,
+    connections: dict | None,
+    cache_key,
+) -> None:
+    """Close non-reusable responses/sockets or return a healthy keep-alive connection to the pool."""
+    if not reusable and response is not None:
+        response.close()
+    if connection is not None:
+        if reusable and connections is not None:
+            _mark_idle(connection)
+            connections[cache_key] = connection
+        else:
+            connection.close()
 
 
 def _request(raw: bytes, connections: dict | None = None, *, progress=None) -> bytes:
@@ -248,7 +431,9 @@ def _request(raw: bytes, connections: dict | None = None, *, progress=None) -> b
     began = time.monotonic()
     deadline = began + timeout_seconds
     phase = "connect"
+    cache_key = None
     connection: http.client.HTTPConnection | None = None
+    response: http.client.HTTPResponse | None = None
     chunks: list[bytes] = []
     status: int | None = None
     reusable = False
@@ -266,17 +451,20 @@ def _request(raw: bytes, connections: dict | None = None, *, progress=None) -> b
         _notify(progress, phase)
         _arm(connection, deadline)
         connection.request("POST", path, body=body, headers=headers)
-        _arm(connection, deadline)
+        sock = connection.sock
+        _arm(connection, deadline, sock=sock)
         response = connection.getresponse()
         status = response.status
         if 300 <= status < 400:
             raise _Failure("http_redirect")
         total = 0
+        read_chunk = getattr(response, "read1", None) or response.read
         while True:
-            _arm(connection, deadline)
-            # HTTPResponse.read() owns Content-Length/chunked framing. Reading
-            # response.fp directly would expose wire framing and keepalive.
-            piece = response.read(min(65_536, max_response_bytes - total + 1))
+            _arm(connection, deadline, sock=sock)
+            # HTTPResponse.read1() preserves Content-Length/chunked framing and
+            # keep-alive state while returning after each underlying read so
+            # slow trickle responses cannot outlive the total request deadline.
+            piece = read_chunk(min(65_536, max_response_bytes - total + 1))
             if not piece:
                 break
             total += len(piece)
@@ -322,12 +510,13 @@ def _request(raw: bytes, connections: dict | None = None, *, progress=None) -> b
             elapsed_ms=round((time.monotonic() - began) * 1000),
         )
     finally:
-        if connection is not None:
-            if reusable and connections is not None:
-                _mark_idle(connection)
-                connections[cache_key] = connection
-            else:
-                connection.close()
+        _finish_connection(
+            connection,
+            response,
+            reusable=reusable,
+            connections=connections,
+            cache_key=cache_key,
+        )
 
 
 def _notify(progress, phase: str) -> None:

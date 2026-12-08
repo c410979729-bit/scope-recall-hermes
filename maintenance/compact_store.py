@@ -24,7 +24,9 @@ from scope_recall.core.backup_primitives import (
     sha256,
 )
 from scope_recall.core.file_access import preserve_file_access
+from scope_recall.core.retained_artifacts import extended_path
 from scope_recall.core.schema import APPLICATION_ID, SCHEMA_VERSION
+from scope_recall.core.truth_connection import connect_readonly_sqlite
 from scope_recall.core.writer_lease import TRUTH_WRITER_LEASE_FILENAME, TRUTH_WRITER_LEASE_INFO_FILENAME
 
 from ._compact_pager import SCRIPT_PATH, STAGE_PREFIX, file_revision, sidecars
@@ -165,7 +167,7 @@ def _read_offline_store(source: Path):
             check_source()
             # The native pager lock excludes independent SQLite readers and
             # writers. This handle can read without opening source journals.
-            with closing(sqlite3.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+            with closing(connect_readonly_sqlite(source, immutable=True, row_factory=None)) as reader:
                 _verify_schema(reader)
                 yield reader, before, source_digest, publish
 
@@ -262,13 +264,13 @@ def _copy_store(
         create_output(stage)
         owned = stage.stat()
         preserve_file_access(source, stage, protect_acl=True)
-        with closing(sqlite3.connect(work)) as copy:
+        with closing(sqlite3.connect(extended_path(work))) as copy:
             reader.backup(copy)
             _trim_and_vacuum(copy, params, measured)
             copy.execute("VACUUM main INTO ?", (str(stage),))
         if os.path.lexists(work) and os.path.samestat(owned_work, work.lstat()):
             work.unlink()
-        with closing(sqlite3.connect(stage)) as compacted:
+        with closing(sqlite3.connect(extended_path(stage))) as compacted:
             _check_store(compacted)
         if not os.path.samestat(owned, stage.lstat()) or any(os.path.lexists(p) for p in sidecars(stage)):
             raise BackupError("staging copy changed or has unexpected SQLite sidecars")

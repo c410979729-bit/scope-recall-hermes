@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 
 from ..contracts import ContractError, claim_evidence_span_limit, validate_payload
-from .evidence_quote import resolve_fragment_summaries
+from .evidence_quote import QuoteAnchors, resolve_fragment_summaries
 from .source_qualification import sentence_bounds
 from .worker_outcomes import record_error_detail
 
 _SUMMARY_CHARACTER_LIMIT = 1536
+_TRUNCATION_NOTICE_RE = re.compile(r"（已截断，全文\s*\d+\s*字符）\s*$")
 
 
 def _bounded_spans(spans):
@@ -36,6 +38,59 @@ def _bounded_spans(spans):
     return [spans[index] for index in sorted(selected)]
 
 
+def _locate_grounded_sentence(
+    item,
+    index: int,
+    by_ref,
+    anchors: dict[tuple[str, int], QuoteAnchors],
+    originals,
+    positions,
+    *,
+    strict: bool,
+):
+    """Validate and locate one model-proposed summary sentence inside its source event."""
+    if not isinstance(item, dict) or set(item) != {"text", "source_ref", "source_revision"}:
+        raise ContractError("DERIVATION_INVALID", "summary_sentence")
+    raw_ref, raw_rev = item["source_ref"], item["source_revision"]
+    if type(raw_ref) is str and type(raw_rev) is int:
+        bare, sep, suffix = raw_ref.rpartition("@")
+        if sep and suffix == str(raw_rev) and (bare, raw_rev) in by_ref:
+            raw_ref = bare
+    key = (raw_ref, raw_rev)
+    source, raw_text = by_ref.get(key), item["text"]
+    text = _TRUNCATION_NOTICE_RE.sub("", raw_text.strip()).strip() if isinstance(raw_text, str) else ""
+    if source is None or not text:
+        if strict:
+            raise ContractError("DERIVATION_INVALID", "summary_grounding")
+        return None
+    content = source.event["content"]
+    original = originals.get(key, content) if originals is not None else content
+    offset = getattr(source, "consolidation_window", None)
+    positioned = positions[index] if positions is not None else {}
+    at = positioned.get("start")
+    if type(at) is not int:
+        if text in content:
+            at = content.index(text) + (offset.start if offset else 0)
+        else:
+            anchor = anchors.get(key)
+            if anchor is None:
+                anchor = QuoteAnchors(content)
+                anchors[key] = anchor
+            located = anchor.locate(text)
+            if located is None:
+                if strict:
+                    raise ContractError("DERIVATION_INVALID", "summary_grounding")
+                return None
+            local_start, local_end = located
+            text = content[local_start:local_end]
+            at = local_start + (offset.start if offset else 0)
+    if original[at : at + len(text)] != text:
+        if strict:
+            raise ContractError("DERIVATION_INVALID", "summary_grounding")
+        return None
+    return key, source, original, offset, text, at
+
+
 def grounded_sentences(
     value, sources, *, originals=None, blocked=None, stats=None, positions=None, display_limits=None
 ):
@@ -49,28 +104,16 @@ def grounded_sentences(
     if not 1 <= len(value["sentences"]) <= 32:
         raise ContractError("DERIVATION_INVALID", "summary_capacity")
     by_ref = {(source.ref, source.revision): source for source in sources}
+    anchors: dict[tuple[str, int], QuoteAnchors] = {}
+    strict = len(value["sentences"]) <= 1
     spans = []
+    grounded_any = False
     for index, item in enumerate(value["sentences"]):
-        if not isinstance(item, dict) or set(item) != {"text", "source_ref", "source_revision"}:
-            raise ContractError("DERIVATION_INVALID", "summary_sentence")
-        key = (item["source_ref"], item["source_revision"])
-        source, text = by_ref.get(key), item["text"]
-        if (
-            source is None
-            or not isinstance(text, str)
-            or not text.strip()
-            or text.strip() not in source.event["content"]
-        ):
-            raise ContractError("DERIVATION_INVALID", "summary_grounding")
-        text = text.strip()
-        original = originals.get(key, source.event["content"]) if originals is not None else source.event["content"]
-        offset = getattr(source, "consolidation_window", None)
-        positioned = positions[index] if positions is not None else {}
-        at = positioned.get("start")
-        if type(at) is not int:
-            at = source.event["content"].index(text) + (offset.start if offset else 0)
-        if original[at : at + len(text)] != text:
-            raise ContractError("DERIVATION_INVALID", "summary_grounding")
+        resolved = _locate_grounded_sentence(item, index, by_ref, anchors, originals, positions, strict=strict)
+        if resolved is None:
+            continue
+        key, source, original, offset, text, at = resolved
+        grounded_any = True
         start, end = sentence_bounds(original, at, at + len(text))
         whole = original[start:end]
         if stats is not None and whole != text:
@@ -91,6 +134,8 @@ def grounded_sentences(
         span = dict(source_ref=key[0], source_revision=key[1], quote=whole, start=start, end=end)
         if span not in spans:
             spans.append(span)
+    if not grounded_any:
+        raise ContractError("DERIVATION_INVALID", "summary_grounding")
     retained = _bounded_spans(spans)
     if stats is not None and len(retained) < len(spans):
         stats["rejected"] = stats.get("rejected", 0) + len(spans) - len(retained)

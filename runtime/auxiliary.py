@@ -485,21 +485,24 @@ def build_gatekeeper(
 
 def auxiliary_runtime_status(config: AuxiliaryRuntimeConfig) -> dict:
     runtime = build_auxiliary_runtime(config)
-    budget = (
-        read_auxiliary_budget_status(
-            config.ledger_path, policy=config.budget if config.budget.period == "monthly" else None
+    try:
+        budget = (
+            read_auxiliary_budget_status(
+                config.ledger_path, policy=config.budget if config.budget.period == "monthly" else None
+            )
+            if config.ledger_path is not None
+            else {"ledger_exists": False, "requests": 0, "charge_micro_usd": 0, "meter_breach": False}
         )
-        if config.ledger_path is not None
-        else {"ledger_exists": False, "requests": 0, "charge_micro_usd": 0, "meter_breach": False}
-    )
-    return {
-        "external_embedding": config.external_embedding,
-        "external_consolidation": config.external_consolidation,
-        "capability_gaps": runtime.capability_gaps,
-        "budget": budget,
-        "subscription_budget": (
-            runtime.consolidation.ledger.status()
-            if isinstance(runtime.consolidation, CodexCliConsolidationAdapter)
-            else None
-        ),
-    }
+        return {
+            "external_embedding": config.external_embedding,
+            "external_consolidation": config.external_consolidation,
+            "capability_gaps": runtime.capability_gaps,
+            "budget": budget,
+            "subscription_budget": (
+                runtime.consolidation.ledger.status()
+                if isinstance(runtime.consolidation, CodexCliConsolidationAdapter)
+                else None
+            ),
+        }
+    finally:
+        runtime.close()

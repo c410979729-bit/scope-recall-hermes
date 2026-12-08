@@ -96,7 +96,7 @@ def conflict_candidates(tx):
         tx._check()
         .execute(
             (
-                "SELECT o.claim_ref,o.claim_revision,o.manifest_json FROM observations o JOIN claim"
+                "SELECT o.claim_ref,o.claim_revision,o.manifest_json FROM observations o CROSS JOIN claim"
                 "s c ON c.claim_id=o.claim_ref AND c.current_revision=o.claim_revision LEFT JOIN ob"
                 "servation_conflicts p ON p.claim_ref=o.claim_ref AND p.claim_revision=o.claim_revi"
                 "sion WHERE c.scope_id IN ("

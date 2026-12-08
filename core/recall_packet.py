@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Literal, Protocol, cast
 
 from ..contracts import ContractError, RecallItem, RecallPacket
-from . import recall_log_view
+from . import private, recall_log_view
 from .background_context import is_background, mark_background
 from .entity_queries import fence_entity_query
 from .model_content import withhold_secret_items
@@ -48,7 +48,13 @@ from .recall_items import PacketKind as PacketKind
 from .recall_items import packet_item as packet_item
 from .recall_items import packet_kind as packet_kind
 from .recall_needs import asks_to_resume, unmet_needs
-from .recall_overflow import append_overflow, query_evidence_roots, visible_evidence, visible_query_object
+from .recall_overflow import (
+    _unblocked_by_private_mode,
+    append_overflow,
+    query_evidence_roots,
+    visible_evidence,
+    visible_query_object,
+)
 from .recall_restatement import (
     has_conversation_summaries,
     host_memory_duplicate,
@@ -608,17 +614,28 @@ class RecallPacketCompiler:
         return mark_background(fresh) if candidate.source == "background" else fresh
 
     def _recheck_candidate(self, tx, draft: _Draft, candidate: CandidateRef, previous: RetrievedObject):
-        """Apply the same evidence-root fence to clues in both release snapshots."""
+        """Apply the evidence-root and full-private fence in both release snapshots."""
         context = draft.context
         fresh = self._recheck(tx, context, candidate, previous, draft.gaps)
-        if fresh is not None and candidate.key in draft.result.clue_keys:
-            now = getattr(self._clock, "utc_now", lambda: context.now)()
-            if not (
-                visible_query_object(tx, candidate.key)
-                and visible_evidence(tx, query_evidence_roots(tx, candidate, fresh), now=now)
-            ):
-                note_candidate(candidate, "private_or_muted")
-                return None
+        if fresh is None:
+            return None
+        now = getattr(self._clock, "utc_now", lambda: context.now)()
+        if candidate.key in draft.result.clue_keys:
+            admitted = visible_query_object(tx, candidate.key) and visible_evidence(
+                tx, query_evidence_roots(tx, candidate, fresh), now=now
+            )
+        else:
+            intervals = tx.remembered(("recall_private", now), lambda: private.active_intervals(tx, now))
+            if not intervals:
+                return fresh
+            admitted = (
+                visible_evidence(tx, query_evidence_roots(tx, candidate, fresh), now=now)
+                if context.mode in {"auto", "current"}
+                else _unblocked_by_private_mode(tx, candidate, fresh, now=now)
+            )
+        if not admitted:
+            note_candidate(candidate, "private_or_muted")
+            return None
         return fresh
 
     def _retracted(self, tx, context: SearchContext) -> Callable[[int], bool] | None:

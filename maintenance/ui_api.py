@@ -419,7 +419,7 @@ class UIApi:
         with self.lock:
             identity = text(data, "id")
             plan = self._lookup(self.previews, identity)
-            del self.previews[identity]
             result = dict(id=identity, action=plan["action"], result=self._apply(plan))
+            self.previews.pop(identity, None)
             self._remember(self.receipts, identity, result)
             return result

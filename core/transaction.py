@@ -281,6 +281,7 @@ class Transaction:
             MIN(CASE WHEN json_extract(extra_json,'$._scope_recall_admission.disposition')='deferred'
                      THEN persisted_at END)
             FROM source_events WHERE read_blocked=0 AND suppressed=0 AND scope_id IN ({marks}) {context_filter}
+            AND json_extract(extra_json,'$._scope_recall_admission.disposition') IN ('source_only','deferred')
             AND NOT EXISTS(SELECT 1 FROM source_events newer WHERE newer.source_group_key=source_events.source_group_key
                 AND newer.source_revision>source_events.source_revision)
             AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'

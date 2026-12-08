@@ -15,7 +15,13 @@ from scope_recall.adapters.runtime_wiring import write_ephemeral_worker_config
 from scope_recall.runtime import worker_launch, worker_watchdog
 from scope_recall.runtime.worker_entry import FINALIZE_MARGIN_SECONDS
 from scope_recall.runtime.worker_launch import launch_worker
-from scope_recall.runtime.worker_watchdog import KILL_GRACE_SECONDS, _kill_tree, _OwnedWindowsJob
+from scope_recall.runtime.worker_watchdog import (
+    _CREATE_SUSPENDED,
+    KILL_GRACE_SECONDS,
+    _kill_tree,
+    _OwnedWindowsJob,
+    _resume_windows_process,
+)
 
 
 def _alive(pid: int) -> bool:
@@ -31,12 +37,19 @@ def _alive(pid: int) -> bool:
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
     handle = kernel.OpenProcess(0x1000, False, pid)
     if handle:
-        kernel.CloseHandle(handle)
-        return True
+        try:
+            code = wintypes.DWORD()
+            if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259
+        finally:
+            kernel.CloseHandle(handle)
     return False
 
 
@@ -57,15 +70,16 @@ assert start_detached([sys.executable, '-c', sleeper, detached], cwd=pathlib.Pat
 subprocess.Popen([sys.executable, '-c', sleeper, ordinary])
 time.sleep(300)
 """
+    job = _OwnedWindowsJob()
     child = subprocess.Popen(
         [sys.executable, "-c", script, str(root), str(detached_pid), str(ordinary_pid), sleeper],
         stdin=subprocess.PIPE,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=subprocess.CREATE_NO_WINDOW | _CREATE_SUSPENDED,
     )
-    job = _OwnedWindowsJob()
     pids = []
     try:
         job.assign(child)
+        _resume_windows_process(child.pid)
         child.stdin.write(b"\x01")
         child.stdin.close()
 
@@ -139,10 +153,11 @@ def test_detached_worker_remains_in_outer_job(tmp_path: Path):
     watchdog = subprocess.Popen(
         [sys.executable, "-c", script, __file__, str(tmp_path)],
         stdin=subprocess.PIPE,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=subprocess.CREATE_NO_WINDOW | _CREATE_SUSPENDED,
     )
     try:
         outer.assign(watchdog)
+        _resume_windows_process(watchdog.pid)
         watchdog.stdin.write(b"\x01")
         watchdog.stdin.flush()
         marker = tmp_path / "inner-closed"
@@ -172,16 +187,18 @@ def test_owned_watchdog_kills_real_child_tree_after_abrupt_parent_exit(tmp_path:
     )
     flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if os.name == "nt":
-        flags |= int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        flags |= int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) | _CREATE_SUSPENDED
+    job = _OwnedWindowsJob()
     parent = subprocess.Popen(
         [sys.executable, "-c", script, str(pid_file)],
         stdin=subprocess.PIPE,
         creationflags=flags,
         start_new_session=(os.name != "nt"),
     )
-    job = _OwnedWindowsJob()
     try:
         assert job.assign(parent)
+        if os.name == "nt":
+            _resume_windows_process(parent.pid)
         assert parent.stdin is not None
         parent.stdin.write(b"\x01")
         parent.stdin.close()

@@ -11,6 +11,7 @@ from typing import Any, cast
 
 from ..core.deadline import RequestDeadline, remaining_seconds, using_request_deadline
 from ..core.failure_policy import CAPABILITY_RECHECK
+from ..core.truth_connection import connect_readonly_sqlite
 from ..vector.compaction import (
     EMBED_BACKFILL_STATE_SCHEMA,
     embed_backfill_filename,
@@ -36,9 +37,12 @@ def _index_pages(method, batch_rows: int) -> dict[str, Any]:
             if left is None or left > 0:
                 raise
             return {**receipt, "yielded": True, "next_batch_rows": max(1, batch_rows // 2)}
-        if receipt.get("outcome") != "indexed" or receipt.get("rows", 0) < batch_rows:
+        if receipt.get("outcome") != "indexed" or (
+            receipt.get("rows", 0) < batch_rows and not receipt.get("compacted")
+        ):
             break
-        if (remaining_seconds() or 0) <= 0.5:
+        left = remaining_seconds()
+        if left is not None and left <= 0.5:
             return {**receipt, "next_batch_rows": batch_rows}
         batch_rows = min(INDEX_BATCH_ROWS, batch_rows * 2)
     return receipt
@@ -224,7 +228,7 @@ def next_vector_wake(config, now: datetime) -> tuple[datetime, str] | None:
             (retry_at, "vector_import") if (root / "vector.sqlite3").is_file() or (root / "lancedb").is_dir() else None
         )
     try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+        with closing(connect_readonly_sqlite(path, timeout=1.0, row_factory=None)) as conn:
             imports = conn.execute("SELECT min(retry_after) FROM vector_imports WHERE state!='complete'").fetchone()[0]
             if imports is not None:
                 return (max(now, datetime.fromtimestamp(imports, UTC)), "vector_import")
@@ -245,6 +249,12 @@ def next_vector_wake(config, now: datetime) -> tuple[datetime, str] | None:
                         wakes.append(
                             (max(now, datetime.fromtimestamp(details["verify_after"], UTC)), "vector_integrity")
                         )
+                    days = getattr(vector, "tool_output_retention_days", 0)
+                    if days and (details["cached_rows"] or latest > 0):
+                        from . import vector_retention
+
+                        due = vector_retention.next_due_at(vector_retention.read_state(root), days, now=now)
+                        wakes.append((due, "vector_retention"))
                     return min(wakes) if wakes else None
             retry = max(retry, float(meta.get("index_retry_after", 0)))
             return (max(now, datetime.fromtimestamp(retry, UTC)), "vector_index")

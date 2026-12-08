@@ -56,7 +56,8 @@ def release_reserve_seconds(
     half the remaining time for retrieval.
     """
     prefix = min(1.0, candidates / max(1, hydrated_count))
-    estimate = (0.006 + 0.00025 * candidates) * 32 + 2 * hydration_seconds * prefix
+    base = (0.006 + 0.00025 * candidates) * 32
+    estimate = min(base + 0.45, base + 2 * hydration_seconds * prefix)
     return min(max(0.0, remaining_seconds) / 2, estimate)
 
 

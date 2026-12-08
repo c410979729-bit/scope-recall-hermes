@@ -10,7 +10,7 @@
 **面向 AI 编程与桌面助手的本地优先、可溯源长期记忆系统。**  
 既可以在单机使用，也可以让同一台或跨设备的多款 AI 助手共用一份 SQLite 真值记忆库；每条召回都带原文出处，支持严格的权限/项目边界，并可选配全本地 ONNX 语义重排。
 
-*正式版：`4.2.1` · [PyPI](https://pypi.org/project/hermes-scope-recall/) · [GitHub Releases](https://github.com/c410979729-bit/scope-recall-hermes/releases/latest) · [更新日志](CHANGELOG.md)。*
+*正式版：`4.2.2` · [PyPI](https://pypi.org/project/hermes-scope-recall/) · [GitHub Releases](https://github.com/c410979729-bit/scope-recall-hermes/releases/latest) · [更新日志](CHANGELOG.md)。*
 
 ---
 

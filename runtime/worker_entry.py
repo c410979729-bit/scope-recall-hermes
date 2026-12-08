@@ -20,7 +20,6 @@ import math
 import os
 import re
 import sqlite3
-import stat
 import sys
 import tempfile
 import time
@@ -32,6 +31,7 @@ from ..contracts import ContractError, TrustedContext
 from ..core.backup_primitives import BackupError, backup_deadline
 from ..core.failure_retry import retry_class
 from ..core.file_lock import advisory_file_lock
+from ..core.retained_artifacts import is_link_reparse, is_macos_system_symlink
 from ..core.storage import SQLiteStorage
 from ..core.worker_entities import ENTITY_NAME_LEASED
 from ..core.writer_lease import TruthWriterBusyError
@@ -96,7 +96,8 @@ def _parse_env_file(env_file, allowed_names: set[str]) -> tuple[dict[str, str], 
     path = Path(env_file)
     if (
         not path.is_absolute()
-        or any(_is_reparse_point(part) for part in (path, *path.parents))
+        or _is_reparse_point(path)
+        or any(_is_reparse_point(part, allow_macos_system=True) for part in path.parents)
         or not path.is_file()
         or path.stat().st_size > 1048576
     ):
@@ -242,15 +243,19 @@ def _receipt_payload(config: RuntimeInstanceConfig, receipt: Any, capability_gap
     }
 
 
-def _is_reparse_point(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    return path.exists() and bool(getattr(path.stat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+def _is_reparse_point(path: Path, *, allow_macos_system: bool = False) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if allow_macos_system and is_macos_system_symlink(path):
+        return False
+    return is_link_reparse(info)
 
 
 def worker_metadata_path(config: RuntimeInstanceConfig, name: str) -> Path:
     root = config.binding.data_directory
-    if any(_is_reparse_point(path) for path in (root, *root.parents)):
+    if _is_reparse_point(root) or any(_is_reparse_point(path, allow_macos_system=True) for path in root.parents):
         raise ValueError("worker_metadata_reparse_path")
     target = root / name
     if _is_reparse_point(target) or (target.exists() and not target.is_file()):

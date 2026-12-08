@@ -23,6 +23,7 @@ from typing import Any, Mapping
 from scope_recall.contracts import InstanceBinding
 from scope_recall.core import CoreConfig, MemoryCore
 from scope_recall.core.recall_budget import canonical_render_json
+from scope_recall.core.retained_artifacts import is_link_reparse
 from scope_recall.core.storage import SQLiteStorage
 from scope_recall.runtime import worker_launch
 from scope_recall.runtime.instance import RuntimeInstance, build_runtime_instance
@@ -140,11 +141,7 @@ def _is_regular_nonreparse_file(path: Path) -> bool:
         info = path.lstat()
     except OSError:
         return False
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        return False
-    # Windows exposes reparse points through st_file_attributes.  Keep the
-    # check harmless on POSIX where the field is absent.
-    if int(getattr(info, "st_file_attributes", 0)) & 0x400:
+    if not stat.S_ISREG(info.st_mode) or is_link_reparse(info):
         return False
     return True
 

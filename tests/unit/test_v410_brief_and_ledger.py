@@ -405,11 +405,13 @@ def test_upgrade_1135_marks_legacy_brief_tasks_as_clues(app):
             conn.execute("ALTER TABLE session_brief_injections DROP COLUMN delivery_level")
         conn.execute("UPDATE instance_meta SET schema_version=1135")
         conn.execute("PRAGMA user_version=1135")
-    assert core.storage.initialize(remaining_seconds=30).schema_version == 1136
+    from scope_recall.core.schema import SCHEMA_VERSION
+
+    assert core.storage.initialize(remaining_seconds=30).schema_version == SCHEMA_VERSION
     with core.storage.write(ctx) as tx:
         conn = tx._check()
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1136
-        assert conn.execute("SELECT schema_version FROM instance_meta").fetchone()[0] == 1136
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert conn.execute("SELECT schema_version FROM instance_meta").fetchone()[0] == SCHEMA_VERSION
         assert dict(conn.execute("SELECT object_ref,delivery_level FROM session_brief_injections")) == {
             "TEST-goal": "clue",
             "TEST-resume": "full",

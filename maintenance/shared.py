@@ -62,6 +62,7 @@ from scope_recall.contracts import (
     InstanceBinding,
     TrustedContext,
 )
+from scope_recall.core.retained_artifacts import is_link_reparse
 from scope_recall.core.storage import SQLiteStorage
 from scope_recall.runtime.auxiliary import DEFAULT_LEDGER_NAME
 from scope_recall.runtime.instance_config import RuntimeInstanceConfig
@@ -91,7 +92,7 @@ def _absolute(value: str | Path, field: str) -> Path:
     path = Path(str(value)).expanduser()
     if not path.is_absolute():
         raise SharedStoreError(f"{field} must be an absolute path")
-    if os.path.lexists(path) and (path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400):
+    if os.path.lexists(path) and is_link_reparse(path.lstat()):
         raise SharedStoreError(f"{field} must not be a link")
     return path.resolve()
 
@@ -223,6 +224,21 @@ def store_binding(payload: dict[str, Any], root: Path, scope_ids: frozenset[str]
     )
 
 
+_RUNTIME_CACHE_SUBDIRS = frozenset({"credential-projections", "hook-endpoints", "models", "remote-spool"})
+
+
+def _is_agent_scope_recall_dir(candidate: Path) -> bool:
+    if not candidate.is_dir():
+        return False
+    try:
+        names = {child.name for child in candidate.iterdir()}
+    except OSError:
+        return True
+    # Windows %LOCALAPPDATA%\scope-recall holds only runtime cache subdirs (hook-endpoints,
+    # credential-projections, models); do not mistake that OS cache container for an agent home.
+    return not (names and names <= _RUNTIME_CACHE_SUBDIRS)
+
+
 def init_shared(
     *, root: Path, agent_id: str = "default", test_mode: bool = False, now: str | None = None
 ) -> dict[str, Any]:
@@ -230,7 +246,7 @@ def init_shared(
     if root.exists() and (not root.is_dir() or any(root.iterdir())):
         raise SharedStoreError("root must be a new or empty directory")
     for parent in (root, *root.parents):
-        if (parent / "scope-recall").is_dir() or (parent / CODEX_CONFIG_FILENAME).is_file():
+        if _is_agent_scope_recall_dir(parent / "scope-recall") or (parent / CODEX_CONFIG_FILENAME).is_file():
             raise SharedStoreError(
                 f"root is inside an agent's home ({parent}); put the shared store outside every agent"
             )
