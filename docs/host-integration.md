@@ -73,8 +73,9 @@ transport. Requests name their entry and host; the service reloads the attachmen
 audience-specific handler. Entries cannot borrow one another's grants, including after a grant or attachment changes.
 Capture remains synchronous in the invoking hook.
 
-Hooks, MCP services, and Hermes adapters publish activity but never launch or keep a separate recall
-process. Worker passes do not extend idle time. The process exits after the longest enabled entry idle allowance,
+Hooks and MCP services publish activity but never launch or keep a separate recall process. A Hermes adapter that
+finds no recall service listening starts one for its store, waits briefly for it, and otherwise recalls in-process.
+Worker passes do not extend idle time. The process exits after the longest enabled entry idle allowance,
 when all entries disable it, when its installed package is replaced, or when recall remains stuck. A missing runtime
 config starts no service; a transient unreadable config receives a second check before shutdown. The default
 allowance is 120 minutes for local Hermes installations and coding-client entries. An explicit `resident_recall_minutes: 0`

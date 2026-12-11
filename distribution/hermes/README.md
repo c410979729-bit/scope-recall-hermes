@@ -33,11 +33,15 @@ first ([local surfaces](../../docs/install/hermes.md#local-surfaces)).
 - **Storage**: captured messages and the memories derived from them live in a local SQLite store under
   `~/.scope-recall/shared`. Nothing leaves the machine by default.
 - **Network**: none by default. If you configure an embedding or consolidation model route, excerpts of captured
-  messages are sent to that endpoint, within the budget you set.
+  messages are sent to that endpoint, within the budget you set. The optional local reranker downloads its model
+  files from Hugging Face, or the `HF_ENDPOINT` mirror, only when you run `scope-recall warmup-reranker`.
 - **Credentials**: keys for configured routes are read through Hermes's own secret source for the active profile.
-  The plugin never reads `.env` or other credential files and stores no keys.
-- **Background work**: short, bounded worker processes started by Hermes activity. No system service, login item or
-  scheduled task is registered.
+  Recall processes that run outside Hermes read only the key names your runtime configuration declares, from the
+  background worker's env file or from `.env` in the store or the Hermes home. The plugin stores no keys.
+- **Background work**: short, bounded worker processes started by Hermes activity, and one recall service for the
+  store that listens only on `127.0.0.1` and exits after `resident_recall_minutes` idle minutes (120 by default; set
+  it to `0` on every entry of the store to turn the service off). No system service, login item or scheduled task is
+  registered unless you enable `scope-recall autostart`.
 - **Files outside the plugin directory**: the store, the memory skill in the Hermes home, and the `memory.provider`
   line of `config.yaml`.
 
