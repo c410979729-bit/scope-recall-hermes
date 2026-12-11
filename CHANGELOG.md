@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.2.3.dev0]
+
+- **Hermes plugin disclosure.** The Hermes plugin README now names the store's loopback recall service and its idle
+  allowance, the declared-key reads of recall processes that run outside Hermes, and the optional
+  `scope-recall warmup-reranker` download. `docs/host-integration.md` states that a Hermes adapter starts the recall
+  service when none is listening.
+
 ## [4.2.2] - 2026-12-07
 
 Schema migration `1136 -> 1137 -> 1138`: adds covering indexes for diagnostics, work queue, and admission queries, normalizes candidate trigger terms, and prunes historical over-collected `candidate_evidence` rows while preserving all `source_events`, claims, and direct user evidence. Existing stores upgrade automatically on open (within pass budget) or via `scope-recall-maintenance upgrade-store`; pre-upgrade snapshots check free disk space first.
