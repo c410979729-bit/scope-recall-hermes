@@ -171,6 +171,12 @@ from .recall_gatekeeper import (
     scrub_for_external_gatekeeper,
     to_clue_object,
 )
+from .recall_identifiers import (
+    IdentifierResolution,
+    identifier_keys,
+    identifier_variants,
+    resolve_identifiers,
+)
 from .recall_joins import (
     _collect_alt_terminal_chains as _collect_alt_terminal_chains,
 )
@@ -454,6 +460,62 @@ def _identifiers_match(
     )
 
 
+def _identifier_resolution(question: str, pairs: list[tuple[CandidateRef, RetrievedObject]]) -> IdentifierResolution:
+    """Resolve the question's identifier spellings from only the visible statements."""
+    return resolve_identifiers(hard_identifiers(question), (statement_text(obj) for _, obj in pairs))
+
+
+def _identifier_pairs(
+    pairs: list[tuple[CandidateRef, RetrievedObject]],
+    resolution: IdentifierResolution,
+    context: SearchContext,
+) -> list[tuple[CandidateRef, RetrievedObject]]:
+    """Keep explicit references and records naming a credited spelling of the question's identifiers.
+
+    A statement naming a competing spelling of the same identifier is dropped unless it also names a
+    credited one, so an uncredited record cannot stand in for the requested literal.
+    """
+    if not resolution.credit:
+        return pairs
+    kept = []
+    for candidate, obj in pairs:
+        if _points_to(candidate, context):
+            kept.append((candidate, obj))
+            continue
+        text = statement_text(obj)
+        if resolution.matches(text) or resolution.permits(text):
+            kept.append((candidate, obj))
+    note_removed(pairs, kept, "identifier_mismatch")
+    return kept
+
+
+def _trim_extra_identifier_pairs(
+    ranked: list[tuple[CandidateRef, RetrievedObject]],
+    query_keys: frozenset[tuple[str, str, int]],
+    query_items: tuple[RetrievedObject, ...],
+    working: SearchContext,
+    resolution: IdentifierResolution | None,
+    approved_count: int,
+) -> tuple[
+    list[tuple[CandidateRef, RetrievedObject]],
+    frozenset[tuple[str, str, int]],
+    tuple[RetrievedObject, ...],
+]:
+    """Drop extras naming a competing identifier spelling after the approved prefix and resync query evidence."""
+    if resolution is None or not resolution.credit or len(ranked) <= approved_count:
+        return ranked, query_keys, query_items
+    approved = ranked[:approved_count]
+    added = ranked[approved_count:]
+    kept = _identifier_pairs(added, resolution, working)
+    if len(kept) == len(added):
+        return ranked, query_keys, query_items
+    kept_keys = {candidate.key for candidate, _ in kept}
+    dropped = {candidate.key for candidate, _ in added if candidate.key not in kept_keys}
+    query_keys = query_keys - dropped
+    query_items = tuple(obj for candidate, obj in (*approved, *kept) if candidate.key in query_keys)
+    return [*approved, *kept], query_keys, query_items
+
+
 def _is_narrow_time_window(windows: tuple[tuple[str, str], ...], *, max_days: int = 35) -> bool:
     """Distinguish bounded date windows (a day, week, or month) from open-ended 'before/after/in <year>' spans."""
     if not windows:
@@ -517,14 +579,27 @@ def _code_records_first(
     return full + rest if full and rest else pairs
 
 
+def _turn_prompt_snippet(content: str) -> str:
+    """The bounded scrubbed prompt text carried as gatekeeper ranking context."""
+    return " ".join(scrub_for_external_gatekeeper(content).split())[:120].rstrip()
+
+
 @dataclass
 class _Aside:
     """What hydration sets aside rather than delivers (``RetrievalPipeline._hydrate_admit``): older copies of the
     current message, which lead to their turn's replies, and what the asking model still holds, which leads on to
-    what is related to it."""
+    what is related to it.
+
+    ``turn_prompts`` holds human prompts blocked only by a query identifier absent from them. They never become
+    evidence or seeds; they only supply question context to the reply their own turn independently admitted.
+
+    ``defer_already_injected`` keeps already-delivered main-pool objects through hydration so identifier resolution
+    sees their spellings before selection filters them out."""
 
     echoes: list[CandidateRef] = field(default_factory=list)
     held: list[CandidateRef] = field(default_factory=list)
+    defer_already_injected: bool = False
+    turn_prompts: dict[tuple[str, str, int], tuple[CandidateRef, RetrievedObject]] = field(default_factory=dict)
 
 
 @dataclass
@@ -625,6 +700,7 @@ class _SelectInput:
     current_reports: dict[tuple[str, str, int], tuple[str, str, str]] = field(default_factory=dict)
     joined: tuple[tuple[tuple[str, str, int], ...], ...] = ()
     review_limit: int = MAX_GATEKEEPER_CANDIDATES
+    identifier_resolution: IdentifierResolution | None = None
 
 
 @dataclass(frozen=True)
@@ -708,6 +784,42 @@ def _is_recent_same_session_event(tx: Any, obj: RetrievedObject, context: Search
 class RetrievalPipeline(RecallChannels):
     """Collect, hydrate, admit, and rank candidates in one read-only pass."""
 
+    def _aside_turn_prompt(
+        self,
+        tx,
+        candidate: CandidateRef,
+        context: SearchContext,
+        obj: RetrievedObject,
+        question: str,
+    ) -> bool:
+        """Whether an identifier-blocked human prompt may still supply context to its own turn's reply."""
+        if not (
+            context.mode == "auto"
+            and candidate.kind == "event"
+            and obj.kind == "event"
+            and obj.origin == "human_direct"
+            and _seeks_turn_reply(obj.content)
+            and not hard_identifiers(obj.content)
+            and f"{candidate.ref}@{candidate.revision}" not in context.current_source_refs
+            and not conflicting_record(tx, context, obj, query=question)
+        ):
+            return False
+        if context.in_context_since is not None and _in_context(tx, obj, context):
+            return False
+        return not (
+            _unmatched_auto_claim_condition(obj, context)
+            or _ephemeral_auto_event(
+                self.storage_reader,
+                tx,
+                candidate,
+                context,
+                obj,
+                question,
+                policy=self.policy,
+                remaining=self._remaining(context),
+            )
+        )
+
     def _hydrate_admit(
         self,
         tx,
@@ -731,10 +843,11 @@ class RetrievalPipeline(RecallChannels):
 
             note_candidate(candidate, rejection_reason(tx, candidate, context))
             return None
-        if context.automatic_injection:
+        if context.automatic_injection and not (aside is not None and aside.defer_already_injected):
             from .session_brief import recall_already_injected
 
             if recall_already_injected(tx, context, candidate):
+                note_candidate(candidate, "already_injected")
                 return None
         # The current message already supplies this text. Older copies add no
         # information to automatic context and can crowd out its actual evidence.
@@ -770,6 +883,12 @@ class RetrievalPipeline(RecallChannels):
                 else None
             )
             if rejection is not None:
+                if (
+                    rejection == "identifier_mismatch"
+                    and aside is not None
+                    and self._aside_turn_prompt(tx, candidate, context, obj, question)
+                ):
+                    aside.turn_prompts.setdefault(candidate.key, (candidate, obj))
                 note_candidate(candidate, rejection)
                 return None
         if context.mode == "auto" and context.in_context_since is not None and _in_context(tx, obj, context):
@@ -1330,7 +1449,10 @@ class RetrievalPipeline(RecallChannels):
         with timings.measure("prefetch"):
             prefetched = self._prefetch_query(working)
         working = self._scoped(tx, working, gaps)
-        aside = _Aside()
+        aside = _Aside(
+            defer_already_injected=working.automatic_injection
+            and bool(identifier_variants(hard_identifiers(working.query)))
+        )
         hydrated, seed_count, working = self._collect_rounds(
             tx, working, gaps, prefetched=prefetched, aside=aside, timings=timings, release_deadline=release_deadline
         )
@@ -1355,8 +1477,7 @@ class RetrievalPipeline(RecallChannels):
                 working,
                 hydrated,
                 relation_gaps,
-                echoes=tuple(aside.echoes),
-                held=tuple(aside.held),
+                aside=aside,
                 expand_context=relation_working,
                 relation=relation,
             )
@@ -1806,11 +1927,15 @@ class RetrievalPipeline(RecallChannels):
         hydrated: list[tuple[CandidateRef, RetrievedObject]],
         gaps: list[str],
         *,
-        echoes: tuple[CandidateRef, ...] = (),
-        held: tuple[CandidateRef, ...] = (),
+        aside: _Aside | None = None,
         expand_context: SearchContext | None = None,
         relation: _RelationPass | None = None,
     ) -> frozenset[tuple[str, str, int]]:
+        echoes: tuple[CandidateRef, ...] = () if aside is None else tuple(aside.echoes)
+        held: tuple[CandidateRef, ...] = () if aside is None else tuple(aside.held)
+        turn_prompts: tuple[tuple[CandidateRef, RetrievedObject], ...] = (
+            () if aside is None else tuple(aside.turn_prompts.values())
+        )
         # What the asking model holds is a seed as well, and never delivered (``_hydrate_admit``).
         all_seeds = (*(candidate for candidate, _obj in hydrated), *held)
         known = {candidate.key for candidate in (*all_seeds, *echoes)}
@@ -1845,8 +1970,42 @@ class RetrievalPipeline(RecallChannels):
         with using_request_deadline(self._deadline(tail_context)):
             self._hydrate_all(tx, hydrated, expanded, tail_context, gaps)
             raised = self._raise_echo_turn(tx, tail_context, hydrated, echoes, gaps)
-            self._resolve_turn_pairs(tx, tail_context, hydrated, gaps)
+            self._resolve_turn_pairs(tx, tail_context, hydrated, gaps, aside_prompts=turn_prompts if hydrated else ())
         return raised
+
+    def _visible_turn_reply(
+        self,
+        tx,
+        working: SearchContext,
+        seed: CandidateRef,
+        gaps: list[str],
+        *,
+        resolve,
+        policy_now: str,
+        until: str | None,
+    ) -> tuple[CandidateRef | None, bool]:
+        """Resolve one turn's reply within the shared deadline and live visibility checks."""
+        prompt_ref = f"{seed.ref}@{seed.revision}"
+        if prompt_ref in working.current_source_refs or not visible_evidence(
+            tx, ((seed.ref, seed.revision),), now=policy_now
+        ):
+            return None, False
+        try:
+            with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0):
+                reply = resolve(tx, seed, now=until)
+        except sqlite3.OperationalError as exc:
+            if not candidate_sql_interrupted(exc):
+                raise
+            gaps.append("deadline_exceeded_relation")
+            return None, True
+        if not isinstance(reply, CandidateRef):
+            return None, False
+        reply_ref = f"{reply.ref}@{reply.revision}"
+        if reply_ref in working.current_source_refs or not visible_evidence(
+            tx, ((reply.ref, reply.revision),), now=policy_now
+        ):
+            return None, False
+        return reply, False
 
     def _resolve_turn_pairs(
         self,
@@ -1854,6 +2013,8 @@ class RetrievalPipeline(RecallChannels):
         working: SearchContext,
         hydrated: list[tuple[CandidateRef, RetrievedObject]],
         gaps: list[str],
+        *,
+        aside_prompts: tuple[tuple[CandidateRef, RetrievedObject], ...] = (),
     ) -> None:
         """Transfer an admitted prompt's search signals to its own turn's conclusion."""
         resolve = getattr(self.storage_reader, "turn_resolution_reply", None)
@@ -1865,16 +2026,26 @@ class RetrievalPipeline(RecallChannels):
             or asks_what_was_said(working.query)
         ):
             return
-        seeds = sorted(
-            (
-                (index, candidate, obj)
-                for index, (candidate, obj) in enumerate(hydrated)
-                if candidate.kind == "event"
-                and candidate.source != "exact_ref"
-                and obj.origin == "human_direct"
-                and _seeks_turn_reply(obj.content)
-            ),
-            key=lambda seed: -seed[1].fusion_score,
+        seeds: list[tuple[int | None, CandidateRef, RetrievedObject]] = []
+        seeds.extend(
+            sorted(
+                (
+                    (index, candidate, obj)
+                    for index, (candidate, obj) in enumerate(hydrated)
+                    if candidate.kind == "event"
+                    and candidate.source != "exact_ref"
+                    and obj.origin == "human_direct"
+                    and _seeks_turn_reply(obj.content)
+                ),
+                key=lambda seed: -seed[1].fusion_score,
+            )
+        )
+        seeds.extend(
+            (None, seed, prompt)
+            for seed, prompt in sorted(
+                aside_prompts,
+                key=lambda item: (-item[0].fusion_score, item[0].key),
+            )
         )
         positions = {candidate.key: index for index, (candidate, _) in enumerate(hydrated)}
         until = min(working.now, working.as_of) if working.as_of is not None else working.now
@@ -1883,27 +2054,21 @@ class RetrievalPipeline(RecallChannels):
             if self._remaining(working) <= 0:
                 gaps.append("deadline_exceeded_relation")
                 break
-            prompt_ref = f"{seed.ref}@{seed.revision}"
-            if prompt_ref in working.current_source_refs or not visible_evidence(
-                tx, ((seed.ref, seed.revision),), now=policy_now
-            ):
-                continue
-            try:
-                with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0):
-                    reply = resolve(tx, seed, now=until)
-            except sqlite3.OperationalError as exc:
-                if not candidate_sql_interrupted(exc):
-                    raise
-                gaps.append("deadline_exceeded_relation")
+            reply, expired = self._visible_turn_reply(
+                tx, working, seed, gaps, resolve=resolve, policy_now=policy_now, until=until
+            )
+            if expired:
                 break
-            if not isinstance(reply, CandidateRef):
+            if reply is None:
                 continue
             reply_ref = f"{reply.ref}@{reply.revision}"
-            if reply_ref in working.current_source_refs or not visible_evidence(
-                tx, ((reply.ref, reply.revision),), now=policy_now
+            reply_index = positions.get(reply.key)
+            if index is None and (
+                reply_index is None
+                or "turn_prompt" in dict(hydrated[reply_index][1].metadata)
+                or not withhold_secret_items([(seed, prompt)], gaps, content=lambda pair: pair[1])
             ):
                 continue
-            reply_index = positions.get(reply.key)
             existing, previous = hydrated[reply_index] if reply_index is not None else (reply, None)
             admitted = self._hydrate_admit(tx, existing, working)
             if admitted is None or _in_context(tx, admitted, working):
@@ -1913,13 +2078,20 @@ class RetrievalPipeline(RecallChannels):
             # prompt text and its own exact revision together in the gatekeeper view.
             snippet = dict(answer.metadata).get("turn_prompt")
             if snippet is None:
-                snippet = " ".join(scrub_for_external_gatekeeper(prompt.content).split())[:120].rstrip()
+                snippet = _turn_prompt_snippet(prompt.content)
                 if not snippet:
                     continue
                 answer = replace(
                     answer,
-                    metadata=(*answer.metadata, ("turn_prompt", snippet), ("turn_prompt_ref", prompt_ref)),
+                    metadata=(
+                        *answer.metadata,
+                        ("turn_prompt", snippet),
+                        ("turn_prompt_ref", f"{seed.ref}@{seed.revision}"),
+                    ),
                 )
+            if index is None:
+                hydrated[positions[reply.key]] = (existing, answer)
+                continue
             pair = (_inherit_turn_signals(existing, seed, in_pool=reply_index is not None), answer)
             if reply_index is None:
                 positions[reply.key] = len(hydrated)
@@ -1978,28 +2150,16 @@ class RetrievalPipeline(RecallChannels):
             if len(query_names) == 1 and prompt_speaker == query_names[0]:
                 continue
             snippet = _dialogue_question_snippet(prompt.content, query_stems)
-            prompt_ref = f"{seed.ref}@{seed.revision}"
-            if (
-                not snippet
-                or prompt_ref in working.current_source_refs
-                or not visible_evidence(tx, ((seed.ref, seed.revision),), now=policy_now)
-            ):
+            if not snippet:
                 continue
-            try:
-                with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0):
-                    reply = resolve_dialogue(tx, seed, now=until)
-            except sqlite3.OperationalError as exc:
-                if not candidate_sql_interrupted(exc):
-                    raise
-                gaps.append("deadline_exceeded_relation")
+            reply, expired = self._visible_turn_reply(
+                tx, working, seed, gaps, resolve=resolve_dialogue, policy_now=policy_now, until=until
+            )
+            if expired:
                 break
-            if not isinstance(reply, CandidateRef):
+            if reply is None:
                 continue
             reply_ref = f"{reply.ref}@{reply.revision}"
-            if reply_ref in working.current_source_refs or not visible_evidence(
-                tx, ((reply.ref, reply.revision),), now=policy_now
-            ):
-                continue
             reply_index = positions.get(reply.key)
             existing, previous = hydrated[reply_index] if reply_index is not None else (reply, None)
             admitted = self._hydrate_admit(tx, existing, working)
@@ -2016,7 +2176,11 @@ class RetrievalPipeline(RecallChannels):
             if "turn_prompt" not in dict(answer.metadata):
                 answer = replace(
                     answer,
-                    metadata=(*answer.metadata, ("turn_prompt", snippet), ("turn_prompt_ref", prompt_ref)),
+                    metadata=(
+                        *answer.metadata,
+                        ("turn_prompt", snippet),
+                        ("turn_prompt_ref", f"{seed.ref}@{seed.revision}"),
+                    ),
                 )
             pair = (_inherit_turn_signals(existing, seed, in_pool=reply_index is not None), answer)
             if reply_index is None:
@@ -2166,12 +2330,12 @@ class RetrievalPipeline(RecallChannels):
                 or (obj.origin != "human_direct" and obj.basis not in {"direct_report", "observed"})
             ):
                 return False
-            q_ids = hard_identifiers(question) | code_identifiers(question)
+            q_ids = identifier_keys(question) | code_identifiers(question)
             matched = set(_matched_statement_terms(question, obj))
             if q_ids:
                 text = statement_text(obj)
                 return identifiers_compatible(question, text, numbered_urls=not working.focus_refs) and bool(
-                    q_ids.intersection(hard_identifiers(text) | code_identifiers(text))
+                    q_ids.intersection(identifier_keys(text) | code_identifiers(text))
                 )
             q_terms = (
                 focus_terms if focus_terms else (set(asked_terms(question)) or set(meaningful_query_terms(question)))
@@ -2696,7 +2860,7 @@ class RetrievalPipeline(RecallChannels):
         distinct: DistinctContent,
         gaps: list[str],
         *,
-        review: bool,
+        resolution: IdentifierResolution,
     ) -> set[tuple[str, str, int]]:
         """Ensure each named side of a two-sided query has at least one review-pool candidate."""
         sides = two_sided_query_terms(question)
@@ -2737,9 +2901,11 @@ class RetrievalPipeline(RecallChannels):
                 if extra_pairs:
                     extra_safe = withhold_secret_items(extra_pairs, gaps, content=lambda pair: pair[1])
                     extra_vis = visible_query_pairs(
-                        tx, extra_safe, working, now=self._policy_now(), for_gatekeeper=review
+                        tx, extra_safe, working, now=self._policy_now(), for_gatekeeper=True
                     )
-                    extra_vis = distinct.filtered(_eligible_automatic_pairs(tx, extra_vis, working, question))
+                    extra_vis = _eligible_automatic_pairs(tx, extra_vis, working, question)
+                    extra_vis = _identifier_pairs(extra_vis, resolution, working)
+                    extra_vis = distinct.filtered(extra_vis)
                     for cand, obj in extra_vis:
                         if not _is_bare_prompt_event(obj):
                             pool.append((cand, obj))
@@ -2881,6 +3047,10 @@ class RetrievalPipeline(RecallChannels):
         visible = visible_query_pairs(tx, safe, working, now=self._policy_now(), for_gatekeeper=review)
         note_removed(safe, visible, "private_or_muted")
         visible = _eligible_automatic_pairs(tx, visible, working, question)
+        resolution = _identifier_resolution(question, visible)
+        if resolution.ambiguous and "identifier_ambiguous" not in gaps:
+            gaps.append("identifier_ambiguous")
+        visible = _identifier_pairs(visible, resolution, working)
         if working.automatic_injection and hasattr(tx, "_check"):
             from .session_brief import recall_already_injected
 
@@ -2898,7 +3068,7 @@ class RetrievalPipeline(RecallChannels):
                 limits=(review_limit, min(6, max(3, review_limit // 4)), min(12, max(4, review_limit // 2)), 3, 8),
                 assistant_question=_asks_for_assistant(working.query),
                 protected_keys=frozenset(
-                    self._protect_two_sided_pool(tx, working, question, pool, distinct, gaps, review=True)
+                    self._protect_two_sided_pool(tx, working, question, pool, distinct, gaps, resolution=resolution)
                     if (working.mode == "auto" and working.scope is None)
                     else ()
                 ),
@@ -2915,7 +3085,7 @@ class RetrievalPipeline(RecallChannels):
             if working.mode == "current"
             else ()
         )
-        return self._prepare_gatekeeper(
+        prepared = self._prepare_gatekeeper(
             tx,
             working,
             pool,
@@ -2928,6 +3098,7 @@ class RetrievalPipeline(RecallChannels):
             preference_topics=preference_topics,
             review_limit=review_limit,
         )
+        return replace(prepared, identifier_resolution=resolution)
 
     @staticmethod
     def _classify_automatic_structured(
@@ -3246,6 +3417,7 @@ class RetrievalPipeline(RecallChannels):
                     else set()
                 )
                 excluded_keys = frozenset(prepared.incompatible | (reviewed_keys - {cand.key for cand, _ in gated}))
+                approved_count = len(ranked)
                 if tx is None:
                     with self.storage.read(
                         bg_context.trusted_context, remaining_seconds=max(self._remaining(bg_context), 0.001)
@@ -3277,6 +3449,14 @@ class RetrievalPipeline(RecallChannels):
                         query_items = tuple(obj for _candidate, obj in ranked)
                         query_keys = frozenset(cand.key for cand, _ in ranked)
                     self._add_background(tx, bg_context, ranked, prepared.distinct, gaps)
+                ranked, query_keys, query_items = _trim_extra_identifier_pairs(
+                    ranked,
+                    query_keys,
+                    query_items,
+                    working,
+                    prepared.identifier_resolution,
+                    approved_count,
+                )
                 note_truncation(gaps, "packet_slots", considered=working.limits.max_items, available=len(ranked))
                 ranked = ranked[:release_limit]
         note_duplicates(gaps, prepared.distinct.collapsed)

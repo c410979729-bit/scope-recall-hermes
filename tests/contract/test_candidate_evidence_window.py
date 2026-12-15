@@ -6,10 +6,11 @@ import json
 from dataclasses import replace
 
 import pytest
-from scope_recall.contracts import ContractError
+from scope_recall.contracts import ContractError, validate_evidence_positions
 from scope_recall.core.candidate_lifecycle import CandidateSnapshot
 from scope_recall.core.consolidate import candidate_evaluation_messages, evidence_window
 from scope_recall.core.source_records import StoredSource
+from scope_recall.core.worker_consolidation import decode_consolidation_result
 
 
 def _source(content, *, ref="src:TEST-window", revision=1):
@@ -231,6 +232,19 @@ def test_window_selection_does_not_mutate_candidate_identity_or_source():
     assert json.loads(messages[-1]["content"].removeprefix("candidate="))["subject"] == "current_user"
 
 
+def test_windowed_candidate_request_keeps_fragment_limits_without_generic_proposal_rules():
+    quote = "TEST-build result ready"
+    source = _source("x" * 4000 + quote + "z" * 4000)
+    candidate = _candidate(source, [_span(source, quote)])
+    messages = candidate_evaluation_messages(candidate, (source,))
+    system = messages[0]["content"]
+    assert "source_window" in system
+    assert "resume_proposals" not in system
+    assert "reference_proposals" not in system
+    assert "resume/reference" not in system
+    assert json.loads(messages[1]["content"])["sources"][0]["source_window"]["coverage"] == "fragment_only"
+
+
 @pytest.mark.parametrize("feedback", [None, {"code": "DERIVATION_INVALID", "field": "evidence_quote"}])
 def test_the_request_has_one_system_message_and_it_comes_first(feedback):
     """Qwen's chat template refuses any system message after the first with HTTP 400."""
@@ -239,3 +253,45 @@ def test_the_request_has_one_system_message_and_it_comes_first(feedback):
     messages = candidate_evaluation_messages(candidate, (source,), validation_feedback=feedback)
     assert [message["role"] for message in messages] == ["system", "user", "user"]
     assert messages[0]["content"].startswith("Re-evaluate only the supplied candidate")
+
+
+def test_evidence_quote_round_trips_decoded_text_and_rejects_double_escaping():
+    content = 'TEST-build result ready: "原话" 路径 C:\\日志\\report.txt\n第二行 ✓'
+    source = _source(content)
+    candidate = _candidate(source, [_span(source, content)])
+    messages = candidate_evaluation_messages(candidate, (source,))
+    assert json.dumps(content, ensure_ascii=False)[1:-1] in messages[1]["content"]
+    quote = json.loads(messages[1]["content"])["sources"][0]["content"]
+    assert quote == content
+    assert all(character in quote for character in ('"', "\\", "\n", "✓"))
+    proposal = {
+        "value_text": candidate.payload["value_text"],
+        "conditions": [],
+        "statement_kind": "assertion",
+        "valid_from": None,
+        "valid_to": None,
+        "evidence_spans": [_span(source, quote)],
+    }
+    raw = json.dumps({"claim_proposals": [proposal]}, ensure_ascii=False)
+    assert json.loads(raw)["claim_proposals"][0]["evidence_spans"][0]["quote"] == content
+    decoded = decode_consolidation_result(raw, (source,), candidate=candidate)
+    span = decoded["claim_proposals"][0]["evidence_spans"][0]
+    assert span["quote"] == content
+    assert source.event["content"][span["start"] : span["end"]] == content
+    validate_evidence_positions(decoded["claim_proposals"][0], {(source.ref, source.revision): content})
+    escaped = json.dumps(content, ensure_ascii=False)[1:-1]
+    double_escaped = json.dumps(escaped, ensure_ascii=False)[1:-1]
+    assert double_escaped not in (content, escaped)
+    wrong = {"claim_proposals": [{**proposal, "evidence_spans": [_span(source, double_escaped)]}]}
+    with pytest.raises(ContractError) as rejected:
+        decode_consolidation_result(json.dumps(wrong, ensure_ascii=False), (source,), candidate=candidate)
+    assert (rejected.value.code, rejected.value.field) == (
+        "DERIVATION_INVALID",
+        "claim_proposals[0].evidence_spans[0].quote",
+    )
+    with pytest.raises(ContractError) as positioned:
+        validate_evidence_positions(
+            {"evidence_spans": [dict(span, quote=double_escaped)]},
+            {(source.ref, source.revision): content},
+        )
+    assert (positioned.value.code, positioned.value.field) == ("DERIVATION_INVALID", "evidence_position")

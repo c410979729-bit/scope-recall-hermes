@@ -83,6 +83,8 @@ def model_consolidation_schema(*, candidate_kind: str | None = None) -> dict:
     span.pop("dependentRequired", None)
     if candidate_kind is not None:
         _omit_fields(schema, ("resume_proposals", "reference_proposals"))
+        # resume_proposals was the only user of evidence_text; the candidate schema outputs only claim_proposals.
+        schema["$defs"].pop("evidence_text", None)
         claims = schema["properties"]["claim_proposals"]
         claims["maxItems"] = 1
         claim = claims["items"]

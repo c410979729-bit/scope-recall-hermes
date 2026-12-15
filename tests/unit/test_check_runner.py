@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from v11_support import slowdown
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
@@ -317,3 +318,9 @@ def test_the_guard_takes_what_a_tier_may_do_from_the_table() -> None:
 
     assert "tier_allows" in imported
     assert not strings & set(check.TIER_ALLOWS)
+
+
+def test_slowdown_separates_linear_and_quadratic_work() -> None:
+    """Four times the input is four times the work for O(n) and sixteen times for O(n^2)."""
+    assert slowdown(sum, range(100_000), range(400_000)) < 8
+    assert slowdown(lambda n: sum(range(n * n)), 500, 2_000) > 8

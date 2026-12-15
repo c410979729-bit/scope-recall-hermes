@@ -1,6 +1,7 @@
 import gc
 import json
 import math
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -386,13 +387,53 @@ def downgrade_store(path, version: int) -> None:
         conn.commit()
 
 
+def _windows_thread_cycles():
+    """Return a reader for the current thread's native CPU cycles, or ``None`` off Windows.
+
+    Windows ``time.thread_time()`` comes from ``GetThreadTimes`` and moves in
+    coarse scheduler ticks, so short calls can accumulate too little recorded
+    time for a meaningful work ratio. ``QueryThreadCycleTime`` reports the
+    thread's native CPU cycles instead. The Windows API is loaded only on
+    Windows; elsewhere the caller keeps measuring with ``time.thread_time()``.
+    """
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    current_thread = kernel.GetCurrentThread
+    current_thread.argtypes = ()
+    current_thread.restype = wintypes.HANDLE
+    query_cycles = kernel.QueryThreadCycleTime
+    query_cycles.argtypes = (wintypes.HANDLE, ctypes.POINTER(ctypes.c_uint64))
+    query_cycles.restype = wintypes.BOOL
+    thread = current_thread()
+
+    def read_cycles():
+        cycles = ctypes.c_uint64()
+        if not query_cycles(thread, ctypes.byref(cycles)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return cycles.value
+
+    return read_cycles
+
+
 def slowdown(work, small, large, *, runs: int = 5) -> float:
     """Compare per-call CPU work, excluding time the operating system schedules other packages.
 
     Each sample accumulates enough CPU time to cross coarse Windows accounting
     ticks. Four times the input costs roughly four times the work for a linear
     scan and sixteen for a quadratic one; wall-clock latency is measured elsewhere.
+
+    On Windows the work is measured in native CPU cycles from
+    ``QueryThreadCycleTime``, read only at each batch's start and end, because
+    ``time.thread_time()`` advances in coarse ``GetThreadTimes`` ticks and can
+    undercount short calls; ``time.thread_time()`` still decides when a batch
+    has run long enough. Off Windows both the sampling condition and the work
+    measurement use ``time.thread_time()``.
     """
+    read_cycles = _windows_thread_cycles()
     best = [math.inf, math.inf]
     collecting = gc.isenabled()
     gc.collect()
@@ -400,6 +441,7 @@ def slowdown(work, small, large, *, runs: int = 5) -> float:
     try:
         for _ in range(runs):
             for index, value in enumerate((small, large)):
+                started_cycles = read_cycles() if read_cycles is not None else None
                 started = time.thread_time()
                 iterations = 0
                 duration = 0.0
@@ -407,7 +449,14 @@ def slowdown(work, small, large, *, runs: int = 5) -> float:
                     work(value)
                     iterations += 1
                     duration = time.thread_time() - started
-                best[index] = min(best[index], duration / iterations)
+                if read_cycles is None:
+                    cost = duration / iterations
+                else:
+                    cycles = read_cycles() - started_cycles
+                    if cycles <= 0:
+                        raise RuntimeError(f"QueryThreadCycleTime advanced by {cycles} cycles in {iterations} calls")
+                    cost = cycles / iterations
+                best[index] = min(best[index], cost)
     finally:
         if collecting:
             gc.enable()

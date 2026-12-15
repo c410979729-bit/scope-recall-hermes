@@ -576,10 +576,11 @@ def test_the_helper_sends_nothing_on_a_connection_its_server_closed(tmp_path, mo
         thread.join(timeout=2)
 
 
-def test_a_plaintext_request_carries_no_credential(tmp_path, monkeypatch):
+@pytest.mark.parametrize("allow_insecure_endpoint", [False, True])
+def test_a_plaintext_request_carries_no_credential(tmp_path, monkeypatch, allow_insecure_endpoint):
     """A loopback model server needs no key, but the route's ``credential_env`` is still required, so the key is
     loaded and would otherwise ride the request to a plaintext socket.  Permission to use plain HTTP is not
-    permission to send the credential over it."""
+    permission to send the credential over it, whether or not the non-loopback opt-in is set."""
     import http.server
     import threading
 
@@ -622,7 +623,7 @@ def test_a_plaintext_request_carries_no_credential(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(models, "_HTTP_WORKER_PATH", worker)
     try:
-        assert models.HttpsTransport().post(
+        assert models.HttpsTransport(allow_insecure_endpoint=allow_insecure_endpoint).post(
             f"http://127.0.0.1:{server.server_port}/v1/embeddings",
             body=b"body",
             headers={
@@ -635,6 +636,72 @@ def test_a_plaintext_request_carries_no_credential(tmp_path, monkeypatch):
             max_response_bytes=1024,
         ) == (200, b"ok")
         assert seen["auth"] is None, "a bearer token must not cross a plaintext socket"
+        assert seen["goog"] is None
+        assert seen["cookie"] is None
+        assert seen["content_type"] == "application/json", "what the server needs still travels"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_an_opted_in_plaintext_request_to_another_host_carries_no_credential(tmp_path, monkeypatch):
+    """``allow_insecure_endpoint`` permits the plaintext hop to another host, not sending the credential over it."""
+    import http.server
+    import threading
+
+    seen: dict = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            seen.update(
+                auth=self.headers.get("Authorization"),
+                goog=self.headers.get("x-goog-api-key"),
+                cookie=self.headers.get("Cookie"),
+                content_type=self.headers.get("Content-Type"),
+            )
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            self.wfile.flush()
+            self.close_connection = True
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    worker = tmp_path / "opted_in_plaintext_worker.py"
+    helper = Path(models.__file__).resolve().parents[1] / "runtime" / "_http_worker.py"
+    worker.write_text(
+        "import importlib.util, http.client\n"
+        f"s=importlib.util.spec_from_file_location('worker', {str(helper)!r})\n"
+        "w=importlib.util.module_from_spec(s); s.loader.exec_module(w)\n"
+        "w._open_plaintext_connection=lambda _host, _port, *, deadline: "
+        f"http.client.HTTPConnection('127.0.0.1', {server.server_port})\n"
+        "raise SystemExit(w.main())\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(models, "_HTTP_WORKER_PATH", worker)
+    try:
+        assert models.HttpsTransport(allow_insecure_endpoint=True).post(
+            "http://synthetic.invalid/v1/embeddings",
+            body=b"body",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer TEST-must-not-cross-a-plaintext-socket",
+                "x-goog-api-key": "TEST-must-not-cross-a-plaintext-socket",
+                "Cookie": "session=TEST-secret",
+            },
+            timeout_seconds=2.0,
+            max_response_bytes=1024,
+        ) == (200, b"ok")
+        assert seen["auth"] is None, "the opt-in does not let a bearer token cross a plaintext socket"
         assert seen["goog"] is None
         assert seen["cookie"] is None
         assert seen["content_type"] == "application/json", "what the server needs still travels"

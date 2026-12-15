@@ -32,6 +32,7 @@ from .truth_connection import connect_readonly_sqlite
 
 UPGRADE_STATE = "store-upgrade.json"
 UPGRADE_LOCK = "store-upgrade.lock"
+_UPGRADE_PROGRESS_SECONDS = 1.0
 
 
 def _io(path: Path) -> Path:
@@ -247,6 +248,46 @@ def _save_state(directory: Path, state: dict[str, Any]) -> None:
         atomic_json(directory / UPGRADE_STATE, state)
 
 
+def _snapshot_progress_recorder(
+    directory: Path,
+    state: dict[str, Any],
+    started: float,
+) -> Callable[[dict[str, Any]], None]:
+    """Persist progress on stage changes, true completion, or the rate-limit interval.
+
+    A zero-total busy callback is not completion, so it never forces extra writes.
+    """
+    last_stage: str | None = None
+    last_write = started
+
+    def record(update: dict[str, Any]) -> None:
+        nonlocal last_stage, last_write
+        stage = str(update.get("stage", ""))
+        state["snapshot_progress"] = dict(update)
+        now = time.monotonic()
+        total = update.get("total")
+        complete = isinstance(total, int) and total > 0 and update.get("completed") == total
+        if stage != last_stage or complete or now - last_write >= _UPGRADE_PROGRESS_SECONDS:
+            _save_state(directory, state)
+            last_stage = stage
+            last_write = now
+
+    return record
+
+
+def _verify_snapshot_schema(
+    snapshot: Path,
+    state: dict[str, Any],
+    before: int,
+    expected: int,
+) -> None:
+    """Validate snapshot schema markers and record them before any live write."""
+    header, metadata = _snapshot_markers(snapshot)
+    state.update(backup_schema=header, backup_recorded_schema=metadata)
+    if (header, metadata) != (before, expected):
+        raise ContractError("SCHEMA_UNSUPPORTED", "backup_schema_mismatch")
+
+
 def upgrade_store(
     conn: sqlite3.Connection,
     path: Path,
@@ -285,6 +326,7 @@ def upgrade_store(
     }
     started = time.monotonic()
     journal = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+
     try:
         with backup_deadline(deadline):
             required_bytes, free_bytes = _check_upgrade_disk_space(path, directory)
@@ -292,11 +334,14 @@ def upgrade_store(
                 state.update(required_bytes=required_bytes, free_bytes=free_bytes)
                 raise ContractError("STORAGE_UNAVAILABLE", "insufficient_disk_space")
             atomic_json(path.parent / UPGRADE_STATE, state)
-            backup_sqlite(path, snapshot, manifest=snapshot.with_suffix(".json"), automatic_upgrade=automatic)
-            header, metadata = _snapshot_markers(snapshot)
-            state.update(backup_schema=header, backup_recorded_schema=metadata)
-            if (header, metadata) != (before, expected):
-                raise ContractError("SCHEMA_UNSUPPORTED", "backup_schema_mismatch")
+            backup_sqlite(
+                path,
+                snapshot,
+                manifest=snapshot.with_suffix(".json"),
+                automatic_upgrade=automatic,
+                progress=_snapshot_progress_recorder(path.parent, state, started),
+            )
+            _verify_snapshot_schema(snapshot, state, before, expected)
             state.update(phase="migration", snapshot_verified=True)
             atomic_json(path.parent / UPGRADE_STATE, state)
             with _migration_budget(conn, deadline, journal):

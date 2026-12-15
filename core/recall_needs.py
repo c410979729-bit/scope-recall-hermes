@@ -18,11 +18,11 @@ from .claims import is_denial
 from .corroboration import CORROBORATION_ELIGIBLE_REASONS
 from .events import lexical_terms, version_suffixes
 from .fact_evidence import stem
+from .recall_identifiers import IdentifierResolution, hard_identifiers, resolve_identifiers
 from .recall_policy import (
     QUESTION_MAX_CHARS,
     asked_terms,
     asks_without_answering,
-    hard_identifiers,
     meaningful_query_terms,
 )
 from .retrieval import STALE_RESUME_GAPS, RetrievedObject, SearchContext, optional_json
@@ -117,29 +117,32 @@ def _comparison_targets(query: str) -> frozenset[str]:
     return targets - aliases
 
 
-def _comparison_sides(targets: frozenset[str], items: tuple[object, ...]) -> dict[str, frozenset[str]]:
-    """Evidence roots that mention each compared identifier."""
-    sides: dict[str, frozenset[str]] = {}
-    for target in sorted(targets):
-        roots: set[str] = set()
-        for item in items:
-            if target in hard_identifiers(getattr(item, "content", "")):
-                roots.update(evidence_roots(item))
+def _comparison_sides(targets: frozenset[str], items: tuple[object, ...]) -> tuple[dict[str, set[str]], bool]:
+    """Bind the literal sides once so a spelling fallback cannot fill two slots."""
+    texts = [getattr(item, "content", "") for item in items]
+    resolved = resolve_identifiers(targets, texts)
+    sides: dict[str, set[str]] = {}
+    shared = False
+    for item, text in zip(items, texts, strict=True):
+        names = resolved.matches(text)
+        roots = evidence_roots(item)
         if roots:
-            sides[target] = frozenset(roots)
-    return sides
+            shared |= targets <= names
+            for target in names:
+                sides.setdefault(target, set()).update(roots)
+    return sides, shared
 
 
 def _comparison_unmet(query: str, items: tuple[object, ...]) -> bool:
     targets = _comparison_targets(query)
     if len(targets) < 2:
         return True
-    sides = _comparison_sides(targets, items)
+    sides, shared = _comparison_sides(targets, items)
     if len(sides) < 2:
         return True
     # One source can explicitly cover both named objects.  Requiring two
     # independent roots would turn a direct shared statement into a missing side.
-    if any(targets <= hard_identifiers(getattr(item, "content", "")) for item in items):
+    if shared:
         return False
     return len({min(roots) for roots in sides.values()}) < 2
 
@@ -148,7 +151,7 @@ def _second_side_query(query: str, items: tuple[object, ...]) -> str | None:
     targets = _comparison_targets(query)
     if len(targets) < 2:
         return None
-    sides = _comparison_sides(targets, items)
+    sides, _ = _comparison_sides(targets, items)
     missing = [target for target in sorted(targets) if target not in sides]
     return missing[0] if len(missing) == 1 else None
 
@@ -156,7 +159,7 @@ def _second_side_query(query: str, items: tuple[object, ...]) -> str | None:
 # -- why ----------------------------------------------------------------------
 
 
-def _reason_window_supported(content: str, targets: frozenset[str], marker: re.Match[str]) -> bool:
+def _reason_window_supported(content: str, names: IdentifierResolution, marker: re.Match[str]) -> bool:
     """Accept a causal phrase only when its clause names the requested target.
 
     The whole sentence/clause is used so a long qualifier cannot be clipped,
@@ -168,7 +171,7 @@ def _reason_window_supported(content: str, targets: frozenset[str], marker: re.M
     window = content[prior[-1] if prior else 0 : following.start() if following else len(content)]
     if _NEGATED.search(window):
         return False
-    return not targets or bool(targets.intersection(hard_identifiers(window)))
+    return not names.credit or bool(names.matches(window))
 
 
 def _states_reason(item: object, content: str) -> bool:
@@ -182,14 +185,16 @@ def _why_unmet(query: str, items: tuple[object, ...]) -> bool:
     topic_terms = set(meaningful_query_terms(query))
     if not topic_terms:
         return True
-    targets = hard_identifiers(query)
+    names = resolve_identifiers(hard_identifiers(query), (getattr(item, "content", "") for item in items))
     for item in items:
         content = getattr(item, "content", "")
-        if not topic_terms.intersection(lexical_terms(content)):
+        if names.credit and not names.matches(content):
+            continue
+        if not names.credit and not topic_terms.intersection(lexical_terms(content)):
             continue
         if _states_reason(item, content):
             return False
-        if any(_reason_window_supported(content, targets, causal) for causal in _CAUSAL.finditer(content)):
+        if any(_reason_window_supported(content, names, causal) for causal in _CAUSAL.finditer(content)):
             return False
     return True
 

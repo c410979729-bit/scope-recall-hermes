@@ -285,7 +285,7 @@ def test_what_the_model_holds_still_leads_to_what_is_related_to_it(app, monkeypa
     pipeline._hydrate_all(Tx(), hydrated, (seed,), search, [], aside=aside)
     assert hydrated == [] and aside.held == [seed], "held, not delivered"
     other_held = tuple(CandidateRef("event", f"event-held-{i}", 1, "lexical") for i in range(5))
-    pipeline._hydrate_related(Tx(), search, hydrated, [], held=(*aside.held, *other_held))
+    pipeline._hydrate_related(Tx(), search, hydrated, [], aside=_Aside(held=[*aside.held, *other_held]))
     assert sorted(candidate.ref for candidate, _obj in hydrated) == ["claim-old", "claim-other"]
     assert len({seed.ref, *(root.ref for root in other_held)}.intersection(expanded)) == 4
 

@@ -10,6 +10,8 @@ Archives contain private memories and attachments and are not encrypted. Use an 
 
 A bundle contains the database, installation settings, registered entries and grants, retained attachments, pending database captures, saved retry files, and auxiliary budget ledgers, including committed ledger writes still waiting in SQLite's write-ahead log. It also saves each included worker's installation-bound UTC day and count of daily queue items already used or reserved for a pass, so a same-day recovery keeps the remaining daily work allowance. Later spending and work performed after the snapshot are unavailable. Vectors are optional. A retry held only in a running process cannot be backed up: let the host finish saving before a planned move.
 
+A SQLite snapshot holds one committed read view for the whole copy stage and releases it before the integrity check and hashing. In WAL mode other writers can keep committing during the copy, but SQLite cannot checkpoint WAL frames past that snapshot until the copy ends, so the write-ahead log can grow by the writes committed during the copy; leave free disk space for that growth. Long store upgrades record rate-limited, content-free snapshot progress (copied pages, quick check, hashed bytes) in `store-upgrade.json` beside the store; the snapshot is marked verified only after its schema markers match.
+
 ## Create a backup
 
 For a shared store:

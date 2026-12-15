@@ -214,6 +214,7 @@
     "core/recall_diagnostics.py",
     "core/recall_eligibility.py",
     "core/recall_gatekeeper.py",
+    "core/recall_identifiers.py",
     "core/recall_items.py",
     "core/recall_joins.py",
     "core/recall_log_storage.py",

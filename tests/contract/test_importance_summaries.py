@@ -66,6 +66,253 @@ def build(core, ctx, model=None):
     )
 
 
+def _queue_summary_projection(core, ctx, local_source=None):
+    """Queue the ended session's summary projection, leaving an optional local event projection pending too."""
+    with core.storage.write(ctx) as tx:
+        close_session(tx, ctx.session_id, now=core.clock.utc_now())
+        queue_summaries(tx, now=core.clock.utc_now(), limit=128)
+        if local_source is not None:
+            tx.work.enqueue(
+                "rebuild_projection", local_source.ref, local_source.revision, available_at=core.clock.utc_now()
+            )
+        conn = tx._check(write=True)
+        conn.execute("UPDATE work_items SET state='done' WHERE work_type!='rebuild_projection'")
+        if local_source is None:
+            conn.execute(
+                "UPDATE work_items SET state='done' WHERE work_type='rebuild_projection' AND NOT EXISTS ("
+                "SELECT 1 FROM summary_parts sp WHERE sp.claim_ref=work_items.subject_ref "
+                "AND sp.claim_revision=work_items.subject_revision)"
+            )
+        else:
+            conn.execute(
+                "UPDATE work_items SET state='done' WHERE work_type='rebuild_projection' AND subject_ref!=? "
+                "AND NOT EXISTS (SELECT 1 FROM summary_parts sp WHERE sp.claim_ref=work_items.subject_ref "
+                "AND sp.claim_revision=work_items.subject_revision)",
+                (local_source.ref,),
+            )
+
+
+def _summary_subject(core, ctx):
+    with core.storage.read(ctx) as tx:
+        row = (
+            tx._check()
+            .execute(
+                "SELECT w.subject_ref FROM work_items w JOIN summary_parts p ON p.claim_ref=w.subject_ref "
+                "WHERE w.work_type='rebuild_projection' LIMIT 1"
+            )
+            .fetchone()
+        )
+        return None if row is None else row["subject_ref"]
+
+
+def _projection_state(core, ctx, subject_ref):
+    with core.storage.read(ctx) as tx:
+        row = (
+            tx._check()
+            .execute(
+                "SELECT state,attempt FROM work_items WHERE work_type='rebuild_projection' AND subject_ref=?",
+                (subject_ref,),
+            )
+            .fetchone()
+        )
+        return None if row is None else tuple(row)
+
+
+class RecordingSummaryModel(SummaryModel):
+    def __init__(self):
+        self.calls = []
+
+    def judge(self, messages, *, remaining_seconds):
+        self.calls.append(remaining_seconds)
+        return super().judge(messages, remaining_seconds=remaining_seconds)
+
+
+def _summary_config(owner_id, **changes):
+    settings = dict(
+        request_seconds=45.0,
+        model_request_seconds=110.0,
+        lease_seconds=120.0,
+        max_items=4,
+        summary_capable=True,
+        reflection_capable=False,
+    )
+    settings.update(changes)
+    return WorkerConfig(owner_id, **settings)
+
+
+def _queued_summary(core, ctx, local_text=None):
+    """Queue an ended session's summary projection, optionally with one local event projection."""
+    capture(core, ctx, "TEST-project chose blue.")
+    local = capture(core, ctx, local_text) if local_text is not None else None
+    _queue_summary_projection(core, ctx, local_source=local)
+    return _summary_subject(core, ctx), local
+
+
+def _drain_summary(core, ctx, config, model, remaining_seconds):
+    return drain_worker(
+        core.storage, core.clock, ctx, config=config, consolidation=model, remaining_seconds=remaining_seconds
+    )
+
+
+def test_short_pass_leaves_model_backed_summary_projection_unclaimed(app):
+    """A pass below the model request plus finalize margin leaves the summary projection pending, attempt untouched."""
+    core, ctx = app
+    summary_ref, _ = _queued_summary(core, ctx)
+    config = _summary_config("TEST-summary-budget")
+    model = RecordingSummaryModel()
+    short = _drain_summary(core, ctx, config, model, 24.0)
+    assert short.processed == 0 and short.idle
+    assert model.calls == []
+    assert _projection_state(core, ctx, summary_ref) == ("pending", 0)
+
+    full = _drain_summary(core, ctx, config, model, 120.0)
+    assert full.completed == 1
+    assert len(model.calls) == 1 and 110.0 <= model.calls[0] <= 115.0
+    assert _projection_state(core, ctx, summary_ref) == ("done", 1)
+
+
+def test_short_pass_still_claims_local_projection_while_skipping_summary(app):
+    """Budget gating skips only model-backed projections; a local event index still runs in the same short pass."""
+    core, ctx = app
+    summary_ref, local = _queued_summary(core, ctx, "TEST-project keeps local index.")
+    config = _summary_config("TEST-local-budget")
+    model = RecordingSummaryModel()
+    receipt = _drain_summary(core, ctx, config, model, 24.0)
+    assert [(item.work_type, item.disposition) for item in receipt.items] == [("rebuild_projection", "completed")]
+    assert model.calls == []
+    assert _projection_state(core, ctx, local.ref) == ("done", 1)
+    assert _projection_state(core, ctx, summary_ref) == ("pending", 0)
+
+
+def test_no_model_still_rebuilds_a_local_projection_on_a_short_pass(app):
+    core, ctx = app
+    source = capture(core, ctx, "TEST-project no model index.")
+    with core.storage.write(ctx) as tx:
+        tx._check(write=True).execute("UPDATE work_items SET state='done'")
+        tx.work.enqueue("rebuild_projection", source.ref, source.revision, available_at=core.clock.utc_now())
+    config = _summary_config("TEST-no-model", max_items=32, summary_capable=False)
+    receipt = _drain_summary(core, ctx, config, None, 24.0)
+    assert [(item.work_type, item.disposition) for item in receipt.items] == [("rebuild_projection", "completed")]
+    assert _projection_state(core, ctx, source.ref) == ("done", 1)
+
+
+def test_unbounded_request_config_keeps_claiming_summary_projection(app):
+    """Without ``request_seconds`` no reserve is known, preserving the existing unbounded-port contract."""
+    core, ctx = app
+    _queued_summary(core, ctx)
+    config = _summary_config("TEST-unbounded", request_seconds=None)
+    receipt = _drain_summary(core, ctx, config, RecordingSummaryModel(), 24.0)
+    assert receipt.completed == 1
+
+
+@pytest.mark.parametrize(
+    ("lease_seconds", "remaining_seconds", "expected_model_seconds"),
+    [
+        (120.0, 114.0, None),
+        (120.0, 115.0, 110.0),
+        (109.0, 130.0, None),
+        (110.0, 130.0, 105.0),
+    ],
+)
+def test_model_projection_requires_both_pass_and_lease_to_cover_the_request(
+    app, monkeypatch, lease_seconds, remaining_seconds, expected_model_seconds
+):
+    core, ctx = app
+    summary_ref, _ = _queued_summary(core, ctx)
+    monkeypatch.setattr(core.clock, "monotonic", lambda: 1000.0)
+    config = _summary_config("TEST-pass-and-lease", lease_seconds=lease_seconds)
+    model = RecordingSummaryModel()
+    receipt = _drain_summary(core, ctx, config, model, remaining_seconds)
+    if expected_model_seconds is None:
+        assert receipt.processed == 0 and model.calls == []
+        assert _projection_state(core, ctx, summary_ref) == ("pending", 0)
+    else:
+        assert receipt.completed == 1 and model.calls == [expected_model_seconds]
+        assert _projection_state(core, ctx, summary_ref) == ("done", 1)
+
+
+def test_writer_lock_wait_reduces_budget_before_summary_projection_is_claimed(app, monkeypatch):
+    from scope_recall.core import worker
+
+    core, ctx = app
+    summary_ref, local = _queued_summary(core, ctx, "TEST-project waits for writer lock.")
+    now = [1000.0]
+    monkeypatch.setattr(core.clock, "monotonic", lambda: now[0])
+    claim = worker._claim_idle
+    waited = False
+
+    def claim_after_wait(*args, **kwargs):
+        nonlocal waited
+        if not waited:
+            waited = True
+            now[0] += 20.0
+        return claim(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "_claim_idle", claim_after_wait)
+    config = _summary_config("TEST-lock-wait")
+    model = RecordingSummaryModel()
+    receipt = _drain_summary(core, ctx, config, model, 130.0)
+    assert [(item.work_type, item.disposition) for item in receipt.items] == [("rebuild_projection", "completed")]
+    assert model.calls == []
+    assert _projection_state(core, ctx, local.ref) == ("done", 1)
+    assert _projection_state(core, ctx, summary_ref) == ("pending", 0)
+
+    monkeypatch.setattr(worker, "_claim_idle", claim)
+    now[0] = 1000.0
+    later = _drain_summary(core, ctx, config, model, 130.0)
+    assert later.completed == 1 and model.calls == [115.0]
+    assert _projection_state(core, ctx, summary_ref) == ("done", 1)
+
+
+@pytest.mark.parametrize(("delay", "local_completes"), [(40.0, True), (120.0, False)])
+def test_advance_conflicts_delay_rechecks_budget_before_each_claim(app, monkeypatch, delay, local_completes):
+    from scope_recall.core import reflection_conflicts
+
+    core, ctx = app
+    summary_ref, local = _queued_summary(core, ctx, "TEST-project keeps local index.")
+    now = [1000.0]
+    monkeypatch.setattr(core.clock, "monotonic", lambda: now[0])
+    advance = reflection_conflicts.advance_conflicts
+    delayed = False
+
+    def slow_advance(tx):
+        nonlocal delayed
+        advance(tx)
+        if not delayed:
+            delayed = True
+            now[0] += delay
+
+    monkeypatch.setattr(reflection_conflicts, "advance_conflicts", slow_advance)
+    model = RecordingSummaryModel()
+    receipt = _drain_summary(core, ctx, _summary_config("TEST-conflict-delay"), model, 120.0)
+    expected = [("rebuild_projection", "completed")] if local_completes else []
+    assert [(item.work_type, item.disposition) for item in receipt.items] == expected
+    assert model.calls == []
+    assert _projection_state(core, ctx, local.ref) == (("done", 1) if local_completes else ("pending", 0))
+    assert _projection_state(core, ctx, summary_ref) == ("pending", 0)
+
+
+def test_projection_lanes_share_the_summary_reflection_entity_classification():
+    from scope_recall.core import worker
+
+    class Judge:
+        def judge(self, messages, *, remaining_seconds):
+            return "{}"
+
+    capable = WorkerConfig("TEST-lanes", summary_capable=True, reflection_capable=True)
+    skipped, model_bound = worker._projection_lanes(capable, Judge(), paused=False, has_judge=True)
+    assert skipped == frozenset()
+    assert model_bound == frozenset({"summary", "reflection", "entity"})
+
+    skipped, model_bound = worker._projection_lanes(capable, Judge(), paused=True, has_judge=True)
+    assert skipped == frozenset({"summary", "reflection", "entity"})
+    assert model_bound == frozenset()
+
+    skipped, model_bound = worker._projection_lanes(capable, None, paused=False, has_judge=False)
+    assert skipped == frozenset({"summary", "reflection"})
+    assert model_bound == frozenset()
+
+
 def test_worker_prepares_a_brief_from_existing_facts_without_a_model(app):
     """An existing decision is ready at session start without invoking a model."""
     core, ctx = app
@@ -824,14 +1071,27 @@ def test_configured_runtime_automatically_queues_an_ended_session(app):
         supervisor_enabled=False,
     )
 
+    calls = []
+
     class Port:
         def propose(self, messages, *, remaining_seconds):
             assert "sources" in json.loads(messages[-1]["content"])
+            calls.append(remaining_seconds)
             return SummaryModel().judge(messages, remaining_seconds=remaining_seconds)
 
     instance = build_runtime_instance(config, consolidation=Port())
     try:
         assert instance.drain(remaining_seconds=20).failed == 0
+        assert calls == []
+        with core.storage.read(ctx) as tx:
+            assert tx._check().execute("SELECT state FROM summary_groups").fetchone()[0] == "pending"
+            assert tuple(
+                tx._check()
+                .execute("SELECT state,attempt FROM work_items WHERE work_type='rebuild_projection'")
+                .fetchone()
+            ) == ("pending", 0)
+        assert instance.drain().failed == 0
+        assert len(calls) == 1
     finally:
         instance.close()
     with core.storage.read(ctx) as tx:

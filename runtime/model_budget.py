@@ -16,7 +16,7 @@ from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
-from typing import TypedDict
+from typing import Any, TypedDict
 from weakref import finalize
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -502,6 +502,35 @@ def _adjust_budget_totals(db: sqlite3.Connection, zones: set[str], started_ns: i
     )
 
 
+@contextmanager
+def readonly_budget_snapshot(
+    path: Path,
+    policy: BudgetPolicy | None = None,
+    *,
+    timeout: float = 5.0,
+    row_factory: Any = sqlite3.Row,
+) -> Iterator[sqlite3.Connection]:
+    """Open a read-only ledger snapshot whose only writable schema is TEMP.
+
+    ``main`` stays read-only while TEMP scratch tables let ``prepare_budget_totals``
+    rebuild missing or stale projections without touching the ledger file. ATTACH
+    and VACUUM remain denied; callers keep their timeout and row factory, and the
+    connection closes when the block exits.
+    """
+    with closing(
+        connect_readonly_sqlite(
+            Path(path),
+            timeout=timeout,
+            query_only=False,
+            allow_temp=True,
+            row_factory=row_factory,
+        )
+    ) as db:
+        db.execute("BEGIN")
+        prepare_budget_totals(db, policy, readonly=True)
+        yield db
+
+
 def read_auxiliary_budget_status(path: Path, *, policy: BudgetPolicy | None = None, now_ns: int | None = None) -> dict:
     """Read-only ledger inspection; never creates the database."""
 
@@ -509,11 +538,7 @@ def read_auxiliary_budget_status(path: Path, *, policy: BudgetPolicy | None = No
     if not target.is_file():
         return {"ledger_exists": False, "requests": 0, "charge_micro_usd": 0, "meter_breach": False}
     window = budget_window(policy, time.time_ns() if now_ns is None else now_ns) if policy is not None else None
-    with closing(
-        connect_readonly_sqlite(target, timeout=2.0, query_only=False, allow_temp=True, row_factory=None)
-    ) as db:
-        db.execute("BEGIN")
-        prepare_budget_totals(db, policy, readonly=True)
+    with readonly_budget_snapshot(target, policy, timeout=2.0, row_factory=None) as db:
         totals = budget_totals(db, window)
         breach = db.execute("SELECT 1 FROM requests WHERE status='meter_breach' LIMIT 1").fetchone()
     result = {

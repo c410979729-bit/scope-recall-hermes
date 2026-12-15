@@ -106,7 +106,9 @@ This command accepts only `hermes` or `codex`
 as `--host`; use the selected host's home for a local store too. Other entries upgrade through setup or ordinary
 coordinated opening.
 Foreground upgrade has no total deadline; wait for completion. Ordinary recall can be unavailable until index
-backfill completes. Keep free space for the database, snapshots, WAL and new indexes.
+backfill completes. Keep free space for the database, snapshots, WAL and new indexes. A long snapshot records
+rate-limited, content-free progress in `store-upgrade.json` beside the store; in WAL mode the log can grow by
+commits made while the snapshot copy holds its read view.
 
 After upgrade, run doctor for each entry, start new host sessions and verify capture and recall through the hosts.
 A package/import check alone does not establish that a running host loaded the update. Remote clients need their

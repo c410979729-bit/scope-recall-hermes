@@ -29,7 +29,13 @@ def messages(name, example, clause):
     elif name == "repair":
         system = base + selected.format(feedback=json.dumps(example["input"]["validation_feedback"]))
     elif name == "candidate":
-        system = selected + "\n\n" + base
+        system = (
+            selected
+            + "\n\n"
+            + prompt_text("importance")
+            + "\n\nSchema: "
+            + json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+        )
     elif name == "fragment":
         system = base + selected
     elif name == "entity":

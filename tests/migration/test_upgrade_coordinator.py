@@ -10,7 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from io import StringIO
+from itertools import pairwise
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from scope_recall.adapters.clients import CodexHookHandler
@@ -60,9 +62,9 @@ def test_upgrade_never_hashes_the_live_database(tmp_path, monkeypatch):
     _, core, _ = _old_store(tmp_path)
     digest = backup_primitives.sha256
 
-    def snapshot_only(path):
+    def snapshot_only(path, **kwargs):
         assert Path(path) != core.storage.path
-        return digest(path)
+        return digest(path, **kwargs)
 
     monkeypatch.setattr(backup_primitives, "sha256", snapshot_only)
     core.storage.initialize(remaining_seconds=30)
@@ -494,6 +496,187 @@ def test_snapshot_includes_committed_wal_pages(tmp_path):
     snapshot = next((core.storage.path.parent / "upgrade-snapshots").glob("*.sqlite3"))
     with closing(sqlite3.connect(snapshot)) as conn:
         assert conn.execute("SELECT value FROM test_wal_truth").fetchone()[0] == "TEST WAL truth"
+
+
+def test_online_wal_backup_keeps_one_committed_view_under_concurrent_commits(tmp_path, monkeypatch):
+    source = tmp_path / "TEST-wal-source.sqlite3"
+    with closing(sqlite3.connect(source)) as keeper:
+        assert keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        keeper.execute("PRAGMA wal_autocheckpoint=0").fetchone()
+        keeper.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, body BLOB)")
+        keeper.executemany(
+            "INSERT INTO items(body) VALUES (?)",
+            [(b"TEST initial " + bytes([index % 251]) * 4096,) for index in range(600)],
+        )
+        keeper.commit()
+        assert Path(str(source) + "-wal").is_file()
+        assert keeper.execute("PRAGMA page_count").fetchone()[0] > 512
+        initial_count = keeper.execute("SELECT count(*) FROM items").fetchone()[0]
+        remaining = []
+        commits = []
+        actual_connect = backup_primitives.connect_readonly_sqlite
+
+        class InterleavedReader:
+            def __init__(self, connection):
+                self._connection = connection
+
+            def backup(self, target, *, pages=-1, progress=None, name="main", sleep=0.250):
+                def interleave(status, remaining_pages, total):
+                    remaining.append(remaining_pages)
+                    if remaining_pages > 0 and len(commits) < 2:
+                        with closing(sqlite3.connect(source, timeout=0)) as peer:
+                            peer.execute("INSERT INTO items(body) VALUES (zeroblob(128))")
+                            peer.commit()
+                        commits.append(1)
+                    if progress is not None:
+                        progress(status, remaining_pages, total)
+
+                return self._connection.backup(target, pages=pages, progress=interleave, name=name, sleep=sleep)
+
+            def __getattr__(self, name):
+                return getattr(self._connection, name)
+
+        def observed_connect(*args, **kwargs):
+            return InterleavedReader(actual_connect(*args, **kwargs))
+
+        monkeypatch.setattr(backup_primitives, "connect_readonly_sqlite", observed_connect)
+        snapshot = tmp_path / "TEST-wal-snapshot.sqlite3"
+        receipt = backup_primitives.backup_sqlite(source, snapshot)
+        assert receipt["quick_check"] == "ok"
+        assert len(commits) == 2
+        assert remaining and remaining[-1] == 0
+        assert all(later < earlier for earlier, later in pairwise(remaining)), remaining
+        with closing(sqlite3.connect(snapshot)) as conn:
+            assert conn.execute("SELECT count(*) FROM items").fetchone()[0] == initial_count
+        assert keeper.execute("SELECT count(*) FROM items").fetchone()[0] == initial_count + 2
+
+
+def test_closed_wal_snapshot_retries_non_immutable_when_a_writer_opens_source(tmp_path, monkeypatch):
+    source = tmp_path / "TEST-closed-wal.sqlite3"
+    with closing(sqlite3.connect(source)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        conn.execute("PRAGMA wal_autocheckpoint=0").fetchone()
+        conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, body BLOB)")
+        conn.executemany(
+            "INSERT INTO items(body) VALUES (?)",
+            [(bytes([index % 251]) * 3500,) for index in range(320)],
+        )
+        conn.commit()
+    assert not Path(str(source) + "-wal").exists()
+    modes = []
+    commits = []
+    peers = []
+    actual_connect = backup_primitives.connect_readonly_sqlite
+
+    class OpeningReader:
+        def __init__(self, connection):
+            self._connection = connection
+
+        def backup(self, target, *, pages=-1, progress=None, name="main", sleep=0.250):
+            def open_source(status, remaining, total):
+                if remaining > 0 and not commits:
+                    peer = sqlite3.connect(source, timeout=0)
+                    peer.execute("INSERT INTO items(body) VALUES (zeroblob(128))")
+                    peer.commit()
+                    peers.append(peer)
+                    commits.append(1)
+                if progress is not None:
+                    progress(status, remaining, total)
+
+            return self._connection.backup(target, pages=pages, progress=open_source, name=name, sleep=sleep)
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+    def observed_connect(*args, **kwargs):
+        modes.append(kwargs.get("immutable"))
+        return OpeningReader(actual_connect(*args, **kwargs))
+
+    monkeypatch.setattr(backup_primitives, "connect_readonly_sqlite", observed_connect)
+    snapshot = tmp_path / "TEST-closed-wal-snapshot.sqlite3"
+    try:
+        receipt = backup_primitives.backup_sqlite(source, snapshot)
+    finally:
+        for peer in peers:
+            peer.close()
+    assert receipt["quick_check"] == "ok"
+    assert modes == [True, False]
+    assert len(commits) == 1
+    with closing(sqlite3.connect(snapshot)) as conn:
+        assert conn.execute("SELECT count(*) FROM items").fetchone()[0] == 321
+
+
+def test_online_snapshot_reports_content_free_stage_progress(tmp_path):
+    source = tmp_path / "TEST-progress-source.sqlite3"
+    with closing(sqlite3.connect(source)) as conn:
+        conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, body BLOB)")
+        conn.executemany(
+            "INSERT INTO items(body) VALUES (?)",
+            [(b"TEST private progress body" if index == 0 else bytes([index % 251]) * 3500,) for index in range(320)],
+        )
+        conn.commit()
+        total_pages = conn.execute("PRAGMA page_count").fetchone()[0]
+        assert total_pages > 256
+    progress = []
+    snapshot = tmp_path / "TEST-progress-snapshot.sqlite3"
+    receipt = backup_primitives.backup_sqlite(source, snapshot, progress=progress.append)
+    assert receipt["quick_check"] == "ok"
+    stages = [update["stage"] for update in progress]
+    assert "copy" in stages and "quick_check" in stages and "hash" in stages
+    assert stages.index("copy") < stages.index("quick_check") < stages.index("hash")
+    assert all(set(update) <= {"stage", "completed", "total"} for update in progress)
+    copies = [update for update in progress if update["stage"] == "copy"]
+    assert copies[0]["total"] == total_pages
+    assert 0 < copies[0]["completed"] < total_pages and copies[-1]["completed"] == total_pages
+    hashes = [update for update in progress if update["stage"] == "hash"]
+    assert hashes[-1]["completed"] == hashes[-1]["total"] == receipt["size_bytes"]
+    assert "TEST private progress body" not in json.dumps(progress)
+
+
+def test_upgrade_snapshot_progress_state_is_rate_limited_and_not_verified_early(tmp_path, monkeypatch):
+    _, core, _ = _old_store(tmp_path)
+    writes = []
+    atomic = store_upgrade.atomic_json
+    clock = [100.0]
+
+    def record(path, value):
+        writes.append(dict(value))
+        return atomic(path, value)
+
+    def slow_snapshot(source, destination, **kwargs):
+        progress = kwargs["progress"]
+        progress({"stage": "copy", "completed": 10, "total": 100})
+        clock[0] += 0.2
+        progress({"stage": "copy", "completed": 20, "total": 100})
+        clock[0] += 0.1
+        progress({"stage": "quick_check"})
+        clock[0] += 0.1
+        progress({"stage": "hash", "completed": 4, "total": 8})
+        clock[0] += 0.1
+        progress({"stage": "hash", "completed": 8, "total": 8})
+        raise RuntimeError("TEST progress interrupted")
+
+    monkeypatch.setattr(store_upgrade, "atomic_json", record)
+    monkeypatch.setattr(store_upgrade, "backup_sqlite", slow_snapshot)
+    monkeypatch.setattr(store_upgrade, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    with pytest.raises(RuntimeError):
+        core.storage.initialize()
+    running = [
+        value["snapshot_progress"]
+        for value in writes
+        if value.get("status") == "running" and "snapshot_progress" in value
+    ]
+    assert running == [
+        {"stage": "copy", "completed": 10, "total": 100},
+        {"stage": "quick_check"},
+        {"stage": "hash", "completed": 4, "total": 8},
+        {"stage": "hash", "completed": 8, "total": 8},
+    ]
+    assert all(not value.get("snapshot_verified", False) for value in writes if value.get("status") == "running")
+    failed = writes[-1]
+    assert failed["status"] == "failed" and failed["phase"] == "snapshot" and failed["snapshot_verified"] is False
+    assert failed["snapshot_progress"] == {"stage": "hash", "completed": 8, "total": 8}
+    assert "TEST private" not in json.dumps(writes)
 
 
 def test_registered_test_only_next_schema_upgrades_on_open(tmp_path, monkeypatch):

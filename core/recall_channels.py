@@ -30,6 +30,7 @@ from .recall_policy import (
     extreme_value_vector_margin,
     hard_identifiers,
     head_lexical_anchor,
+    identifier_variants,
     meaningful_query_terms,
     rare_atomic_anchors,
     rrf_score,
@@ -37,7 +38,7 @@ from .recall_policy import (
 )
 from .recall_trace import note_candidate
 from .retrieval import CandidateRef, SearchContext, SearchLimits, optional_json
-from .retrieval_storage import RetrievalStorage
+from .retrieval_storage import RetrievalStorage, query_document_frequency
 from .source_qualification import _DURABLE_DIRECTIVE, first_person_reference
 from .vector_failure import note_embedding_failure, vector_failure_label
 
@@ -153,7 +154,7 @@ def _corpus_term_stats(tx: Any, question: str, *, remaining: float | None = None
         return None, 0
 
     def read_frequencies():
-        freqs = lexical_index.document_frequency(conn, all_terms, limit=cap)
+        freqs = query_document_frequency(conn, all_terms, limit=cap)
         # A saturated general count is only a lower bound. Verify it against
         # the noise limit before treating a compact topic as moderately frequent.
         saturated = tuple(term for term in topic_terms if freqs.get(term) == cap)
@@ -183,7 +184,7 @@ def _has_rare_identifier(tx: Any, question: str, *, remaining: float | None = No
         cap = max(16, int(total * 0.002))
         freqs: dict[str, int] = tx.remembered(
             ("identifier_term_freqs", identifiers),
-            lambda: lexical_index.document_frequency(conn, identifiers, limit=cap + 1),
+            lambda: query_document_frequency(conn, identifiers, limit=cap + 1),
         )
         if any(freqs.get(identifier, 0) < cap for identifier in identifiers):
             return True
@@ -226,6 +227,7 @@ def _matched_statement_terms(question: str, obj: Any) -> tuple[str, ...]:
     )
     present = set(lexical_terms(text))
     matched = hits.intersection(present)
+    matched.update(original for term, original in identifier_variants(hits).items() if term in present)
     for syn_term, original in synonym_expansions(question).items():
         if syn_term in present and original in hits:
             matched.add(original)

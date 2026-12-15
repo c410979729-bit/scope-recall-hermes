@@ -165,6 +165,7 @@ def test_a_question_asked_again_word_for_word_is_given_what_it_was_told(app):
 def _asked_again(core, ctx, seeds, copies):
     """What the automatic recall ranks for ``ASK``, given the candidates the channels found (``(source, rank)``, a
     channel's rank per channel that found it) and the older copies of the message."""
+    from scope_recall.core.recall import _Aside
     from scope_recall.core.recall_policy import rrf_score
 
     pipeline = core.recall_pipeline
@@ -191,7 +192,7 @@ def _asked_again(core, ctx, seeds, copies):
     )
     with core.storage.read(ctx) as tx:
         hydrated = [(candidate, pipeline.storage_reader.hydrate(tx, candidate, context)) for candidate in found]
-        pipeline._hydrate_related(tx, context, hydrated, [], echoes=echoes)
+        pipeline._hydrate_related(tx, context, hydrated, [], aside=_Aside(echoes=list(echoes)))
         ranked = pipeline._rank_hydrated(hydrated, context)
     return [candidate.ref for candidate, _obj in ranked], {
         candidate.ref: candidate.fusion_score for candidate, _obj in hydrated

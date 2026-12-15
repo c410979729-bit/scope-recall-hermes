@@ -14,7 +14,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +35,6 @@ from scope_recall.adapters.runtime_wiring import bindings_match
 from scope_recall.contracts import CLIENT_HOSTS, HOOK_CLIENT_HOSTS, ContractError
 from scope_recall.core.entry_control import account_pin, current_account_pin, local_account_matches
 from scope_recall.core.recall_policy import RecallPolicy, embedding_space_id
-from scope_recall.core.truth_connection import connect_readonly_sqlite
 from scope_recall.host_registry import ENTRY_HOSTS, HOSTS
 from scope_recall.runtime.budget_reservations import reservation_headroom
 from scope_recall.runtime.instance_config import RuntimeInstanceConfig
@@ -44,8 +42,8 @@ from scope_recall.runtime.model_budget import (
     budget_totals,
     budget_window,
     pre_request_refusals,
-    prepare_budget_totals,
     provider_refusals,
+    readonly_budget_snapshot,
 )
 from scope_recall.runtime.running_code import live_records, stale_records
 from scope_recall.vector.imports import legacy_lancedb_import_pending
@@ -331,9 +329,7 @@ def _ledger_headroom(ledger_path: Path | None, policy: Any, *, auxiliary=None) -
             return {}
         period = getattr(policy, "period", "lifetime")
         window = budget_window(policy, time.time_ns()) if period == "monthly" else None
-        with closing(connect_readonly_sqlite(Path(ledger_path), timeout=5.0, query_only=False)) as db:
-            db.execute("BEGIN")
-            prepare_budget_totals(db, policy, readonly=True)
+        with readonly_budget_snapshot(Path(ledger_path), policy, timeout=5.0) as db:
             totals = budget_totals(db, window)
             lifetime = budget_totals(db) if window is not None else totals
             reservations = reservation_headroom(db, policy, window, totals, auxiliary=auxiliary)

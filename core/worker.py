@@ -161,19 +161,55 @@ class WorkerConfig:
             raise ValueError("held_work_types")
 
 
-def _request_reserves(config: WorkerConfig, ports) -> dict[str, float]:
-    """The pass time each model-bound work type needs left before one is claimed: its request's ceiling and the
-    margin to record the verdict.  Consolidation and candidate evaluation may have a longer ceiling than embedding
-    (``model_request_seconds``); each waits only for its own."""
-    if config.request_seconds is None:
-        return {}
-    reserve = config.request_seconds + FINALIZE_MARGIN_SECONDS
-    model = reserve if config.model_request_seconds is None else config.model_request_seconds + FINALIZE_MARGIN_SECONDS
-    return {work_type: model if work_type in _MODEL_REQUEST_TYPES else reserve for work_type in ports}
-
-
 #: Work whose port is the consolidation model, bounded by ``model_request_seconds`` when one is set.
 _MODEL_REQUEST_TYPES = frozenset({"consolidate", "evaluate_candidate"})
+#: Projection sublanes that call the consolidation model; the others rebuild locally without one.
+_MODEL_PROJECTION_KINDS = frozenset({"summary", "reflection", "entity"})
+
+
+def _request_ceilings(config: WorkerConfig) -> tuple[float | None, float | None]:
+    """The ordinary and model request ceilings before the finalize margin, or ``(None, None)`` when unbounded."""
+    if config.request_seconds is None:
+        return None, None
+    model = config.request_seconds if config.model_request_seconds is None else config.model_request_seconds
+    return config.request_seconds, model
+
+
+def _request_reserves(config: WorkerConfig, ports) -> dict[str, float]:
+    """The pass time each port-backed work type needs left before one is claimed: its request's ceiling and the
+    margin to record the verdict.  Consolidation and candidate evaluation may have a longer ceiling than embedding
+    (``model_request_seconds``); each waits only for its own."""
+    ordinary, model = _request_ceilings(config)
+    if ordinary is None or model is None:
+        return {}
+    reserve = ordinary + FINALIZE_MARGIN_SECONDS
+    longer = model + FINALIZE_MARGIN_SECONDS
+    return {work_type: longer if work_type in _MODEL_REQUEST_TYPES else reserve for work_type in ports}
+
+
+def _projection_model_reserve(config: WorkerConfig) -> float | None:
+    """The model request ceiling plus its finalize margin a model-backed projection needs left to be claimed."""
+    ordinary, model = _request_ceilings(config)
+    return None if ordinary is None or model is None else model + FINALIZE_MARGIN_SECONDS
+
+
+def _projection_lanes(
+    config: WorkerConfig, consolidation, *, paused: bool, has_judge: bool
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Projection sublanes skipped this pass by capability or pause, and those that would call the model."""
+    skipped = frozenset(
+        name
+        for name, enabled in (("summary", config.summary_capable), ("reflection", config.reflection_capable))
+        if not enabled or not has_judge or paused
+    )
+    if consolidation is not None and (paused or getattr(consolidation, "remaining_calls", None) == 0):
+        skipped = skipped | {"entity"}
+    model_bound = frozenset(
+        name
+        for name in _MODEL_PROJECTION_KINDS
+        if name not in skipped and (name != "entity" or (consolidation is not None and has_judge))
+    )
+    return skipped, model_bound
 
 
 @dataclass(frozen=True)
@@ -688,35 +724,70 @@ def _refresh_briefs(storage, clock, context, started, budget):
             time.sleep(PAGE_TURN_SECONDS)
 
 
+def _claim_budget(state: _DrainState, left: float) -> tuple[frozenset[str], frozenset[str]]:
+    """Work types and projection sublanes this pass may still claim with ``left`` seconds of its budget and lease.
+
+    The pass must hold a work type's request ceiling plus finalize margin; the lease only has to hold the request
+    ceiling itself, while execution stays bounded by ``provider_prepare_budget`` and ``lease_end``.
+    """
+    ordinary, model = _request_ceilings(state.config)
+    if ordinary is None or model is None:
+        return state.allowed, state.skip_projections
+    lease = state.config.lease_seconds
+    blocked = frozenset(
+        work_type
+        for work_type, reserve in state.reserves.items()
+        if left < reserve or lease < (model if work_type in _MODEL_REQUEST_TYPES else ordinary)
+    )
+    skip_projections = state.skip_projections
+    if state.projection_model_reserve is not None and (left < state.projection_model_reserve or lease < model):
+        skip_projections = skip_projections | state.model_projections
+    return state.allowed - blocked, skip_projections
+
+
 def _claim_idle(storage, clock, context, state: _DrainState, fresh_lane: bool):
-    """Return a claim and its monotonic start, after obtaining the writer lock."""
+    """Return a claim and its monotonic start, after obtaining the writer lock.
+
+    Each claim re-reads the clock just before leasing so work already spent under the lock, including queued
+    reflection rows, cannot claim with a stale budget.
+    """
     left = budget_left(state.started, clock, state.budget)
     if left <= 0:
         return (), clock.monotonic()
     with storage.write(context, remaining_seconds=left) as tx:
-        lease_started = clock.monotonic()
-        claim = partial(
-            tx.work.claim_next,
-            state.config.owner_id,
-            clock.utc_now(),
-            lease_seconds=state.config.lease_seconds,
-            limit=1,
-            allowed_work_types=state.allowed,
-            fresh_lane=fresh_lane,
-            skip_projections=state.skip_projections,
-        )
+        if budget_left(state.started, clock, state.budget) <= 0:
+            return (), clock.monotonic()
         from .reflection_conflicts import advance_conflicts
 
         advance_conflicts(tx)
-        items = claim()
+
+        def claim():
+            lease_started = clock.monotonic()
+            left = max(0.0, state.budget - (lease_started - state.started))
+            if left <= 0:
+                return (), frozenset(), state.skip_projections, lease_started
+            allowed, skip_projections = _claim_budget(state, left)
+            state.allowed = allowed
+            items = tx.work.claim_next(
+                state.config.owner_id,
+                clock.utc_now(),
+                lease_seconds=state.config.lease_seconds,
+                limit=1,
+                allowed_work_types=allowed,
+                fresh_lane=fresh_lane,
+                skip_projections=skip_projections,
+            )
+            return items, allowed, skip_projections, lease_started
+
+        items, allowed, skip_projections, lease_started = claim()
         if (
             not items
             and state.config.reflection_capable
-            and "reflection" not in state.skip_projections
-            and "consolidate" in state.allowed
+            and "reflection" not in skip_projections
+            and "consolidate" in allowed
         ):
             if queue_reflections(tx, now=clock.utc_now(), enabled=True):
-                items = claim()
+                items, _, _, lease_started = claim()
         return items, lease_started
 
 
@@ -733,6 +804,9 @@ class _DrainState:
     dispositions: Counter[str]
     claimed_types: Counter[str]
     paused: list[str]
+    reserves: dict[str, float]
+    projection_model_reserve: float | None
+    model_projections: frozenset[str]
     skip_projections: frozenset[str] = frozenset()
 
 
@@ -871,21 +945,14 @@ def drain_worker(
     consolidation_paused = "consolidate" not in allowed
     consolidation_rate_limited = False
     has_judge = callable(getattr(consolidation, "judge", None))
-    skipped_projections = frozenset(
-        name
-        for name, enabled in (("summary", config.summary_capable), ("reflection", config.reflection_capable))
-        if not enabled or not has_judge or consolidation_paused
-    ) | (
-        frozenset({"entity"})
-        if consolidation is not None and (consolidation_paused or getattr(consolidation, "remaining_calls", None) == 0)
-        else frozenset()
+    skipped_projections, model_projections = _projection_lanes(
+        config, consolidation, paused=consolidation_paused, has_judge=has_judge
     )
     processors: dict[str, Any] = {
         "embed": partial(process_embed, embed=embed),
         "evaluate_candidate": partial(process_candidate_evaluation, evaluator=candidate),
         "purge": partial(process_purge, purge=purge),
     }
-    reserves = _request_reserves(config, ports)
     state = _DrainState(
         config=config,
         started=started,
@@ -896,12 +963,12 @@ def drain_worker(
         dispositions=Counter(),
         claimed_types=Counter(),
         paused=[],
+        reserves=_request_reserves(config, ports),
+        projection_model_reserve=_projection_model_reserve(config),
+        model_projections=model_projections,
         skip_projections=skipped_projections,
     )
     while len(state.receipts) < config.max_items and budget_left(started, clock, budget) > 0:
-        left = budget_left(started, clock, budget)
-        allowed = allowed - {work_type for work_type, reserve in reserves.items() if left < reserve}
-        state.allowed = allowed
         group, lease_started = _claim_idle(storage, clock, context, state, len(state.receipts) % 2 == 1)
         if not group:
             break

@@ -66,13 +66,19 @@ def copy_stream(source: IO[bytes], target: IO[bytes]) -> None:
         target.write(chunk)
 
 
-def stream_digest(stream: IO[bytes]) -> str:
+def stream_digest(stream: IO[bytes], *, progress: Callable[[int], None] | None = None) -> str:
     """Hash bounded chunks under the same deadline as the snapshot."""
     digest = hashlib.sha256()
-    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+    read_bytes = 0
+    while True:
         check_backup_deadline()
+        chunk = stream.read(1024 * 1024)
+        if not chunk:
+            return digest.hexdigest()
         digest.update(chunk)
-    return digest.hexdigest()
+        read_bytes += len(chunk)
+        if progress is not None:
+            progress(read_bytes)
 
 
 def sqlite_busy(exc: sqlite3.OperationalError) -> bool:
@@ -148,9 +154,14 @@ def create_output(path: Path, *, error_type=BackupError) -> None:
     os.close(descriptor)
 
 
-def sha256(path: Path) -> str:
-    with extended_path(path).open("rb") as stream:
-        return stream_digest(stream)
+def sha256(path: Path, *, progress: Callable[[int, int], None] | None = None) -> str:
+    io_path = extended_path(path)
+    if progress is None:
+        with io_path.open("rb") as stream:
+            return stream_digest(stream)
+    total_bytes = io_path.stat().st_size
+    with io_path.open("rb") as stream:
+        return stream_digest(stream, progress=lambda done: progress(done, total_bytes))
 
 
 def replace_file_with_retry(source: Path, target: Path, *, attempts: int = 40, delay: float = 0.025) -> None:
@@ -263,21 +274,74 @@ def readonly_sqlite(
         raise _ClosedWalChangedError("SQLite database changed while reading closed WAL snapshot")
 
 
+def _stage_progress_reporter(
+    progress: Callable[[dict[str, Any]], None] | None,
+) -> Callable[..., None]:
+    """Build one content-free stage reporter shared by copy, quick check and digest."""
+
+    def report(stage: str, completed: int | None = None, total: int | None = None) -> None:
+        if progress is None:
+            return
+        update: dict[str, Any] = {"stage": stage}
+        if completed is not None and total is not None:
+            update.update(completed=int(completed), total=int(total))
+        progress(update)
+
+    return report
+
+
+def _pin_read_view(conn: sqlite3.Connection) -> None:
+    """Hold one committed source snapshot across all online WAL backup steps.
+
+    Without an explicit read transaction SQLite releases the source snapshot
+    after every step, so a concurrent commit makes the next step restart at
+    page one. Rollback-journal backups keep their existing per-step locking so
+    writers are not held for the whole copy. Ending the WAL read transaction
+    right after the copy releases checkpoint and writer resources before
+    integrity checking and hashing.
+    """
+    mode = conn.execute("PRAGMA journal_mode").fetchone()
+    if mode is None or str(mode[0]).lower() != "wal":
+        return
+    conn.execute("BEGIN")
+    conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+
+
 def _copy_verified_sqlite(
     source_path: Path,
     destination_path: Path,
     *,
     automatic_upgrade: bool,
     immutable_when_closed: bool,
+    progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     writer: sqlite3.Connection | None = None
     try:
         with readonly_sqlite(source_path, immutable_when_closed=immutable_when_closed) as reader:
             writer = sqlite3.connect(extended_path(destination_path))
-            reader.backup(writer, pages=256, progress=lambda _status, _remaining, _total: check_backup_deadline())
+            _pin_read_view(reader)
+            report = _stage_progress_reporter(progress)
+
+            def copy_progress(_status: int, remaining: int, total: int) -> None:
+                check_backup_deadline()
+                total_pages = int(total)
+                report("copy", max(0, total_pages - int(remaining)), total_pages)
+
+            try:
+                reader.backup(writer, pages=256, progress=copy_progress)
+            finally:
+                if reader.in_transaction:
+                    reader.rollback()
             writer.commit()
         writer.execute("PRAGMA journal_mode=DELETE")
-        writer.set_progress_handler(lambda: check_backup_deadline() or 0, 1000)
+        report("quick_check")
+
+        def quick_progress() -> int:
+            check_backup_deadline()
+            report("quick_check")
+            return 0
+
+        writer.set_progress_handler(quick_progress, 1000)
         try:
             quick = str(writer.execute("PRAGMA quick_check").fetchone()[0])
         except sqlite3.Error:
@@ -293,10 +357,15 @@ def _copy_verified_sqlite(
             if os.name == "nt" and len(str(destination_path)) >= 240
             else destination_path
         )
+        size_bytes = dest_io.stat().st_size
+        backup_digest = sha256(
+            dest_io,
+            progress=None if progress is None else lambda done, total: report("hash", done, total),
+        )
         structural: dict[str, Any] = {
             "format": "scope-recall-p15-sqlite-backup/1",
-            "backup_sha256": sha256(dest_io),
-            "size_bytes": dest_io.stat().st_size,
+            "backup_sha256": backup_digest,
+            "size_bytes": size_bytes,
             "user_version": int(writer.execute("PRAGMA user_version").fetchone()[0]),
             "application_id": int(writer.execute("PRAGMA application_id").fetchone()[0]),
             "quick_check": quick,
@@ -316,8 +385,13 @@ def backup_sqlite(
     *,
     manifest: str | Path | None = None,
     automatic_upgrade: bool = False,
+    progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Create a consistent, verified backup into a new isolated path."""
+    """Create a consistent, verified backup into a new isolated path.
+
+    ``progress`` receives bounded, content-free stage updates while the
+    snapshot copy, quick check and digest run.
+    """
     source_path = safe_path(source, must_exist=True)
     destination_path = safe_path(destination)
     source_io = extended_path(source_path) if os.name == "nt" and len(str(source_path)) >= 240 else source_path
@@ -341,11 +415,19 @@ def backup_sqlite(
     create_output(destination_path)
     try:
         structural = _copy_verified_sqlite(
-            source_path, destination_path, automatic_upgrade=automatic_upgrade, immutable_when_closed=True
+            source_path,
+            destination_path,
+            automatic_upgrade=automatic_upgrade,
+            immutable_when_closed=True,
+            progress=progress,
         )
     except _ClosedWalChangedError:
         structural = _copy_verified_sqlite(
-            source_path, destination_path, automatic_upgrade=automatic_upgrade, immutable_when_closed=False
+            source_path,
+            destination_path,
+            automatic_upgrade=automatic_upgrade,
+            immutable_when_closed=False,
+            progress=progress,
         )
     structural = seal_backup_manifest(structural)
     if manifest_path is not None and manifest_io is not None:

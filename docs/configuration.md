@@ -229,6 +229,7 @@ gatekeeper → GatekeeperConfig; reranker → RerankRouteConfig.
 In model_token_caps each model maps to an object with input and output integers or null; both keys are stated.
 Embedding descriptor fields may be omitted together to select the built-in space.
 On EmbeddingRouteConfig, credential_env may be omitted or null only when endpoint addresses a loopback host; query_prefix and document_prefix move together into the space digest and require an explicit vector_threshold.
+Plain HTTP never carries credentials: every `http://` route, loopback included, strips credential-bearing headers. `allow_insecure_endpoint` grants only the plaintext hop to a host that is not this machine; it does not permit sending credentials. Use HTTPS for an endpoint that requires authentication, or a local HTTP service that needs no credentials.
 
 ## Recall and reranking
 

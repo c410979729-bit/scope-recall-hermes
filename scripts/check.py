@@ -740,6 +740,7 @@ CORE_RELEASE_CONTRACTS += [
     "tests/contract/test_evidence_trigger_precision.py",
     "tests/contract/test_writer_busy_pass.py",
     "tests/contract/test_identifier_forms.py",
+    "tests/contract/test_identifier_spelling.py",
     "tests/contract/test_interrupted_attempts.py",
     "tests/contract/test_turn_replies.py",
     "tests/contract/test_candidate_identity.py",

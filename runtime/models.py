@@ -254,8 +254,10 @@ class HttpsTransport:
             raise ValueError("allow_insecure_endpoint")
         self._session = HttpWorkerSession() if persistent else None
         self._post_lock = threading.Lock()
-        #: Permission to send plaintext HTTP beyond this machine (loopback HTTP needs none).  Held on the transport
-        #: that sends, so the permission cannot be lost between the config and the socket.
+        #: Permission to send plaintext HTTP beyond this machine (loopback HTTP needs none); it grants only the
+        #: plaintext hop, never a credential: every plaintext request, loopback included, carries no credential
+        #: header, so an endpoint requiring authentication needs HTTPS or a local service that needs none.  Held on
+        #: the transport that sends, so the permission cannot be lost between the config and the socket.
         self._allow_insecure_endpoint = allow_insecure_endpoint
 
     def close(self):

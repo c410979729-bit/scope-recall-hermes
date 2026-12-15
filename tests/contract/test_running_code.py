@@ -393,6 +393,64 @@ def test_usage_is_recorded_without_being_capped(tmp_path):
     assert headroom["worst_used_ratio"] == 0.0
 
 
+def test_readonly_budget_snapshot_rebuilds_legacy_and_stale_totals_without_writing_main(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from scope_recall.runtime import model_budget as budget
+
+    policy = SimpleNamespace(cap_micro_usd=None, total_call_cap=None, total_input_cap=None, total_output_cap=None)
+    legacy = tmp_path / "legacy-read-only.sqlite3"
+    with closing(sqlite3.connect(legacy)) as db, db:
+        db.execute(
+            "CREATE TABLE requests (id INTEGER PRIMARY KEY, charge_micro_usd INTEGER,"
+            " reserved_input INTEGER, actual_input INTEGER,"
+            " reserved_output INTEGER, actual_output INTEGER)"
+        )
+        for _ in range(2):
+            db.execute(
+                "INSERT INTO requests(charge_micro_usd,reserved_input,actual_input,"
+                "reserved_output,actual_output) VALUES (5,10,7,3,4)"
+            )
+
+    stale = tmp_path / "stale-cache-read-only.sqlite3"
+    budget.initialize_auxiliary_budget_ledger(stale, policy)
+    with closing(sqlite3.connect(stale)) as db, db:
+        for _ in range(2):
+            db.execute(
+                "INSERT INTO requests(charge_micro_usd,reserved_input,actual_input,"
+                "reserved_output,actual_output) VALUES (5,10,7,3,4)"
+            )
+        db.execute("UPDATE request_totals SET requests=0,charge_micro_usd=0,input_tokens=0,output_tokens=0")
+        db.execute("UPDATE budget_summary_state SET dirty=0 WHERE id=1")
+
+    other = tmp_path / "attached.sqlite3"
+    expected = {"requests": 2, "charge_micro_usd": 10, "input_tokens": 14, "output_tokens": 8}
+    for path in (legacy, stale):
+        before = path.read_bytes()
+        with budget.readonly_budget_snapshot(path, policy) as db:
+            assert budget.budget_totals(db) == expected
+            with pytest.raises(sqlite3.DatabaseError):
+                db.execute(
+                    "INSERT INTO requests(charge_micro_usd,reserved_input,actual_input,"
+                    "reserved_output,actual_output) VALUES (1,1,1,1,1)"
+                )
+            with pytest.raises(sqlite3.DatabaseError):
+                db.execute("ATTACH DATABASE ? AS attached", (str(other),))
+        assert not other.exists()
+        assert path.read_bytes() == before
+        headroom = doctor._ledger_headroom(path, policy)
+        assert headroom["calls"]["used"] == 2
+        assert headroom["input_tokens"]["used"] == 14
+        assert headroom["output_tokens"]["used"] == 8
+        assert path.read_bytes() == before
+    with closing(sqlite3.connect(stale)) as db:
+        assert db.execute(
+            "SELECT requests,charge_micro_usd,input_tokens,output_tokens FROM request_totals"
+        ).fetchall() == [(0, 0, 0, 0)]
+        assert db.execute("SELECT dirty FROM budget_summary_state WHERE id=1").fetchone() == (0,)
+
+
 # --------------------------------------------------------------------------
 # A provider refusing everything must be said out loud
 # --------------------------------------------------------------------------

@@ -150,11 +150,15 @@ def consolidation_messages(
             )
             record["prior_fragment_goals"] = getattr(source, "consolidation_seed", ())
     schema = model_consolidation_schema(candidate_kind=candidate_kind)
-    system = prompt_text("importance") + prompt_text("consolidation").format(
-        schema=json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
-    )
-    if chunked:
-        system += prompt_text("fragment")
+    schema_json = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    if candidate_kind is None:
+        system = prompt_text("importance") + prompt_text("consolidation").format(schema=schema_json)
+        if chunked:
+            system += prompt_text("fragment")
+    else:
+        # A candidate fixes kind, subject and predicate and returns one claim; the generic extraction rules
+        # name fields and proposal arrays absent from its schema, so keep only candidate-compatible guidance.
+        system = prompt_text("importance") + "\n\nSchema: " + schema_json
     if validation_feedback is not None:
         feedback = safe_feedback(validation_feedback.get("code"), validation_feedback.get("field"))
         system += prompt_text("repair").format(feedback=json.dumps(feedback, sort_keys=True, separators=(",", ":")))

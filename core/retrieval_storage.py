@@ -38,6 +38,7 @@ from .recall_policy import (
     compact_topic_terms,
     compound_code_identifiers,
     hard_identifiers,
+    identifier_variants,
     is_deferral_stub,
     meaningful_query_terms,
     query_has_specific_anchor,
@@ -175,6 +176,29 @@ def _searched_terms(
     return tuple(term for term in terms if raw_frequencies.get(term, 0) == rarest) or terms, ()
 
 
+def query_document_frequency(conn, terms: tuple[str, ...], *, limit: int) -> dict[str, int]:
+    """Count source versions across identifier spellings, without counting any source twice."""
+    variants = identifier_variants(terms)
+    counts = lexical_index.document_frequency(conn, (*terms, *variants), limit=limit)
+    groups: dict[str, list[str]] = {}
+    for variant, original in variants.items():
+        if variant in counts:
+            groups.setdefault(original, []).append(variant)
+    for original, aliases in groups.items():
+        if original not in counts and len(aliases) == 1:
+            counts[original] = counts.pop(aliases[0])
+            continue
+        keys = (original, *aliases)
+        counts[original] = conn.execute(
+            f"SELECT COUNT(*) FROM (SELECT DISTINCT p.source_id FROM lexical_postings p "
+            f"WHERE p.term_id IN (SELECT term_id FROM lexical_terms WHERE term IN ({_marks(keys)})) LIMIT ?)",
+            (*keys, limit),
+        ).fetchone()[0]
+        for alias in aliases:
+            del counts[alias]
+    return counts
+
+
 def _mature_primary_anchors(tx, query: str, terms: tuple[str, ...]) -> tuple[str, ...]:
     """Return mature-corpus primary anchor terms so SQL ranking keeps rare anchors ahead of common fillers."""
     if len(terms) <= 1 or not hasattr(tx, "_check") or not hasattr(tx, "remembered"):
@@ -192,7 +216,7 @@ def _mature_primary_anchors(tx, query: str, terms: tuple[str, ...]) -> tuple[str
     cap = min(max(64, corpus + 1), _LEXICAL_POSTING_BUDGET)
     freqs: dict[str, int] = tx.remembered(
         ("auto_term_stats", all_terms),
-        lambda: lexical_index.document_frequency(conn, all_terms, limit=cap),
+        lambda: query_document_frequency(conn, all_terms, limit=cap),
     )
     if not query_has_specific_anchor(query, freqs, corpus):
         return ()
@@ -385,6 +409,33 @@ def _discriminating_synonyms(tx, synonyms: dict[str, str], terms: tuple[str, ...
     return {term: original for term, original in live.items() if 0 < frequencies.get(term, 0) < ceiling}
 
 
+def _spelling_heads(column: str, order: str) -> str:
+    """Give each visible spelling a first row before repetitions fill the channel limit."""
+    return f"({column} IS NOT NULL AND ROW_NUMBER() OVER (PARTITION BY {column} ORDER BY {order})=1) DESC,"
+
+
+def _identifier_order(identifiers, codes, variants) -> tuple[str, tuple[str, ...], str]:
+    """Rank literals first, keeping a witness for each spelling even in a crowded index."""
+    rank = f"{_LEXICAL_RANK} DESC,e.occurred_at DESC,e.event_id,e.source_revision DESC"
+    if not identifiers:
+        return "", (), rank
+    probes = (*identifiers, *variants)
+    params = probes
+    score = f"p.term IN ({_marks(probes)})"
+    order = "m.identified DESC,"
+    if variants:
+        originals = tuple(dict.fromkeys(variants.values()))
+        params = (*originals, *params)
+        score = f"CASE WHEN p.term IN ({_marks(originals)}) THEN 2 ELSE {score} END"
+    fields = f",MAX({score}) AS identified"
+    forms = (*codes, *variants)
+    if len(forms) > 1:
+        fields += f",MAX(CASE WHEN p.term IN ({_marks(forms)}) THEN p.term END) AS spelling"
+        params = (*params, *forms)
+        order += _spelling_heads("m.spelling", rank)
+    return fields, params, order + rank
+
+
 def _claim_visibility(context: SearchContext) -> tuple[str, tuple]:
     """The fact prefilter's audience and policy, shared by every indexed intersection."""
     trusted = context.trusted_context
@@ -404,7 +455,7 @@ def _claim_visibility(context: SearchContext) -> tuple[str, tuple]:
     )
 
 
-def _claim_term_counts(conn, needles: tuple[str, ...]) -> list[tuple[int, int]]:
+def _claim_term_counts(conn, needles: tuple[str, ...]) -> tuple[list[tuple[int, int]], dict[int, str]]:
     """Posting sizes for choosing an intersection driver, never for pruning or ranking.
 
     A lone common term needs no full count. Several capped terms are measured
@@ -412,7 +463,7 @@ def _claim_term_counts(conn, needles: tuple[str, ...]) -> list[tuple[int, int]]:
     """
     rows = conn.execute(
         f"SELECT t.term_id,(SELECT COUNT(*) FROM (SELECT 1 FROM claim_lexical_postings p "
-        f"WHERE p.term_id=t.term_id LIMIT 1024)) AS n "
+        f"WHERE p.term_id=t.term_id LIMIT 1024)) AS n,t.term "
         f"FROM lexical_terms t WHERE t.term IN ({_marks(needles)})",
         needles,
     ).fetchall()
@@ -427,7 +478,7 @@ def _claim_term_counts(conn, needles: tuple[str, ...]) -> list[tuple[int, int]]:
                 capped,
             )
         )
-    return sorted(counts.items())
+    return sorted(counts.items()), {int(row[0]): row[2] for row in rows if row[1]}
 
 
 def _claim_coverage(terms: tuple[int, ...], ref: str) -> str:
@@ -515,7 +566,30 @@ def _simple_claim_subset(tx, context, terms, subset, selected, limit) -> list:
     )
 
 
-def _simple_claim_rows(tx, context, present, needed, limit) -> list:
+def _claim_spelling_scores(names: dict[int, str], variants: dict[str, str]) -> tuple[str, str, str] | None:
+    """Give each query name one vote and keep literal hits ahead of alternatives.
+
+    Only integer posting ids enter these expressions. A one-to-one probe still uses the bounded
+    intersection plan if no competing forms or other topics can displace a literal.
+    """
+    if not variants or len(names) < 2:
+        return None
+    groups: dict[str, list[int]] = {}
+    originals = set(variants.values())
+    literal = [str(key) for key, name in names.items() if name in originals]
+    for key, name in names.items():
+        groups.setdefault(variants.get(name, name), []).append(key)
+    aliases = [f"WHEN {other} THEN {ids[0]}" for ids in groups.values() for other in ids[1:]]
+    if not aliases and (not literal or len(literal) == len(names)):
+        return None
+    hits = f"COUNT(DISTINCT CASE term_id {' '.join(aliases)} ELSE term_id END)" if aliases else "COUNT(*)"
+    exact = f"MAX(term_id IN ({','.join(literal)}))" if literal else "0"
+    forms = [str(key) for key, name in names.items() if name in originals or name in variants]
+    spelling = f"MAX(CASE WHEN term_id IN ({','.join(forms)}) THEN term_id END)" if len(forms) > 1 else "NULL"
+    return hits, exact, spelling
+
+
+def _simple_claim_rows(tx, context, present, needed, limit, scores) -> list:
     """Exact top active heads, merging equal-hit prefixes by the final score's tie keys.
 
     Subject coverage is between one half and one. A whole extra body hit always
@@ -526,19 +600,25 @@ def _simple_claim_rows(tx, context, present, needed, limit) -> list:
     terms = tuple(term for term, _ in present)
     if not tx._check().execute("SELECT 1 FROM claim_lexical_heads WHERE is_simple=1 LIMIT 1").fetchone():
         return []
-    if len(present) > 4:
+    if scores or len(present) > 4:
         visibility, parameters = _claim_visibility(context)
         ids = ",".join(map(str, terms))
+        hits_sql, literal_sql, spelling = scores or ("COUNT(*)", "0", "NULL")
+        rank = "hits+covered DESC,recorded DESC,claim_id DESC"
+        heads = _spelling_heads("spelling", rank) if spelling != "NULL" else ""
         return (
             tx._check()
             .execute(
-                f"""WITH hits AS MATERIALIZED (SELECT claim_id,COUNT(*) AS hits FROM claim_lexical_postings
-                WHERE term_id IN ({ids}) GROUP BY claim_id)
-                SELECT c.claim_id,p.hits,{_claim_coverage(terms, "c.claim_id")} AS covered
+                f"""WITH hits AS MATERIALIZED (
+                SELECT claim_id,{hits_sql} AS hits,{literal_sql} AS literal,{spelling} AS spelling
+                FROM claim_lexical_postings WHERE term_id IN ({ids}) GROUP BY claim_id),
+                eligible AS (
+                SELECT c.claim_id,p.hits,p.literal,p.spelling,h.recorded,
+                       {_claim_coverage(terms, "c.claim_id")} AS covered
                 FROM hits p CROSS JOIN claim_lexical_heads h ON h.claim_id=p.claim_id
                 CROSS JOIN claims c ON c.claim_id=p.claim_id
-                WHERE h.is_simple=1 AND p.hits>=? AND covered>=0.5 AND {visibility}
-                ORDER BY p.hits+covered DESC,h.recorded DESC,c.claim_id DESC LIMIT ?""",
+                WHERE h.is_simple=1 AND p.hits>=? AND covered>=0.5 AND {visibility})
+                SELECT claim_id,hits,covered FROM eligible ORDER BY literal DESC,{heads}{rank} LIMIT ?""",
                 (needed, *parameters, limit),
             )
             .fetchall()
@@ -601,14 +681,18 @@ def _claim_rows(tx, context: SearchContext, needles: tuple[str, ...], limit: int
     SQLite truth edits. It only permits pruning heads whose final score is
     completely known; every other version still uses the ordinary selector.
     """
-    present = _claim_term_counts(tx._check(), needles)
+    # Spellings expand the index probe without adding requirements to the original question.
+    needed = 1 if len(needles) == 1 else 2
+    variants = identifier_variants(needles)
+    needles = (*needles, *variants)
+    present, names = _claim_term_counts(tx._check(), needles)
     terms = tuple(term for term, _ in present)
     rows = _complex_claim_rows(tx, context, needles)
     if present and context.mode != "as_of":
         rows.extend(
             _subject_claim_rows(tx, context, terms, simple=True)
             if limit < 0
-            else _simple_claim_rows(tx, context, present, 1 if len(needles) == 1 else 2, limit)
+            else _simple_claim_rows(tx, context, present, needed, limit, _claim_spelling_scores(names, variants))
         )
     by_id = {row["claim_id"]: row for row in rows}
     for row in _speaker_preference_rows(tx, context, terms, limit):
@@ -888,6 +972,9 @@ class RetrievalStorage(RetrievalHydration):
         for variant, original in _english_inflection_expansions(terms, hard_id_terms).items():
             raw_synonyms.setdefault(variant, original)
         synonyms = _discriminating_synonyms(tx, raw_synonyms, terms)
+        # Alternatives can nominate a record. Only eligible evidence can resolve an ambiguous spelling.
+        spellings = identifier_variants(hard_id_terms)
+        synonyms.update(spellings)
         searched = (*terms, *synonyms)
         conn = tx._check()
         windows = _posting_windows(conn, searched) if windowed else {}
@@ -895,8 +982,7 @@ class RetrievalStorage(RetrievalHydration):
         credits = tuple(value for pair in synonyms.items() for value in pair)
         scopes = tuple(sorted(context.trusted_context.allowed_scope_ids))
         scope_marks = _marks(scopes)
-        identified = f",MAX(p.term IN ({_marks(identifiers)})) AS identified" if identifiers else ""
-        identifier_order = "m.identified DESC," if identifiers else ""
+        identified, identifier_params, identifier_order = _identifier_order(identifiers, hard_id_terms, spellings)
         current = "" if context.mode in {"history", "as_of"} else f"AND NOT EXISTS ({_NEWER_SOURCE})"
         automatic = "AND e.suppressed=0" if context.mode == "auto" else ""
         automatic_block = "OR b.suppressed=1" if context.mode == "auto" else ""
@@ -933,10 +1019,9 @@ class RetrievalStorage(RetrievalHydration):
                             OR (e.origin='imported' AND e.source_original_origin='memory_reinjection')
                         ) THEN 1 ELSE 0
                     END,
-                    {identifier_order}{_LEXICAL_RANK} DESC,
-                    e.occurred_at DESC,e.event_id,e.source_revision DESC
+                    {identifier_order}
                     LIMIT ?""",
-                (*credits, *credits, *identifiers, *posting_params, *params, limit),
+                (*credits, *credits, *identifier_params, *posting_params, *params, limit),
             ).fetchall()
 
         rows = run_lexical(windows)
@@ -1074,6 +1159,9 @@ class RetrievalStorage(RetrievalHydration):
             return ()
         speaker_ref = _speaker_principal_ref(context)
         needles = tuple(sorted(terms))
+        spellings = identifier_variants(needles)
+        lookup = terms.union(spellings)
+        originals = frozenset(spellings.values())
         rows = _claim_rows(tx, context, needles, limit)
         instant = context.as_of or context.now
         scored = []
@@ -1092,7 +1180,8 @@ class RetrievalStorage(RetrievalHydration):
                 statement = claim_embedding_text(chosen.payload)
             except ContractError:
                 continue
-            hits = terms.intersection(lexical_terms(statement))
+            found = lookup.intersection(lexical_terms(statement))
+            hits = frozenset(spellings.get(term, term) for term in found)
             proposed = chosen.state == "proposed"
             if (
                 speaker_ref is not None
@@ -1102,17 +1191,32 @@ class RetrievalStorage(RetrievalHydration):
                 pred_terms = {
                     term for term in lexical_terms(str(chosen.payload.get("predicate") or "")) if len(term) > 1
                 }
-                covered = len(pred_terms & terms) / len(pred_terms) if pred_terms else 0.0
+                covered = len(pred_terms & lookup) / len(pred_terms) if pred_terms else 0.0
                 if len(hits) < 2 or not _claim_answers(len(hits), covered, len(terms), proposed=proposed):
                     continue
             else:
                 subject = {term for term in lexical_terms(str(chosen.payload.get("subject") or "")) if len(term) > 1}
-                covered = len(subject & terms) / len(subject) if subject else 0.0
+                covered = len(subject & lookup) / len(subject) if subject else 0.0
                 if not _claim_answers(len(hits), covered, len(terms), proposed=proposed):
                     continue
-            rank_key = (not proposed, len(hits) + covered, canonical_time(chosen.recorded_from) or "", chosen.ref)
-            scored.append((rank_key, chosen, hits))
+            rank_key = (
+                not originals.isdisjoint(found),
+                not proposed,
+                len(hits) + covered,
+                canonical_time(chosen.recorded_from) or "",
+                chosen.ref,
+            )
+            scored.append((rank_key, chosen, hits, found.intersection(spellings)))
         scored.sort(key=lambda entry: entry[0], reverse=True)
+        if spellings and len(scored) > limit:
+            # Complex versions compete with the certified heads after hydration. Keep the
+            # same literal priority and one representative per alternative in that merge.
+            first: dict[str, str] = {}
+            for _, chosen, _, forms in scored:
+                for form in forms:
+                    first.setdefault(form, chosen.ref)
+            heads = set(first.values())
+            scored.sort(key=lambda entry: (entry[0][0], entry[1].ref in heads), reverse=True)
         return tuple(
             CandidateRef(
                 "claim",
@@ -1123,7 +1227,7 @@ class RetrievalStorage(RetrievalHydration):
                 lexical_score=float(len(hits)),
                 matched_query_terms=tuple(sorted(hits)),
             )
-            for index, (_key, chosen, hits) in enumerate(scored[:limit], 1)
+            for index, (_key, chosen, hits, _forms) in enumerate(scored[:limit], 1)
         )
 
     def exact(self, tx, context: SearchContext, *, limit: int) -> tuple[CandidateRef, ...]:

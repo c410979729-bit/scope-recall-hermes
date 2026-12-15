@@ -60,6 +60,262 @@ def test_unrelated_backlog_preserves_observation_until_actual_conflict(app):
         assert not reflection_live(tx, item)
 
 
+_LONG_FILLER = "TEST-owner records an ordinary kitchen log. "
+_LONG_TOPIC = "TEST-project repeatedly encounters connection timeouts."
+_LONG_DENIAL = "TEST-project does not repeatedly encounter connection timeouts."
+_LONG_UNRELATED_DENIAL = "The kitchen pantry does not contain any utensils. "
+
+
+def _long_owner_message(length, *, sentence=None, position="middle"):
+    """Build a stored user message of exactly ``length`` characters."""
+    if sentence is None:
+        return (_LONG_FILLER * (length // len(_LONG_FILLER) + 1))[:length]
+    if position == "start":
+        return (sentence + " " + _LONG_FILLER * (length // len(_LONG_FILLER) + 1))[:length]
+    if position == "end":
+        prefix_length = length - len(sentence) - 1
+        prefix = (_LONG_FILLER * (prefix_length // len(_LONG_FILLER) + 1))[:prefix_length]
+        return prefix + " " + sentence
+    half = (length - len(sentence) - 2) // 2
+    left = (_LONG_FILLER * (half // len(_LONG_FILLER) + 1))[:half]
+    right_length = length - len(left) - len(sentence) - 2
+    right = (_LONG_FILLER * (right_length // len(_LONG_FILLER) + 1))[:right_length]
+    return left + " " + sentence + " " + right
+
+
+def _long_message_with_negation_and_topic(length):
+    """Place an unrelated denial near the start and the topic near the end, in separate sentences."""
+    body_length = length - len(_LONG_UNRELATED_DENIAL) - len(_LONG_TOPIC) - 1
+    body = (_LONG_FILLER * (body_length // len(_LONG_FILLER) + 1))[:body_length]
+    return _LONG_UNRELATED_DENIAL + body + " " + _LONG_TOPIC
+
+
+def _recall_observation(core, ctx, item):
+    return core.recall_packet(
+        ctx,
+        dict(
+            protocol_version="1.1",
+            request_id="TEST-long-observation-view",
+            query="TEST-project recurring connection timeouts",
+            mode="current",
+            max_items=10,
+            budget_tokens=4096,
+            focus_refs=[f"{item.ref}@{item.revision}"],
+        ),
+        deadline_seconds=10,
+    )
+
+
+@pytest.mark.parametrize("length", [8193, 65536])
+def test_long_history_preserves_observation_progress_and_queued_work(app, length):
+    core, ctx = app
+    populate(core, ctx)
+    run(core, ctx, ReflectionModel())
+    item = observation(core, ctx)
+    long_source = capture(core, ctx, _long_message_with_negation_and_topic(length))
+    assert len(long_source.event["content"]) == length
+    with core.storage.write(ctx) as tx:
+        tx._check().execute("UPDATE work_items SET state='done'")
+    queued = capture(core, ctx, "TEST-owner records a routine pantry inventory note.")
+    with core.storage.read(ctx) as tx:
+        rowid = (
+            tx._check()
+            .execute(
+                "SELECT rowid FROM source_events WHERE event_id=? AND source_revision=?",
+                (queued.ref, queued.revision),
+            )
+            .fetchone()[0]
+        )
+    calls = []
+
+    class EmptyConsolidation:
+        def propose(self, messages, *, remaining_seconds):
+            calls.append(messages)
+            return json.dumps(json.loads(messages[-1]["content"])["empty_result"])
+
+    core.consolidation = EmptyConsolidation()
+    receipt = core.drain_worker(ctx, max_items=1, remaining_seconds=10)
+    assert receipt.processed == 1 and receipt.completed == 1 and calls
+    with core.storage.read(ctx) as tx:
+        progress = (
+            tx._check()
+            .execute(
+                "SELECT position,conflicted FROM observation_conflicts WHERE claim_ref=? AND claim_revision=?",
+                (item.ref, item.revision),
+            )
+            .fetchone()
+        )
+        assert progress is not None and tuple(progress) == (rowid, 0)
+        assert reflection_live(tx, item)
+        state = (
+            tx._check()
+            .execute("SELECT state FROM work_items WHERE subject_ref=? AND work_type='consolidate'", (queued.ref,))
+            .fetchone()[0]
+        )
+        assert state == "done"
+    packet = _recall_observation(core, ctx, item)
+    assert any(row["ref"] == item.ref for row in packet["items"])
+
+
+@pytest.mark.parametrize("length", [8193, 65536])
+@pytest.mark.parametrize("position", ["start", "middle", "end"])
+def test_long_owner_denial_suppresses_observation_at_any_position(app, length, position):
+    from scope_recall.core.reflection_conflicts import advance_conflicts
+
+    core, ctx = app
+    populate(core, ctx)
+    run(core, ctx, ReflectionModel())
+    item = observation(core, ctx)
+    denial = capture(core, ctx, _long_owner_message(length, sentence=_LONG_DENIAL, position=position))
+    assert len(denial.event["content"]) == length
+    with core.storage.write(ctx) as tx:
+        advance_conflicts(tx)
+    with core.storage.read(ctx) as tx:
+        rowid = (
+            tx._check()
+            .execute(
+                "SELECT rowid FROM source_events WHERE event_id=? AND source_revision=?",
+                (denial.ref, denial.revision),
+            )
+            .fetchone()[0]
+        )
+        progress = (
+            tx._check()
+            .execute(
+                "SELECT position,conflicted FROM observation_conflicts WHERE claim_ref=? AND claim_revision=?",
+                (item.ref, item.revision),
+            )
+            .fetchone()
+        )
+        assert progress is not None and tuple(progress) == (rowid, 1)
+        assert not reflection_live(tx, item)
+    packet = _recall_observation(core, ctx, item)
+    assert not any(row["ref"] == item.ref for row in packet["items"])
+
+
+def test_single_long_line_denial_suppresses_observation(app):
+    from scope_recall.core.reflection_conflicts import advance_conflicts
+
+    core, ctx = app
+    populate(core, ctx)
+    run(core, ctx, ReflectionModel())
+    item = observation(core, ctx)
+    prefix = ("x " * 65536)[: 65536 - len(_LONG_DENIAL) - 1]
+    source = capture(core, ctx, prefix + " " + _LONG_DENIAL)
+    assert len(source.event["content"]) == 65536 and "\n" not in source.event["content"]
+    with core.storage.write(ctx) as tx:
+        advance_conflicts(tx)
+    with core.storage.read(ctx) as tx:
+        rowid = (
+            tx._check()
+            .execute(
+                "SELECT rowid FROM source_events WHERE event_id=? AND source_revision=?",
+                (source.ref, source.revision),
+            )
+            .fetchone()[0]
+        )
+        progress = (
+            tx._check()
+            .execute(
+                "SELECT position,conflicted FROM observation_conflicts WHERE claim_ref=? AND claim_revision=?",
+                (item.ref, item.revision),
+            )
+            .fetchone()
+        )
+        assert progress is not None and tuple(progress) == (rowid, 1)
+        assert not reflection_live(tx, item)
+
+
+def test_cross_sentence_owner_correction_suppresses_observation(app):
+    from scope_recall.core.reflection_conflicts import advance_conflicts
+
+    core, ctx = app
+    populate(core, ctx)
+    run(core, ctx, ReflectionModel())
+    item = observation(core, ctx)
+    capture(core, ctx, "Our project repeatedly encounters connection timeouts. That is no longer true.")
+    with core.storage.write(ctx) as tx:
+        advance_conflicts(tx)
+    with core.storage.read(ctx) as tx:
+        assert not reflection_live(tx, item)
+    packet = _recall_observation(core, ctx, item)
+    assert not any(row["ref"] == item.ref for row in packet["items"])
+
+
+def test_cross_sentence_owner_correction_survives_many_terms_after_long_sentence(app):
+    from scope_recall.core.reflection_conflicts import advance_conflicts
+
+    core, ctx = app
+    populate(core, ctx)
+    run(core, ctx, ReflectionModel())
+    item = observation(core, ctx)
+    distinct_terms = " ".join(f"signal{index}" for index in range(130))
+    source = capture(
+        core,
+        ctx,
+        "x " * 4200
+        + distinct_terms
+        + " TEST-project repeatedly encounters connection timeouts. That is no longer true.",
+    )
+    assert len(source.event["content"]) > 8192 and "\n" not in source.event["content"]
+    with core.storage.write(ctx) as tx:
+        advance_conflicts(tx)
+    with core.storage.read(ctx) as tx:
+        assert not reflection_live(tx, item)
+
+
+def test_long_unpunctuated_filler_separates_unrelated_denial(app):
+    from scope_recall.core.reflection_conflicts import advance_conflicts
+
+    core, ctx = app
+    populate(core, ctx)
+    run(core, ctx, ReflectionModel())
+    item = observation(core, ctx)
+    content = _LONG_TOPIC + " " + "TEST-filler " * 800 + "The garden has no pear trees."
+    assert len(content) > 8192 and "\n" not in content
+    source = capture(core, ctx, content)
+    assert len(source.event["content"]) == len(content)
+    with core.storage.write(ctx) as tx:
+        advance_conflicts(tx)
+    with core.storage.read(ctx) as tx:
+        rowid = (
+            tx._check()
+            .execute(
+                "SELECT rowid FROM source_events WHERE event_id=? AND source_revision=?",
+                (source.ref, source.revision),
+            )
+            .fetchone()[0]
+        )
+        progress = (
+            tx._check()
+            .execute(
+                "SELECT position,conflicted FROM observation_conflicts WHERE claim_ref=? AND claim_revision=?",
+                (item.ref, item.revision),
+            )
+            .fetchone()
+        )
+        assert progress is not None and tuple(progress) == (rowid, 0)
+        assert reflection_live(tx, item)
+
+
+def test_cross_paragraph_owner_correction_suppresses_observation(app):
+    from scope_recall.core.reflection_conflicts import advance_conflicts
+
+    core, ctx = app
+    populate(core, ctx)
+    run(core, ctx, ReflectionModel())
+    item = observation(core, ctx)
+    content = _LONG_FILLER * 200 + _LONG_TOPIC + "\n\nThat is no longer true."
+    assert len(content) > 8192 and "\n\n" in content
+    capture(core, ctx, content)
+    with core.storage.write(ctx) as tx:
+        advance_conflicts(tx)
+    with core.storage.read(ctx) as tx:
+        assert not reflection_live(tx, item)
+    packet = _recall_observation(core, ctx, item)
+    assert not any(row["ref"] == item.ref for row in packet["items"])
+
+
 def test_invalid_observation_slot_accepts_new_supported_revision(app):
     core, ctx = app
     roots = populate(core, ctx)

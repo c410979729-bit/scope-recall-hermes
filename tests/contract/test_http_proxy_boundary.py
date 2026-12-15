@@ -23,6 +23,7 @@ class _FakeHTTPResponse:
         self.status = status
         self.will_close = True  # This one-shot response double never permits reuse.
         self._body = body
+        self.closed = False
 
     def read(self, _amt: int | None = None) -> bytes:
         if not self._body:
@@ -31,11 +32,15 @@ class _FakeHTTPResponse:
         self._body = b""
         return chunk
 
+    def close(self) -> None:
+        self.closed = True
+
 
 class _RecordingHTTPSConnection:
     created: list[tuple[object, ...]] = []
     tunnels: list[tuple[object, ...]] = []
     requests: list[tuple[object, ...]] = []
+    responses: list[_FakeHTTPResponse] = []
     connect_calls = 0
     response_status = 200
     response_body = b"ok"
@@ -68,7 +73,9 @@ class _RecordingHTTPSConnection:
         self.requests.append((method, path, body, dict(headers or {})))
 
     def getresponse(self) -> _FakeHTTPResponse:
-        return _FakeHTTPResponse(status=self.response_status, body=self.response_body)
+        response = _FakeHTTPResponse(status=self.response_status, body=self.response_body)
+        type(self).responses.append(response)
+        return response
 
     def close(self) -> None:
         return None
@@ -79,6 +86,7 @@ def _reset_recording_connection() -> None:
     _RecordingHTTPSConnection.created = []
     _RecordingHTTPSConnection.tunnels = []
     _RecordingHTTPSConnection.requests = []
+    _RecordingHTTPSConnection.responses = []
     _RecordingHTTPSConnection.connect_calls = 0
     _RecordingHTTPSConnection.response_status = 200
     _RecordingHTTPSConnection.response_body = b"ok"
@@ -129,6 +137,8 @@ def test_proxy_connect_is_selected(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _RecordingHTTPSConnection.created[0][:2] == ("proxy.local", 8080)
     assert _RecordingHTTPSConnection.tunnels == [("target.example", 443, {})]
     assert _RecordingHTTPSConnection.connect_calls == 1
+    assert len(_RecordingHTTPSConnection.responses) == 1
+    assert _RecordingHTTPSConnection.responses[0].closed is True
 
 
 def test_no_proxy_bypasses_configured_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -227,6 +237,8 @@ def test_redirect_guard_rejects_3xx(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result["ok"] is False
     assert result["error"] == "http_redirect"
     assert result["status"] == 302
+    assert len(_RecordingHTTPSConnection.responses) == 1
+    assert _RecordingHTTPSConnection.responses[0].closed is True
 
 
 def test_response_limit_guard(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -242,6 +254,8 @@ def test_response_limit_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     # The worker refuses to expose an over-limit response body; the transport
     # raises response_limit from the bounded error envelope.
     assert base64.b64decode(result["body_b64"]) == b""
+    assert len(_RecordingHTTPSConnection.responses) == 1
+    assert _RecordingHTTPSConnection.responses[0].closed is True
 
 
 def test_deadline_guard_before_connect(monkeypatch: pytest.MonkeyPatch) -> None:
