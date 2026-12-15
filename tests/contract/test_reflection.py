@@ -594,3 +594,21 @@ def test_reflection_observations_are_excluded_from_session_brief(app):
         )
     assert all(entry["ref"] != item.ref for entry in manifest)
     assert item.ref not in core.session_brief(ctx)["text"]
+
+
+def test_conflict_scan_survives_oversized_user_message(app):
+    """Stored user content has no length contract; a scan page that crosses it advances."""
+    core, ctx = app
+    populate(core, ctx)
+    run(core, ctx, ReflectionModel())
+    assert observation(core, ctx) is not None
+    oversized = capture(
+        core,
+        ctx,
+        "[ASYNC DELEGATION BATCH COMPLETE] consolidated result follows, not written by a human user. " + "x" * 8900,
+    )
+    run(core, ctx, ReflectionModel())
+    with core.storage.read(ctx) as tx:
+        positions = [row["position"] for row in tx._check().execute("SELECT position FROM observation_conflicts")]
+        rowid = tx._check().execute("SELECT rowid FROM source_events WHERE event_id=?", (oversized.ref,)).fetchone()[0]
+    assert positions and max(positions) >= rowid

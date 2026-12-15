@@ -344,10 +344,11 @@ def _lexical_terms(text: str) -> tuple[str, ...]:
 #: Chinese characters (129 distinct bigrams and up) would get no recall at all, by words or by meaning, and nothing
 #: would say so.
 MAX_QUERY_TERMS = 128
+MAX_QUERY_LENGTH = 8192
 
 
 def query_terms(query: str) -> tuple[str, ...]:
-    if type(query) is not str or len(query) > 8192:
+    if type(query) is not str or len(query) > MAX_QUERY_LENGTH:
         raise ContractError("INPUT_INVALID", "query")
     return _query_terms(query)
 

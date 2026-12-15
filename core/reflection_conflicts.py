@@ -4,8 +4,21 @@ from __future__ import annotations
 
 import json
 
+from .events import MAX_QUERY_LENGTH
 from .recall_policy import meaningful_query_terms
 from .source_qualification import POLARITY
+
+
+def overlap_terms(text):
+    """Conflict-overlap terms for one text, computed only inside the query contract.
+
+    Stored user messages carry no length contract: gateway notices and attached
+    documents run far past the recall query limit, and tokenizing them would
+    fail the whole idle pass. Content outside the contract yields no overlap.
+    """
+    if type(text) is not str or len(text) > MAX_QUERY_LENGTH:
+        return frozenset()
+    return set(meaningful_query_terms(text))
 
 
 def pending_owner_correction(tx, version):
@@ -46,11 +59,11 @@ def _source_page(tx, version, members):
         ),
         (position, version.scope_id, version.project_id, version.branch_id),
     ).fetchall()
-    terms = set(meaningful_query_terms(version.payload["value_text"]))
+    terms = overlap_terms(version.payload["value_text"])
     conflict = any(
         tx.source(row["event_id"], row["source_revision"]) is not None
         and POLARITY.search(row["content"])
-        and len(terms & set(meaningful_query_terms(row["content"]))) >= 2
+        and len(terms & overlap_terms(row["content"])) >= 2
         for row in rows
     )
     return rows[-1]["position"] if rows else position, bool(conflict)
