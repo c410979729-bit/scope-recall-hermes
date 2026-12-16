@@ -763,3 +763,109 @@ def test_cosmetic_revision_drift_counts_prior_verdicts_and_stops_unrestated_loop
     _finish_source_work(core)
     core.drain_worker(ctx, max_items=4, remaining_seconds=20, consolidation=evaluator)
     assert evaluator.calls == 2
+
+
+def test_indexed_settling_scan_streams_ordered_candidates_without_history_preload(app, monkeypatch):
+    """The indexed scan checks asked questions by unique key, not by preloading every evaluation and evidence row."""
+    from scope_recall.core import candidate_sweeps
+
+    core, ctx = app
+    for index in range(6):
+        _register(core, ctx, index)
+    _retire_live_evaluations(core)
+    with sqlite3.connect(core.storage.path) as conn:
+        conn.execute("UPDATE candidate_evaluations SET evidence_fingerprint='previous-question'")
+        conn.commit()
+    _settle(core)
+
+    now = core.clock.utc_now()
+    with core.storage.read(ctx) as tx:
+        expected_summary = tx.candidates.settling_summary(now=now)
+        expected_due = tx.candidates.settled_to_schedule(now=now, limit=64)
+    assert len(expected_due) > 1
+
+    monkeypatch.setattr(candidate_sweeps, "_INDEX_SCAN_MIN_ROWS", 1)
+    statements = []
+
+    class _RecordingConnection:
+        """Record SQL templates before forwarding each statement to the real connection."""
+
+        def __init__(self, connection, recorded):
+            self._connection = connection
+            self._recorded = recorded
+
+        def execute(self, sql, *args, **kwargs):
+            self._recorded.append(sql)
+            return self._connection.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+    with core.storage.read(ctx) as tx:
+        candidates = tx.candidates
+        proxy = _RecordingConnection(candidates._read(), statements)
+        with monkeypatch.context() as patch:
+            patch.setattr(candidates, "_read", lambda: proxy)
+            indexed_summary = candidates.settling_summary(now=now)
+            indexed_due = candidates.settled_to_schedule(now=now, limit=64)
+
+    assert indexed_due == expected_due
+    assert indexed_summary == expected_summary
+    normalized = [" ".join(statement.split()) for statement in statements]
+    assert any("json_each(?)" in statement for statement in normalized)
+    assert any(
+        "FROM candidate_evaluations WHERE candidate_ref=? AND candidate_revision=?"
+        " AND evidence_fingerprint=? AND rule_version=?" in statement
+        for statement in normalized
+    )
+    assert not any(
+        "FROM candidate_evaluations" in statement
+        and "rule_version=?" in statement
+        and "candidate_ref=?" not in statement
+        for statement in normalized
+    )
+    assert not any("CROSS JOIN candidate_evidence" in statement for statement in normalized)
+    assert all("json_each" in statement for statement in normalized if "LENGTH(s.content)" in statement)
+
+
+def test_settled_to_schedule_stops_before_remaining_candidates_evidence(app, monkeypatch):
+    """A full first page stops the indexed cursor before later candidates' evidence is decoded."""
+    from scope_recall.core import candidate_sweeps
+
+    core, ctx = app
+    saved = [_register(core, ctx, index) for index in range(6)]
+    _retire_live_evaluations(core)
+    with sqlite3.connect(core.storage.path) as conn:
+        conn.execute("UPDATE candidate_evaluations SET evidence_fingerprint='previous-question'")
+        conn.commit()
+    _settle(core)
+    frozen = datetime.fromisoformat(core.clock.utc_now().replace("Z", "+00:00"))
+    with sqlite3.connect(core.storage.path) as conn:
+        conn.execute(
+            "UPDATE candidate_lifecycle SET last_evidence_at=? WHERE candidate_ref=?",
+            ((frozen - timedelta(seconds=QUIET_SECONDS + 120)).isoformat(), saved[-1].ref),
+        )
+        conn.commit()
+
+    now = core.clock.utc_now()
+    with core.storage.read(ctx) as tx:
+        expected = tx.candidates.settled_to_schedule(now=now, limit=64)
+    assert len(expected) > 1 and expected[0][0] == saved[-1].ref
+
+    monkeypatch.setattr(candidate_sweeps, "_INDEX_SCAN_MIN_ROWS", 1)
+    real_parse = candidate_sweeps._parse_direct_evidence
+    parsed_sources = []
+
+    def tracked_parse(payload):
+        items = real_parse(payload)
+        parsed_sources.extend(str(source_ref) for _observed, source_ref, _revision, _length in items)
+        return items
+
+    monkeypatch.setattr(candidate_sweeps, "_parse_direct_evidence", tracked_parse)
+    with core.storage.read(ctx) as tx:
+        first = tx.candidates.settled_to_schedule(now=now, limit=1)
+    assert first == expected[:1]
+    first_sources = set(_evidence_rows(core, expected[0][0]))
+    remaining_sources = set(_evidence_rows(core)) - first_sources
+    assert first_sources and remaining_sources
+    assert parsed_sources and set(parsed_sources) <= first_sources

@@ -1,5 +1,14 @@
 # Changelog
 
+## [4.2.3.dev1]
+
+- **Chinese search.** An explicit search can now match words written together when independent matches cover all
+  meaningful characters, even if the two characters across a word boundary never occur together in the source.
+- **Candidate retries.** A retry checks that the evidence and evaluation rules still match the current candidate.
+  An earlier failure can no longer take the place of a pending evaluation with new evidence.
+- **Background evaluation.** The worker can return the first page of candidates ready for evaluation without
+  loading the entire evaluation history. It checks each question in order and rechecks it before queuing work.
+
 ## [4.2.3.dev0]
 
 - **Hermes plugin disclosure.** The Hermes plugin README now names the store's loopback recall service and its idle

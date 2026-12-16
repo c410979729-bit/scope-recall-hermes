@@ -308,6 +308,7 @@ def test_doctor_checks_a_sqlite_companion_with_an_equivalent_binding_path(tmp_pa
 
 
 def test_doctor_labels_vector_path_permission_errors_as_unreadable(tmp_path, monkeypatch):
+    from scope_recall.vector.cache import _io_path
     from scope_recall.vector.store import build_vector_store
 
     _app, ctx = _doctor_app(tmp_path, monkeypatch)
@@ -321,24 +322,32 @@ def test_doctor_labels_vector_path_permission_errors_as_unreadable(tmp_path, mon
     )
     raw_stat, raw_lstat = os.stat, os.lstat
     path_exists, path_is_symlink = Path.exists, Path.is_symlink
+    denied_paths = {store.db_path, _io_path(store.db_path)}
+    permission_error_injections = []
+
+    def denied(path):
+        return Path(path) in denied_paths
 
     def deny_stat(path, *args, **kwargs):
-        if Path(path) == store.db_path:
+        if denied(path):
+            permission_error_injections.append(("stat", Path(path)))
             raise PermissionError("TEST inaccessible vector store")
         return raw_stat(path, *args, **kwargs)
 
     def deny_lstat(path, *args, **kwargs):
-        if Path(path) == store.db_path:
+        if denied(path):
+            permission_error_injections.append(("lstat", Path(path)))
             raise PermissionError("TEST inaccessible vector store")
         return raw_lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "stat", deny_stat)
     monkeypatch.setattr(os, "lstat", deny_lstat)
     # Python 3.14's path predicates suppress permission errors; emulate that on older interpreters.
-    monkeypatch.setattr(Path, "exists", lambda path: False if path == store.db_path else path_exists(path))
-    monkeypatch.setattr(Path, "is_symlink", lambda path: False if path == store.db_path else path_is_symlink(path))
+    monkeypatch.setattr(Path, "exists", lambda path: False if denied(path) else path_exists(path))
+    monkeypatch.setattr(Path, "is_symlink", lambda path: False if denied(path) else path_is_symlink(path))
     report = doctor.run_doctor(host="hermes", instance_root=ctx.binding.data_directory)
     (check,) = [item for item in report.checks if item["name"] == "vector_store"]
+    assert permission_error_injections
     assert check["result"] == "unreadable" and check["detail"] == "PermissionError"
     assert "vector_store_unreadable" in report.capability_gaps
 

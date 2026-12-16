@@ -743,6 +743,65 @@ def _has_cjk_trigram_anchor(query: str, matches: Iterable[str]) -> bool:
     return any(first + second[1] in asked for first in held for second in by_first.get(first[1], ()))
 
 
+def _supported_cjk_evidence_count(
+    query: str,
+    asked: Iterable[str],
+    matched: Iterable[str],
+) -> int:
+    """Count independent hits when per-run CJK character coverage is complete.
+
+    ``asked`` is the question's existing asked terms. A bigram excluded by the
+    query grammar may leave its characters uncovered, while a meaningful bigram
+    omitted only by the query term budget still needs coverage. Non-CJK asked
+    terms must all match, coverage needs a matched CJK bigram, and each distinct
+    hit counts once across runs without adjacent overlapping bigrams counting
+    twice in one run. A standalone CJK character can only invalidate coverage.
+    Incomplete coverage or no matched CJK bigram returns 0.
+    """
+    asked_set = set(asked)
+    hits = asked_set.intersection(matched)
+    non_cjk = {term for term in asked_set if not _is_cjk_bigram(term)}
+    supported = non_cjk.issubset(hits)
+    cjk_hit = False
+    independent = len(non_cjk.intersection(hits))
+    picked: set[str] = set()
+    normalized = unicodedata.normalize("NFKC", _asked_text(query)).casefold()
+    for run in CJK_RUN.findall(normalized):
+        if len(run) == 1:
+            if run not in _WEAK_QUERY and not _asks_only(run):
+                supported = False
+            continue
+        needed = [False] * len(run)
+        covered = [False] * len(run)
+        hits_at: list[int] = []
+        for index in range(len(run) - 1):
+            bigram = run[index : index + 2]
+            if bigram in _WEAK_QUERY or _asks_only(bigram):
+                continue
+            needed[index] = needed[index + 1] = True
+            if bigram in hits:
+                covered[index] = covered[index + 1] = True
+                hits_at.append(index)
+                cjk_hit = True
+        if not any(needed):
+            continue
+        if not hits_at:
+            supported = False
+            continue
+        if any(required and not covered[position] for position, required in enumerate(needed)):
+            supported = False
+        last_end = -1
+        for start in hits_at:
+            term = run[start : start + 2]
+            if term in picked:
+                continue
+            if start > last_end:
+                picked.add(term)
+                independent += 1
+                last_end = start + 1
+    return independent if supported and cjk_hit else 0
+
+
 def query_is_specific(
     query: str,
     *,
@@ -770,6 +829,14 @@ def query_is_specific(
         effective = asked_terms(query) or terms
         if matched_terms / len(effective) >= 0.30 and _has_cjk_trigram_anchor(query, matched_query_terms or ()):
             return True
+    if matched_terms >= 2 and matched_query_terms:
+        asked = asked_terms(query)
+        hits = set(terms).intersection(matched_query_terms).intersection(asked)
+        if any(_is_cjk_bigram(term) for term in hits):
+            independent = _supported_cjk_evidence_count(query, asked, hits)
+            available = min(matched_terms, independent)
+            if available >= _specificity_required(len(hits)) and asked and available / len(asked) >= 0.30:
+                return True
     return any(hits / count >= 0.30 for hits, count in _matched_substantive_clauses(query, matched_query_terms or ()))
 
 

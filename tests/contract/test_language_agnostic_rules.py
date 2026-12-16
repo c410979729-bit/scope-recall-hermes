@@ -20,6 +20,7 @@ from scope_recall.core.recall_policy import (
     RecallPolicy,
     meaningful_query_terms,
     query_has_specific_anchor,
+    query_is_specific,
     query_term_information,
     ubiquity_ceiling,
     word_document_frequencies,
@@ -816,3 +817,58 @@ def test_unseen_paraphrase_terms_and_edge_clitics_do_not_starve_real_anchors():
     _ep, _espec, edge_anchors = query_term_information(meaningful_query_terms(edge), edge, edge_freqs, corpus_size)
     assert "时怎" not in edge_anchors
     assert "滑切" in edge_anchors
+
+
+@pytest.mark.parametrize(
+    "query,matched_terms,matched_query_terms",
+    [
+        ("苹果香蕉", 2.0, ("苹果", "香蕉")),
+        ("香蕉苹果", 2.0, ("苹果", "香蕉")),
+        ("介绍一下 Redis 缓存", 2.0, ("redis", "缓存")),
+        ("请问一下，给我说说 Redis 缓存", 2.0, ("redis", "缓存")),
+        ("苹果 香蕉 葡萄", 3.0, ("苹果", "香蕉", "葡萄")),
+        ("Where is the weather station in Paris?", 3.0, ("paris", "station", "weather")),
+        ("介绍一下苹果", 2.0, ("介绍", "苹果")),
+    ],
+)
+def test_lexical_specificity_preserves_full_coverage_and_framed_language_terms(
+    query, matched_terms, matched_query_terms
+):
+    assert (
+        query_is_specific(
+            query,
+            matched_terms=matched_terms,
+            matched_query_terms=matched_query_terms,
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "query,matched_terms,matched_query_terms",
+    [
+        ("Where is the weather station in Paris?", 2.0, ("weather", "station")),
+        ("给我说说 Redis 缓存 索引", 2.0, ("缓存", "索引")),
+        ("介绍一下苹果、香蕉、葡萄", 2.0, ("苹果", "香蕉")),
+        ("给我说说 数据库 索引", 2.0, ("索引", "数据")),
+        ("介绍一下苹果 香蕉 梨", 2.0, ("苹果", "香蕉")),
+        ("请问一下关于数据库 API 最新进展", 3.0, ("api", "数据", "据库")),
+        ("介绍一下苹果苹果", 2.0, ("介绍", "苹果")),
+    ],
+)
+def test_lexical_specificity_rejects_missing_or_overlapping_evidence(query, matched_terms, matched_query_terms):
+    assert (
+        query_is_specific(
+            query,
+            matched_terms=matched_terms,
+            matched_query_terms=matched_query_terms,
+        )
+        is False
+    )
+
+
+def test_lexical_specificity_cjk_evidence_respects_low_score_floor():
+    query = "苹果香蕉"
+    matched = ("苹果", "香蕉")
+    assert query_is_specific(query, matched_terms=1.0, matched_query_terms=matched) is False
+    assert query_is_specific(query, matched_terms=2.0, matched_query_terms=matched) is True

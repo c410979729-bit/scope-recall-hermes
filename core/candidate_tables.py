@@ -52,6 +52,13 @@ EMPTY_FINGERPRINT = hashlib.sha256(b"[]").hexdigest()
 
 #: Source-specific placeholders isolate an unknown speaker; evidence cannot turn that digest into an identity.
 UNRESOLVED_SUBJECT_REASON = "unresolved_subject"
+_UNRESOLVED_SUBJECT_GLOB = "unresolved-source:*"
+
+#: Candidate lifecycle states whose current question may still be evaluated or retried.
+EVALUABLE_LIFECYCLE_STATES = frozenset({"pending_evaluation", "waiting_evidence"})
+
+#: Fixed sanitized retry refusal for a failed evaluation that no longer answers the candidate's current question.
+STALE_QUESTION_REASON = "candidate_question_stale"
 
 #: One lifecycle row joined to its claim head and current version.  Every
 #: reader that must decide whether a candidate is still judgeable selects these
@@ -128,6 +135,63 @@ def is_live_head(row) -> bool:
         and row["current_revision"] == row["candidate_revision"]
         and row["fact_state"] in JUDGEABLE_STATES
     )
+
+
+def _sql_values(values) -> str:
+    return ",".join(f"'{value}'" for value in sorted(values))
+
+
+def current_question_sql() -> str:
+    """SQL predicate that evaluation ``e`` is the lifecycle's current question."""
+    return "(e.evidence_fingerprint=l.evidence_fingerprint AND e.rule_version=l.rule_version)"
+
+
+def queued_evaluation_owner_sql() -> str:
+    """SQL predicate that evaluation ``e`` owns its candidate version's queue.
+
+    A sole queued evaluation may finish the question it was queued with even
+    when the lifecycle has recorded a different question since.  Exclusive
+    ownership only matters while the lifecycle still expects a pending
+    evaluation; with no pending queue left, residue has no claim on it.  With
+    competing queued rows for the same candidate version, only the current
+    question owns the queue.
+    """
+    return f"""({current_question_sql()} OR (l.processing_state='pending_evaluation' AND NOT EXISTS(
+        SELECT 1 FROM candidate_evaluations competing
+        WHERE competing.candidate_ref=e.candidate_ref
+          AND competing.candidate_revision=e.candidate_revision
+          AND competing.evaluation_id<>e.evaluation_id
+          AND competing.state='queued')))"""
+
+
+def eligible_candidate_sql(*, exclude_unresolved: bool = False) -> str:
+    """SQL reading of ``is_live_head`` together with an evaluable lifecycle and its current question."""
+    clauses = [
+        f"l.processing_state IN ({_sql_values(EVALUABLE_LIFECYCLE_STATES)})",
+        "c.current_revision=l.candidate_revision",
+        "c.read_blocked=0",
+        "c.suppressed=0",
+        f"v.state IN ({_sql_values(JUDGEABLE_STATES)})",
+        current_question_sql(),
+    ]
+    if exclude_unresolved:
+        unresolved = (
+            "json_extract(v.payload_json,'$.subject') IS NOT NULL"
+            f" AND json_extract(v.payload_json,'$.subject') GLOB '{_UNRESOLVED_SUBJECT_GLOB}'"
+        )
+        clauses.append(f"NOT ({unresolved})")
+    return " AND ".join(clauses)
+
+
+def retryable_candidate_work_sql(*, exclude_unresolved: bool = True) -> str:
+    """EXISTS condition for a work item whose failed candidate evaluation may be retried."""
+    eligible = eligible_candidate_sql(exclude_unresolved=exclude_unresolved)
+    return f"""EXISTS(
+        SELECT 1 FROM candidate_evaluations e
+        JOIN candidate_lifecycle l ON l.candidate_ref=e.candidate_ref
+          AND l.candidate_revision=e.candidate_revision
+        {HEAD_JOINS}
+        WHERE e.work_id=work_items.work_id AND e.state='failed' AND {eligible})"""
 
 
 def snapshot(row, *, processing_state: str | None = None) -> CandidateSnapshot:
@@ -380,11 +444,32 @@ class CandidateTables:
         evaluated_at: str | None = None,
         dormant_at: str | None = None,
     ) -> int:
-        """``_move`` addressed by the evaluation the worker is holding."""
-        key = self._candidate_of(evaluation_id)
-        if key is None:
+        """``_move`` addressed by the evaluation the worker is holding, while it owns the candidate's queue."""
+        row = (
+            self._read()
+            .execute(
+                f"""SELECT l.candidate_ref,l.candidate_revision
+                    FROM candidate_evaluations e
+                    JOIN candidate_lifecycle l ON l.candidate_ref=e.candidate_ref
+                      AND l.candidate_revision=e.candidate_revision
+                    WHERE e.evaluation_id=?
+                      AND l.processing_state IN ({_sql_values(EVALUABLE_LIFECYCLE_STATES)})
+                      AND {queued_evaluation_owner_sql()}""",
+                (evaluation_id,),
+            )
+            .fetchone()
+        )
+        if row is None:
             return 0
-        return self._move(*key, state, reason, now=now, evaluated_at=evaluated_at, dormant_at=dormant_at)
+        return self._move(
+            row["candidate_ref"],
+            row["candidate_revision"],
+            state,
+            reason,
+            now=now,
+            evaluated_at=evaluated_at,
+            dormant_at=dormant_at,
+        )
 
     def _close_evaluation(
         self,
@@ -492,7 +577,7 @@ class CandidateTables:
                 FROM candidate_lifecycle l
                 JOIN claim_versions v ON v.claim_id=l.candidate_ref AND v.revision=l.candidate_revision
                 WHERE l.candidate_ref=? AND l.candidate_revision=? AND {context}
-                  AND json_extract(v.payload_json,'$.subject') GLOB 'unresolved-source:*'""",
+                  AND json_extract(v.payload_json,'$.subject') GLOB '{_UNRESOLVED_SUBJECT_GLOB}'""",
                 (ref, revision, *params),
             )
             .fetchone()
@@ -581,21 +666,77 @@ class CandidateTables:
         )
         return refs, digest
 
+    def _question_matches(self, ref: str, revision: int, fingerprint: str) -> bool:
+        """Whether the current non-empty evidence poses the fingerprinted question."""
+        refs, digest = self._question(ref, revision)
+        return bool(refs) and digest == fingerprint
+
+    def _retry_authority(self, evaluation_id: int) -> bool:
+        """Whether a failed evaluation still answers the visible head's current, evaluable question."""
+        context, params = self._context("l.")
+        row = (
+            self._read()
+            .execute(
+                f"""SELECT e.evidence_fingerprint,{HEAD_COLUMNS}
+                    FROM candidate_evaluations e
+                    JOIN candidate_lifecycle l ON l.candidate_ref=e.candidate_ref
+                      AND l.candidate_revision=e.candidate_revision
+                    {HEAD_JOINS}
+                    WHERE e.evaluation_id=? AND {context}
+                      AND {eligible_candidate_sql(exclude_unresolved=False)}""",
+                (evaluation_id, *params),
+            )
+            .fetchone()
+        )
+        return (
+            row is not None
+            and is_live_head(row)
+            and self._question_matches(
+                row["candidate_ref"], int(row["candidate_revision"]), row["evidence_fingerprint"]
+            )
+        )
+
+    def _current_question_rows(self, rows, *, limit: int) -> list:
+        """Take up to ``limit`` SQL-prefiltered rows whose candidate question is still current.
+
+        Rows without a candidate evaluation (ordinary work) pass through.
+        The cursor is consumed and closed before returning, so callers may
+        write after the read without stepping through it.
+        """
+        selected = []
+        try:
+            for row in rows:
+                if row["candidate_ref"] is None or self._question_matches(
+                    row["candidate_ref"], int(row["candidate_revision"]), row["evidence_fingerprint"]
+                ):
+                    selected.append(row)
+                    if len(selected) >= limit:
+                        break
+        finally:
+            rows.close()
+        return selected
+
 
 __all__ = [
     "CANDIDATE_EVIDENCE_BUDGET_CHARS",
     "ECHO_ORIGINS",
     "EMPTY_FINGERPRINT",
+    "EVALUABLE_LIFECYCLE_STATES",
     "HEAD_COLUMNS",
     "HEAD_JOINS",
     "JUDGEABLE_STATES",
+    "STALE_QUESTION_REASON",
     "CandidateTables",
+    "current_question_sql",
+    "eligible_candidate_sql",
     "encode_refs",
     "is_live_head",
     "is_reachable",
     "parse_refs",
     "parse_time",
+    "queued_evaluation_owner_sql",
     "reachable_sql",
+    "retryable_candidate_work_sql",
     "rule",
     "settled_reason",
     "snapshot",

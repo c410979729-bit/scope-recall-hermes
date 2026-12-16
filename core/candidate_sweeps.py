@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
 from datetime import timedelta
 
 from ..contracts import ContractError
@@ -21,6 +22,7 @@ from .candidate_tables import (
     EFFECTIVE_ORIGIN_SQL,
     HEAD_COLUMNS,
     HEAD_JOINS,
+    eligible_candidate_sql,
     is_live_head,
     parse_refs,
     parse_time,
@@ -37,22 +39,9 @@ from .schema import SCHEMA_VERSION
 #: transaction about 30 ms on a store with 39,000 lifecycle rows, so one walk over such a store takes about 150
 #: passes; the model-bound candidate page (8) would take some 4,900.
 UNRESOLVED_BACKLOG_WINDOW = 256
-#: Minimum settling candidates before preloading first-hand evidence through ``candidate_evidence``.
+#: Minimum settling candidates before resolving first-hand evidence from the indexed scan.
 _INDEX_SCAN_MIN_ROWS = 64
 _EMPTY_QUESTION_DIGEST = question_digest(())
-
-
-def _keep_top_human_evidence(
-    items: list[tuple[str, str, int, int]],
-    item: tuple[str, str, int, int],
-) -> None:
-    """Keep a bounded top-16 buffer per candidate so large unpruned stores cannot blow up RSS."""
-    items.append(item)
-    if len(items) >= 64:
-        items.sort(key=lambda row: row[2], reverse=True)
-        items.sort(key=lambda row: row[1])
-        items.sort(key=lambda row: row[0], reverse=True)
-        del items[16:]
 
 
 def _select_human_evidence(
@@ -71,6 +60,82 @@ def _select_human_evidence(
             selected.append(item)
             budget_left -= item[3]
     return selected or None
+
+
+_DIRECT_EVIDENCE_SQL = f"""
+WITH direct AS MATERIALIZED (
+    SELECT s.event_id,s.source_revision,LENGTH(s.content) AS clen
+    FROM source_events s NOT INDEXED
+    WHERE {{context}} AND s.read_blocked=0 AND s.suppressed=0 AND {EFFECTIVE_ORIGIN_SQL}='human_direct'
+      AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
+          AND b.object_ref=s.event_id AND (b.read_blocked=1 OR b.suppressed=1)))
+SELECT t.key, (
+    SELECT json_group_array(json_array(obs,sref,srev,len))
+    FROM (
+        SELECT e.observed_at AS obs,e.source_ref AS sref,e.source_revision AS srev,d.clen AS len
+        FROM candidate_evidence e
+        CROSS JOIN direct d ON e.source_ref=d.event_id AND e.source_revision=d.source_revision
+        WHERE e.candidate_ref=json_extract(t.value,'$[0]')
+          AND e.candidate_revision=json_extract(t.value,'$[1]')
+        ORDER BY e.observed_at DESC,e.source_ref,e.source_revision DESC LIMIT 16
+    )
+)
+FROM json_each(?) t
+"""
+
+
+def _parse_direct_evidence(payload: str | None) -> list[tuple[str, str, int, int]]:
+    """Decode one candidate's ordered first-hand rows from the indexed scan query."""
+    if not payload:
+        return []
+    return [
+        (str(observed_at), str(source_ref), int(revision), int(length or 0))
+        for observed_at, source_ref, revision, length in json.loads(payload)
+    ]
+
+
+class _DirectEvidenceLookup:
+    """Resolve ordered first-hand evidence on demand from one streaming scan cursor."""
+
+    def __init__(self, conn, keys: list[tuple[str, int]], context: str, context_params: tuple) -> None:
+        self._conn = conn
+        self._positions = {key: index for index, key in enumerate(keys)}
+        self._sql = _DIRECT_EVIDENCE_SQL.format(context=context)
+        self._params = (*context_params, json.dumps(keys, separators=(",", ":")))
+        self._cursor = None
+        self._pending: dict[int, str | None] = {}
+        self._exhausted = False
+
+    def evidence_for(self, key: tuple[str, int]) -> list[tuple[str, str, int, int]] | None:
+        """Return the key's ordered rows, advancing and caching the shared cursor as needed."""
+        position = self._positions.get(key)
+        if position is None:
+            return None
+        if position in self._pending:
+            return _parse_direct_evidence(self._pending.pop(position))
+        if self._exhausted:
+            return None
+        try:
+            cursor = self._cursor
+            if cursor is None:
+                cursor = self._cursor = self._conn.execute(self._sql, self._params)
+            for raw_key, payload in cursor:
+                index = int(raw_key)
+                if index == position:
+                    return _parse_direct_evidence(payload)
+                self._pending[index] = payload
+        except BaseException:
+            self.close()
+            raise
+        self._exhausted = True
+        self.close()
+        return None
+
+    def close(self) -> None:
+        """Close the streaming cursor if it is open."""
+        cursor, self._cursor = self._cursor, None
+        if cursor is not None:
+            cursor.close()
 
 
 class CandidateSweeps(CandidateIntake):
@@ -190,16 +255,7 @@ class CandidateSweeps(CandidateIntake):
         refs, digest = self._question(ref, revision)
         if not refs:
             return True
-        return (
-            self._read()
-            .execute(
-                """SELECT 1 FROM candidate_evaluations WHERE candidate_ref=? AND candidate_revision=?
-               AND evidence_fingerprint=? AND rule_version=?""",
-                (ref, revision, digest, rule_version),
-            )
-            .fetchone()
-            is not None
-        )
+        return self._question_asked(ref, revision, digest, rule_version)
 
     def stale_pending(
         self, *, now: str, rule_version: str = RULE_VERSION, limit: int = 64
@@ -358,72 +414,70 @@ class CandidateSweeps(CandidateIntake):
             .fetchall()
         )
 
-    def _settling_scan(self, *, rule_version: str = RULE_VERSION, now: str | None = None):
-        """Preload queued keys, asked digests, and first-hand sets so large stores avoid N+1 overflow scans."""
+    @contextmanager
+    def _settling_scan(self, *, now: str | None = None):
+        """Stream settling headers with first-hand evidence resolved on demand per candidate.
+
+        Small batches keep the per-candidate ``_question`` path.  Large batches
+        pass the ordered settled, non-queued keys to one indexed query and read
+        its cursor lazily, so an early page stops before later candidates and
+        evaluation history is checked only by unique key.  The cursor lives
+        inside this read transaction and closes on exit.
+        """
         conn = self._read()
-        queued = {
+        queued_keys = {
             (row[0], int(row[1]))
             for row in conn.execute(
                 "SELECT candidate_ref,candidate_revision FROM candidate_evaluations WHERE state='queued'"
             )
         }
         rows = self._settling_rows(skip_queued_subquery=True)
-        if len(rows) < _INDEX_SCAN_MIN_ROWS:
-            return queued, None, None, rows
-        target_keys = {
-            (row["candidate_ref"], int(row["candidate_revision"]))
-            for row in rows
-            if (row["candidate_ref"], int(row["candidate_revision"])) not in queued
-            and (now is None or settled_reason(row, now) is not None)
-        }
-        human_for: dict[tuple[str, int], list[tuple[str, str, int, int]]] = {}
-        if not target_keys:
-            return queued, human_for, set(), rows
-        l_context, l_params = self._context("l.")
-        for cref, crev, obs, sref, srev, clen in conn.execute(
-            f"""SELECT e.candidate_ref,e.candidate_revision,e.observed_at,
-                   e.source_ref,e.source_revision,LENGTH(s.content)
-            FROM candidate_lifecycle l
-            CROSS JOIN candidate_evidence e
-              ON e.candidate_ref=l.candidate_ref AND e.candidate_revision=l.candidate_revision
-            CROSS JOIN source_events s
-              ON s.event_id=e.source_ref AND s.source_revision=e.source_revision
-            WHERE {l_context} AND l.processing_state IN ('pending_evaluation','waiting_evidence')
-              AND s.read_blocked=0 AND s.suppressed=0 AND {EFFECTIVE_ORIGIN_SQL}='human_direct'
-              AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
-                  AND b.object_ref=s.event_id AND (b.read_blocked=1 OR b.suppressed=1))""",
-            l_params,
-        ):
-            key = (cref, int(crev))
-            if key in target_keys:
-                bucket = human_for.setdefault(key, [])
-                _keep_top_human_evidence(bucket, (str(obs), sref, int(srev), int(clen or 0)))
-        asked_digests = {
-            (row[0], int(row[1]), row[2])
-            for row in conn.execute(
-                "SELECT candidate_ref,candidate_revision,evidence_fingerprint "
-                "FROM candidate_evaluations WHERE rule_version=?",
-                (rule_version,),
+        direct = None
+        if len(rows) >= _INDEX_SCAN_MIN_ROWS:
+            keys = [
+                (row["candidate_ref"], int(row["candidate_revision"]))
+                for row in rows
+                if (row["candidate_ref"], int(row["candidate_revision"])) not in queued_keys
+                and (now is None or settled_reason(row, now) is not None)
+            ]
+            if keys:
+                context, params = self._context("s.")
+                direct = _DirectEvidenceLookup(conn, keys, context, params)
+        try:
+            yield queued_keys, rows, direct
+        finally:
+            if direct is not None:
+                direct.close()
+
+    def _question_asked(self, ref: str, revision: int, digest: str, rule_version: str) -> bool:
+        """Whether this exact question already has an evaluation under the rule."""
+        return (
+            self._read()
+            .execute(
+                """SELECT 1 FROM candidate_evaluations WHERE candidate_ref=? AND candidate_revision=?
+               AND evidence_fingerprint=? AND rule_version=?""",
+                (ref, revision, digest, rule_version),
             )
-        }
-        return queued, human_for, asked_digests, rows
+            .fetchone()
+            is not None
+        )
 
     def _indexed_question_answered(
         self,
         key: tuple[str, int],
         *,
-        human_for: dict[tuple[str, int], list[tuple[str, str, int, int]]],
-        asked_digests: set[tuple[str, int, str]],
+        direct: _DirectEvidenceLookup,
+        rule_version: str,
     ) -> bool | None:
-        """Return True/False when the preloaded first-hand set decides ``asked``, or None to run ``_question``."""
-        items = human_for.get(key)
+        """Return True/False when the indexed first-hand set decides ``asked``, or None to run ``_question``."""
+        items = direct.evidence_for(key)
         if not items:
-            return True if (key[0], key[1], _EMPTY_QUESTION_DIGEST) in asked_digests else None
+            return True if self._question_asked(key[0], key[1], _EMPTY_QUESTION_DIGEST, rule_version) else None
         selected = _select_human_evidence(items)
         if selected is None:
             return None
         digest = question_digest((sref, srev, "human_direct") for _, sref, srev, _ in selected)
-        return (key[0], key[1], digest) in asked_digests
+        return self._question_asked(key[0], key[1], digest, rule_version)
 
     def _settling_question(
         self,
@@ -432,8 +486,7 @@ class CandidateSweeps(CandidateIntake):
         now: str,
         rule_version: str,
         queued_keys: set[tuple[str, int]] | None = None,
-        human_for: dict[tuple[str, int], list[tuple[str, str, int, int]]] | None = None,
-        asked_digests: set[tuple[str, int, str]] | None = None,
+        direct: _DirectEvidenceLookup | None = None,
     ) -> str | None:
         """The settle reason, but only when scheduling would ask a new question."""
         key = (row["candidate_ref"], int(row["candidate_revision"]))
@@ -442,25 +495,14 @@ class CandidateSweeps(CandidateIntake):
         reason = settled_reason(row, now)
         if reason is None:
             return None
-        if human_for is not None and asked_digests is not None:
-            decided = self._indexed_question_answered(key, human_for=human_for, asked_digests=asked_digests)
+        if direct is not None:
+            decided = self._indexed_question_answered(key, direct=direct, rule_version=rule_version)
             if decided is not None:
                 return None if decided else reason
         refs, digest = self._question(row["candidate_ref"], row["candidate_revision"])
         if not refs:
             return None
-        if asked_digests is not None:
-            return None if (key[0], key[1], digest) in asked_digests else reason
-        asked = (
-            self._read()
-            .execute(
-                """SELECT 1 FROM candidate_evaluations WHERE candidate_ref=? AND candidate_revision=?
-               AND evidence_fingerprint=? AND rule_version=?""",
-                (row["candidate_ref"], row["candidate_revision"], digest, rule_version),
-            )
-            .fetchone()
-        )
-        return None if asked else reason
+        return None if self._question_asked(key[0], key[1], digest, rule_version) else reason
 
     def _settling_eligible(
         self,
@@ -469,8 +511,7 @@ class CandidateSweeps(CandidateIntake):
         now: str,
         rule_version: str,
         queued_keys: set[tuple[str, int]] | None = None,
-        human_for: dict[tuple[str, int], list[tuple[str, str, int, int]]] | None = None,
-        asked_digests: set[tuple[str, int, str]] | None = None,
+        direct: _DirectEvidenceLookup | None = None,
     ) -> str | None:
         """The settle reason, but only when scheduling would ask a new question now: the slow pace is looked up last,
         for the few the other rules leave."""
@@ -479,8 +520,7 @@ class CandidateSweeps(CandidateIntake):
             now=now,
             rule_version=rule_version,
             queued_keys=queued_keys,
-            human_for=human_for,
-            asked_digests=asked_digests,
+            direct=direct,
         )
         return None if reason is None or self._slowed(row, now) else reason
 
@@ -495,24 +535,23 @@ class CandidateSweeps(CandidateIntake):
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ContractError("INPUT_INVALID", "settle_limit")
         rule_version = rule(rule_version)
-        queued_keys, human_for, asked_digests, rows = self._settling_scan(rule_version=rule_version, now=now)
-        found = []
-        for row in rows:
-            if len(found) >= limit:
-                break
-            if (
-                self._settling_eligible(
-                    row,
-                    now=now,
-                    rule_version=rule_version,
-                    queued_keys=queued_keys,
-                    human_for=human_for,
-                    asked_digests=asked_digests,
-                )
-                is not None
-            ):
-                found.append((row["candidate_ref"], int(row["candidate_revision"])))
-        return tuple(found)
+        with self._settling_scan(now=now) as (queued_keys, rows, direct):
+            found = []
+            for row in rows:
+                if len(found) >= limit:
+                    break
+                if (
+                    self._settling_eligible(
+                        row,
+                        now=now,
+                        rule_version=rule_version,
+                        queued_keys=queued_keys,
+                        direct=direct,
+                    )
+                    is not None
+                ):
+                    found.append((row["candidate_ref"], int(row["candidate_revision"])))
+            return tuple(found)
 
     def schedule_settled_candidates(
         self,
@@ -694,24 +733,23 @@ class CandidateSweeps(CandidateIntake):
         its day after questions that did not settle it (``slowed_until``).
         """
         summary = {"queued": 0, "collecting": 0, "settled_waiting_sweep": 0, "slowed": 0, "settled_nothing_to_ask": 0}
-        queued_keys, human_for, asked_digests, rows = self._settling_scan(rule_version=RULE_VERSION, now=now)
-        for row in rows:
-            key = (row["candidate_ref"], int(row["candidate_revision"]))
-            if key in queued_keys:
-                summary["queued"] += 1
-            elif self._settling_question(
-                row,
-                now=now,
-                rule_version=RULE_VERSION,
-                queued_keys=queued_keys,
-                human_for=human_for,
-                asked_digests=asked_digests,
-            ):
-                summary["slowed" if self._slowed(row, now) else "settled_waiting_sweep"] += 1
-            elif settled_reason(row, now) is None:
-                summary["collecting"] += 1
-            else:
-                summary["settled_nothing_to_ask"] += 1
+        with self._settling_scan(now=now) as (queued_keys, rows, direct):
+            for row in rows:
+                key = (row["candidate_ref"], int(row["candidate_revision"]))
+                if key in queued_keys:
+                    summary["queued"] += 1
+                elif self._settling_question(
+                    row,
+                    now=now,
+                    rule_version=RULE_VERSION,
+                    queued_keys=queued_keys,
+                    direct=direct,
+                ):
+                    summary["slowed" if self._slowed(row, now) else "settled_waiting_sweep"] += 1
+                elif settled_reason(row, now) is None:
+                    summary["collecting"] += 1
+                else:
+                    summary["settled_nothing_to_ask"] += 1
         summary["quiet_seconds"] = QUIET_SECONDS
         summary["max_deferral_seconds"] = MAX_DEFERRAL_SECONDS
         return summary
@@ -783,10 +821,9 @@ class CandidateSweeps(CandidateIntake):
         if type(limit) is not int or not 1 <= limit <= 16:
             raise ContractError("INPUT_INVALID", "repair_limit")
         context, params = self._context("l.")
-        rows = (
-            self._read()
-            .execute(
-                f"""SELECT e.evaluation_id,e.evidence_refs_json,w.work_id,{HEAD_COLUMNS}
+        rows = self._current_question_rows(
+            self._read().execute(
+                f"""SELECT e.evaluation_id,e.evidence_refs_json,e.evidence_fingerprint,w.work_id,{HEAD_COLUMNS}
                 FROM candidate_evaluations e
                 JOIN candidate_lifecycle l ON l.candidate_ref=e.candidate_ref AND l.candidate_revision=e.candidate_revision
                 {HEAD_JOINS}
@@ -794,21 +831,24 @@ class CandidateSweeps(CandidateIntake):
                 WHERE e.state='failed' AND UPPER(e.failure_code)='INPUT_INVALID'
                   AND w.work_type='evaluate_candidate' AND w.state='failed'
                   AND UPPER(w.last_error_code)='INPUT_INVALID' AND {context}
-                ORDER BY e.evaluation_id LIMIT ?""",
-                (*params, limit),
-            )
-            .fetchall()
+                  AND {eligible_candidate_sql(exclude_unresolved=False)}
+                ORDER BY e.evaluation_id""",
+                params,
+            ),
+            limit=limit,
         )
         recovered = 0
         for row in rows:
             if self.retire_unresolved_subjects(now=now, refs=((row["candidate_ref"], row["candidate_revision"]),)):
+                continue
+            if not self._retry_authority(row["evaluation_id"]):
                 continue
             fits = self._fits_budget(row, formatter)
             moved = self._tx.work.reopen_oversized_candidate_evaluation(row["work_id"], now=now, fits=fits)
             if not (fits and moved):
                 continue
             self._requeue_failed(row["evaluation_id"], "budget_upgrade")
-            self._move(row["candidate_ref"], row["candidate_revision"], "pending_evaluation", "budget_upgrade", now=now)
+            self._move_for(row["evaluation_id"], "pending_evaluation", "budget_upgrade", now=now)
             recovered += 1
         return recovered
 

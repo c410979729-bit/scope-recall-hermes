@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import pytest
 from scope_recall.core import CoreConfig, MemoryCore
+from scope_recall.core.candidate_tables import STALE_QUESTION_REASON, parse_refs
 from scope_recall.core.claims import Qualification
 from scope_recall.core.worker_candidates import process_candidate_evaluation
 from scope_recall.maintenance.cli import main
@@ -187,18 +188,26 @@ def test_operator_retry_declines_an_unresolved_failure_without_writing(app):
     assert _candidate_rows(core) == before
 
 
-def test_retry_command_preview_and_apply_agree_and_respect_limit(app, tmp_path, capsys):
-    core, ctx = app
+def _seed_retry_failures(core, ctx, *, values=None):
+    """Create three unresolved failures followed by two known candidates."""
     for index in range(3):
         _legacy_candidate(core, ctx, failed=True, key=f"TEST-declined/{index}")
+    known = []
     for index in range(2):
-        _candidate(core, ctx, key=f"TEST-retryable/known-{index}")
+        options = {} if values is None else {"value": values[index]}
+        saved, _source, _proposal, _registration = _candidate(core, ctx, key=f"TEST-retryable/known-{index}", **options)
+        known.append((saved.ref, saved.revision))
     _finish_source_work(core)
     with sqlite3.connect(core.storage.path) as conn:
         conn.execute("UPDATE candidate_evaluations SET state='failed'")
         conn.execute(
             "UPDATE work_items SET state='failed',last_error_code='input_invalid' WHERE work_type='evaluate_candidate'"
         )
+    return known
+
+
+def _run_retry_command(core, ctx, tmp_path, capsys):
+    """Preview and apply the retry command, asserting the preview writes nothing and both agree."""
     before = _candidate_rows(core)
     path = tmp_path / "TEST-runtime.json"
     path.write_text(
@@ -226,15 +235,62 @@ def test_retry_command_preview_and_apply_agree_and_respect_limit(app, tmp_path, 
     assert main([*args, "--apply"]) == 0
     applied = json.loads(capsys.readouterr().out)
     assert applied == {**preview, "applied": True}
+    return before, preview, _candidate_rows(core)
+
+
+def _candidate_evidence_counts(core, ctx, candidates):
+    """Return queued and currently visible evidence counts for each candidate."""
+    queued_counts, visible_counts = [], []
+    with core.storage.read(ctx, remaining_seconds=10) as tx:
+        for ref, revision in candidates:
+            row = (
+                tx._check()
+                .execute(
+                    "SELECT evidence_refs_json FROM candidate_evaluations "
+                    "WHERE candidate_ref=? AND candidate_revision=? ORDER BY evaluation_id LIMIT 1",
+                    (ref, revision),
+                )
+                .fetchone()
+            )
+            queued_counts.append(len(parse_refs(row["evidence_refs_json"])))
+            visible_counts.append(len(tx.candidates._evaluation_evidence(ref, revision)))
+    return queued_counts, visible_counts
+
+
+def test_retry_command_preview_and_apply_agree_and_respect_limit(app, tmp_path, capsys):
+    core, ctx = app
+    known = _seed_retry_failures(core, ctx, values=("虹吸", "太阳"))
+    assert _candidate_evidence_counts(core, ctx, known) == ([1, 1], [1, 1])
+    before, preview, after = _run_retry_command(core, ctx, tmp_path, capsys)
     assert preview["retried"] == 1 and preview["declined"] == 3
     assert preview["declined_work_items"] == [{"work_id": row["work_id"], "reason": REASON} for row in before[2][:3]]
-    after = _candidate_rows(core)
     declined_refs = {row["candidate_ref"] for row in before[1][:3]}
     assert [row for row in before[0] if row["candidate_ref"] in declined_refs] == [
         row for row in after[0] if row["candidate_ref"] in declined_refs
     ]
     assert before[1][:3] == after[1][:3] and before[2][:3] == after[2][:3]
     assert [row["state"] for row in after[2]] == ["failed"] * 3 + ["pending", "failed"]
+
+
+def test_retry_command_declines_a_stale_question_and_retries_the_last_failure(app, tmp_path, capsys):
+    core, ctx = app
+    known = _seed_retry_failures(core, ctx)
+    assert _candidate_evidence_counts(core, ctx, known) == ([1, 1], [2, 1])
+    before, preview, after = _run_retry_command(core, ctx, tmp_path, capsys)
+    assert preview["retried"] == 1 and preview["declined"] == 4
+    assert preview["retried_work_ids"] == [before[2][4]["work_id"]]
+    assert preview["declined_work_items"] == [
+        {"work_id": before[2][0]["work_id"], "reason": REASON},
+        {"work_id": before[2][1]["work_id"], "reason": REASON},
+        {"work_id": before[2][2]["work_id"], "reason": REASON},
+        {"work_id": before[2][3]["work_id"], "reason": STALE_QUESTION_REASON},
+    ]
+    declined_refs = {row["candidate_ref"] for row in before[1][:4]}
+    assert [row for row in before[0] if row["candidate_ref"] in declined_refs] == [
+        row for row in after[0] if row["candidate_ref"] in declined_refs
+    ]
+    assert before[1][:4] == after[1][:4] and before[2][:4] == after[2][:4]
+    assert [row["state"] for row in after[2]] == ["failed"] * 4 + ["pending"]
 
 
 def test_backlog_walk_bounds_scanned_rows_and_stops_after_completion(app):

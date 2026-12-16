@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from ..contracts import ContractError
+from .candidate_tables import retryable_candidate_work_sql
 from .embedding_queue import RESPACE_CURSOR as RESPACE_CURSOR
 from .embedding_queue import RESPACE_MARKER as RESPACE_MARKER
 from .embedding_queue import RESPACE_PAGE as RESPACE_PAGE
@@ -662,14 +663,23 @@ class WorkItems(EmbeddingQueue):
         if "evaluate_candidate" not in allowed_work_types:
             return 0
         visible, params = self._visible_filter()
-        rows = conn.execute(
-            f"""SELECT work_id,last_error_code FROM work_items
-                WHERE state='failed' AND work_type='evaluate_candidate' AND {visible}
-                AND (lower(last_error_code)='candidate_attempt_interrupted'
-                     OR lower(last_error_code) LIKE '%|candidate_attempt_interrupted')
-                AND last_error_code NOT LIKE ? AND attempt < ? ORDER BY work_id LIMIT ?""",
-            (*params, f"%{INTERRUPTED_RETRY_MARKER}|%", MAX_RECOVERABLE_ATTEMPTS, limit),
-        ).fetchall()
+        rows = self._tx.candidates._current_question_rows(
+            conn.execute(
+                f"""SELECT work_items.work_id,work_items.last_error_code,
+                       e.candidate_ref,e.candidate_revision,e.evidence_fingerprint
+                    FROM work_items
+                    JOIN candidate_evaluations e ON e.work_id=work_items.work_id AND e.state='failed'
+                    WHERE work_items.state='failed' AND work_items.work_type='evaluate_candidate'
+                      AND {visible}
+                      AND (lower(work_items.last_error_code)='candidate_attempt_interrupted'
+                           OR lower(work_items.last_error_code) LIKE '%|candidate_attempt_interrupted')
+                      AND work_items.last_error_code NOT LIKE ? AND work_items.attempt < ?
+                      AND {retryable_candidate_work_sql(exclude_unresolved=True)}
+                    ORDER BY work_items.work_id""",
+                (*params, f"%{INTERRUPTED_RETRY_MARKER}|%", MAX_RECOVERABLE_ATTEMPTS),
+            ),
+            limit=limit,
+        )
         recovered = 0
         for row in rows:
             if not self._tx.candidates.reopen_evaluation(row["work_id"], now=now, reason="interrupted_retry"):
@@ -695,14 +705,25 @@ class WorkItems(EmbeddingQueue):
         if not kinds:
             return 0
         visible, params = self._visible_filter()
-        rows = conn.execute(
-            f"""SELECT work_id,work_type,last_error_code FROM work_items
-                WHERE state='failed' AND {visible} AND work_type IN ({_marks(kinds)})
-                AND (lower(last_error_code)='derivation_invalid'
-                     OR lower(last_error_code) LIKE '%|derivation_invalid')
-                AND last_error_code NOT LIKE ? ORDER BY work_id LIMIT ?""",
-            (*params, *kinds, f"%{DERIVATION_RETRY_MARKER}|%", limit),
-        ).fetchall()
+        rows = self._tx.candidates._current_question_rows(
+            conn.execute(
+                f"""SELECT work_items.work_id,work_items.work_type,work_items.last_error_code,
+                       e.candidate_ref,e.candidate_revision,e.evidence_fingerprint
+                    FROM work_items
+                    LEFT JOIN candidate_evaluations e ON work_items.work_type='evaluate_candidate'
+                      AND e.work_id=work_items.work_id AND e.state='failed'
+                    WHERE work_items.state='failed' AND {visible}
+                      AND work_items.work_type IN ({_marks(kinds)})
+                      AND (lower(work_items.last_error_code)='derivation_invalid'
+                           OR lower(work_items.last_error_code) LIKE '%|derivation_invalid')
+                      AND work_items.last_error_code NOT LIKE ?
+                      AND (work_items.work_type<>'evaluate_candidate'
+                           OR {retryable_candidate_work_sql(exclude_unresolved=True)})
+                    ORDER BY work_items.work_id""",
+                (*params, *kinds, f"%{DERIVATION_RETRY_MARKER}|%"),
+            ),
+            limit=limit,
+        )
         return sum(
             self._reopen_failed(row["work_id"], row["work_type"], row["last_error_code"], now=now, automatic=True)
             for row in rows

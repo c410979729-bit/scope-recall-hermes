@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
@@ -56,7 +57,7 @@ def _snapshot(core, ref, revision):
     """
     from scope_recall.core.candidate_lifecycle import CandidateSnapshot
 
-    with sqlite3.connect(core.storage.path) as conn:
+    with closing(sqlite3.connect(core.storage.path)) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
             """SELECT l.scope_id,l.project_id,l.branch_id,l.processing_state,l.reason,l.rule_version,

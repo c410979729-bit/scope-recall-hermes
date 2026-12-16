@@ -19,11 +19,13 @@ from .candidate_tables import (
     EFFECTIVE_ORIGIN_SQL,
     HEAD_COLUMNS,
     HEAD_JOINS,
+    STALE_QUESTION_REASON,
     UNRESOLVED_SUBJECT_REASON,
     CandidateTables,
     is_live_head,
     parse_refs,
     parse_time,
+    queued_evaluation_owner_sql,
     snapshot,
 )
 from .evidence_question import (
@@ -98,7 +100,8 @@ class CandidateEvaluations(CandidateTables):
                 JOIN candidate_lifecycle l ON l.candidate_ref=e.candidate_ref
                   AND l.candidate_revision=e.candidate_revision
                 {HEAD_JOINS}
-                WHERE e.evaluation_id=? AND {context}""",
+                WHERE e.evaluation_id=? AND {context}
+                  AND {queued_evaluation_owner_sql()}""",
                 (evaluation_id, *params),
             )
             .fetchone()
@@ -398,6 +401,8 @@ class CandidateEvaluations(CandidateTables):
             return "candidate_evaluation_not_failed"
         if self._unresolved_subject_row(row["candidate_ref"], row["candidate_revision"]) is not None:
             return UNRESOLVED_SUBJECT_REASON
+        if not self._retry_authority(row["evaluation_id"]):
+            return STALE_QUESTION_REASON
         return None
 
     def reconcile_failed_evaluation(self, work_id: int, *, now: str, dry_run: bool) -> int:
@@ -407,9 +412,8 @@ class CandidateEvaluations(CandidateTables):
             return 0
         if not dry_run:
             self._close_evaluation(row["evaluation_id"], "failed", "work_failed", now, failure_code=row["work_error"])
-            self._move(
-                row["candidate_ref"], row["candidate_revision"], "waiting_evidence", "evaluation_failed", now=now
-            )
+            if self._retry_authority(row["evaluation_id"]):
+                self._move_for(row["evaluation_id"], "waiting_evidence", "evaluation_failed", now=now)
         return 1
 
     def reopen_evaluation(self, work_id: int, *, now: str, reason: str = "operator_retry") -> bool:
@@ -421,8 +425,7 @@ class CandidateEvaluations(CandidateTables):
             return False
         if self._requeue_failed(row["evaluation_id"], reason) != 1:
             return False
-        self._move(row["candidate_ref"], row["candidate_revision"], "pending_evaluation", reason, now=now)
-        return True
+        return self._move_for(row["evaluation_id"], "pending_evaluation", reason, now=now) == 1
 
     def block_objects(self, targets, *, operation_id: str, delete: bool, now: str) -> int:
         """Fence candidate work for deleted or suppressed claims and sources."""

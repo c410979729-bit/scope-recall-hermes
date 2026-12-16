@@ -8,13 +8,14 @@ from dataclasses import replace
 from scope_recall.core import suppression
 from scope_recall.core.backup_primitives import sha256
 from scope_recall.core.candidate_lifecycle import RULE_VERSION
-from scope_recall.core.candidate_tables import encode_refs
+from scope_recall.core.candidate_tables import STALE_QUESTION_REASON, encode_refs
+from scope_recall.core.claims import Qualification
 from scope_recall.core.storage import Transaction
 from scope_recall.maintenance import compact_candidates
 from scope_recall.maintenance.compact_candidates import measure_candidates, trim_candidates
 from scope_recall.maintenance.compact_store import _trim_authorizer
 from test_candidate_lifecycle import _candidate, _snapshot
-from test_claims import app, capture, initial
+from test_claims import app, capture, draft, initial
 from test_deletion import request
 from v11_support import source_event
 
@@ -236,6 +237,100 @@ def _retryable_evaluation(db, candidate, evidence):
     return evaluation, work_id
 
 
+def _current_failed_evaluation(core, ctx, candidate, evidence):
+    proposal = draft(
+        evidence,
+        candidate.payload["value_text"],
+        subject=candidate.payload["subject"],
+        predicate="property-current-other",
+    )
+    with core.storage.write(ctx) as tx:
+        retry_candidate = tx.claims.append(
+            "TEST-scope",
+            proposal,
+            Qualification("proposed", "inferred_suggestion", "TEST_candidate"),
+            recorded_at=core.clock.utc_now(),
+        )
+        retry_registration = tx.candidates.register(
+            retry_candidate.ref, retry_candidate.revision, observed_at=core.clock.utc_now()
+        )
+    assert retry_registration.work_queued and retry_registration.evaluation_id is not None
+    failed = retry_registration.evaluation_id
+    with closing(sqlite3.connect(core.storage.path)) as db, db:
+        failed_work = db.execute(
+            """SELECT work_id FROM work_items WHERE work_type='evaluate_candidate'
+               AND subject_ref=? AND subject_revision=?""",
+            ("candidate:" + retry_candidate.ref, failed),
+        ).fetchone()[0]
+        db.execute(
+            """UPDATE candidate_evaluations SET state='failed',reason='evaluation_failed',
+               completed_at=?,model_attempted_at=?,failure_code='model_output_interrupted'
+               WHERE evaluation_id=?""",
+            (NEW, NEW, failed),
+        )
+        db.execute(
+            """UPDATE work_items SET state='failed',last_error_code='model_output_interrupted',available_at=?
+               WHERE work_id=?""",
+            (NEW, failed_work),
+        )
+        db.execute(
+            """UPDATE candidate_lifecycle SET processing_state='waiting_evidence',reason='evaluation_failed',
+               updated_at=?,last_evaluated_at=?
+               WHERE candidate_ref=? AND candidate_revision=?""",
+            (NEW, NEW, retry_candidate.ref, retry_candidate.revision),
+        )
+    return failed, failed_work
+
+
+def _schedule_current_candidate(core, ctx, candidate):
+    with closing(sqlite3.connect(core.storage.path)) as db, db:
+        _finish_initial(db, candidate)
+    snapshot = _snapshot(core, candidate.ref, candidate.revision)
+    with core.storage.write(ctx) as tx:
+        current, queued = tx.candidates._schedule(snapshot, now=NEW, rule_version=RULE_VERSION)
+    return current, queued
+
+
+def _seed_evaluation_history(db, candidate, evidence, background_ref, newer_refs):
+    obsolete = [_evaluation(db, candidate, evidence, f"history-{i}", "obsolete") for i in range(128)]
+    first_attempt = _evaluation(db, candidate, evidence, "old-model-a", "waiting_evidence", attempted=OLD)
+    keeper = _evaluation(db, candidate, evidence, "old-model-b", "obsolete", attempted=OLD)
+    db.execute(
+        """UPDATE candidate_evaluations SET evidence_refs_json=?,result_digest='TEST-result'
+           WHERE evaluation_id=?""",
+        (encode_refs(((evidence.ref, evidence.revision), background_ref)), first_attempt),
+    )
+    db.execute(
+        "UPDATE candidate_evaluations SET evidence_refs_json=? WHERE evaluation_id=?",
+        (encode_refs(newer_refs), keeper),
+    )
+    recent = _evaluation(db, candidate, evidence, "new-history", "waiting_evidence")
+    db.execute("UPDATE candidate_evaluations SET completed_at=? WHERE evaluation_id=?", (NEW, recent))
+    stale, stale_work = _retryable_evaluation(db, candidate, evidence)
+    revoked = _evaluation(db, candidate, evidence, "revoked", "obsolete", reason="authority_revoked")
+    preserved = {
+        table: list(db.execute(f"SELECT * FROM {table}"))
+        for table in ("claims", "claim_versions", "source_events", "work_items", "candidate_lifecycle")
+    }
+    return obsolete, first_attempt, keeper, recent, stale, stale_work, revoked, preserved
+
+
+def _assert_retry_selection(tx, db, failed, failed_work, stale, stale_work, evidence):
+    declined = [{"work_id": stale_work, "reason": STALE_QUESTION_REASON}]
+    failed_refs = ((evidence.ref, evidence.revision),)
+    preview = tx.work.retry_failed(now=NEW, dry_run=True)
+    assert preview["retried_work_ids"] == [failed_work]
+    assert preview["declined_work_items"] == declined
+    applied = tx.work.retry_failed(now=NEW, dry_run=False)
+    assert applied["retried_work_ids"] == [failed_work]
+    assert applied["declined_work_items"] == declined
+    assert (
+        db.execute("SELECT state FROM candidate_evaluations WHERE evaluation_id=?", (stale,)).fetchone()[0] == "failed"
+    )
+    assert db.execute("SELECT state FROM work_items WHERE work_id=?", (stale_work,)).fetchone()[0] == "failed"
+    assert tx.candidates.evaluation(failed).evidence_refs == failed_refs
+
+
 def test_current_candidate_trims_old_payloads_independently_of_current_work_and_recent_history(app):
     core, ctx = app
     candidate, evidence, _, registered = _candidate(core, ctx, key="TEST-compact/current")
@@ -247,35 +342,15 @@ def test_current_candidate_trims_old_payloads_independently_of_current_work_and_
         assert newer_refs != original_refs
 
     source = core.storage.path
-    with closing(sqlite3.connect(source)) as db, db:
-        _finish_initial(db, candidate)
-    snapshot = _snapshot(core, candidate.ref, candidate.revision)
-    with core.storage.write(ctx) as tx:
-        current, queued = tx.candidates._schedule(snapshot, now=NEW, rule_version=RULE_VERSION)
-        assert queued
+    current, queued = _schedule_current_candidate(core, ctx, candidate)
+    assert queued
     background = capture(core, ctx, evidence.event["content"] + " In a tool result.", origin="tool_observation")
     background_ref = (background.ref, background.revision)
+    failed, failed_work = _current_failed_evaluation(core, ctx, candidate, evidence)
     with closing(sqlite3.connect(source)) as db, db:
-        obsolete = [_evaluation(db, candidate, evidence, f"history-{i}", "obsolete") for i in range(128)]
-        first_attempt = _evaluation(db, candidate, evidence, "old-model-a", "waiting_evidence", attempted=OLD)
-        keeper = _evaluation(db, candidate, evidence, "old-model-b", "obsolete", attempted=OLD)
-        db.execute(
-            """UPDATE candidate_evaluations SET evidence_refs_json=?,result_digest='TEST-result'
-               WHERE evaluation_id=?""",
-            (encode_refs(((evidence.ref, evidence.revision), background_ref)), first_attempt),
+        obsolete, first_attempt, keeper, recent, stale, stale_work, revoked, preserved = _seed_evaluation_history(
+            db, candidate, evidence, background_ref, newer_refs
         )
-        db.execute(
-            "UPDATE candidate_evaluations SET evidence_refs_json=? WHERE evaluation_id=?",
-            (encode_refs(newer_refs), keeper),
-        )
-        recent = _evaluation(db, candidate, evidence, "new-history", "waiting_evidence")
-        db.execute("UPDATE candidate_evaluations SET completed_at=? WHERE evaluation_id=?", (NEW, recent))
-        failed, failed_work = _retryable_evaluation(db, candidate, evidence)
-        revoked = _evaluation(db, candidate, evidence, "revoked", "obsolete", reason="authority_revoked")
-        preserved = {
-            table: list(db.execute(f"SELECT * FROM {table}"))
-            for table in ("claims", "claim_versions", "source_events", "work_items", "candidate_lifecycle")
-        }
     snapshot = _snapshot(core, candidate.ref, candidate.revision)
     checksum = sha256(source)
     with closing(sqlite3.connect(":memory:")) as db:
@@ -294,6 +369,7 @@ def test_current_candidate_trims_old_payloads_independently_of_current_work_and_
         assert all(retained[key] == "[]" for key in (*obsolete, registered.evaluation_id))
         assert retained[first_attempt] == encode_refs((background_ref,))
         assert all(json.loads(retained[key]) for key in (keeper, failed, recent, revoked, current))
+        assert retained[stale] == encode_refs(((evidence.ref, evidence.revision),))
         assert db.execute(
             "SELECT result_digest,model_attempted_at FROM candidate_evaluations WHERE evaluation_id=?", (first_attempt,)
         ).fetchone() == ("TEST-result", OLD)
@@ -309,15 +385,23 @@ def test_current_candidate_trims_old_payloads_independently_of_current_work_and_
             outsider = Transaction(db, replace(ctx, project_id="TEST-outsider"), writable=False)
             assert outsider.candidates.evaluation(current) is None
             target = tx.deletions.target(newer.ref)
+            db.execute("SAVEPOINT retry_keeps_current")
+            _assert_retry_selection(tx, db, failed, failed_work, stale, stale_work, evidence)
+            assert tx.candidates.evaluation(current).evidence_refs == newer_refs
+            db.execute("ROLLBACK TO retry_keeps_current")
+            db.execute("RELEASE retry_keeps_current")
             tx.deletions.block(request(newer, mode="suppress"), (target,), now=NEW)
             assert tx.candidates._question(candidate.ref, candidate.revision)[1] == original_question
             assert tx.candidates._nothing_new_to_ask(candidate.ref, candidate.revision, rule_version=RULE_VERSION)
             suppression.release(tx, (target,), now=NEW)
             assert tx.candidates._question(candidate.ref, candidate.revision)[1] == new_question
             assert tx.candidates._schedule(snapshot, now=NEW, rule_version=RULE_VERSION) == (None, False)
-            assert tx.work.retry_failed(now=NEW, dry_run=True)["retried_work_ids"] == [failed_work]
-            assert tx.work.retry_failed(now=NEW, dry_run=False)["retried_work_ids"] == [failed_work]
-            assert tx.candidates.evaluation(failed).evidence_refs == ((evidence.ref, evidence.revision),)
+            _assert_retry_selection(tx, db, failed, failed_work, stale, stale_work, evidence)
+            assert tuple(
+                db.execute(
+                    "SELECT state, reason FROM candidate_evaluations WHERE evaluation_id=?", (current,)
+                ).fetchone()
+            ) == ("obsolete", "authority_revoked")
     assert sha256(source) == checksum
 
 
